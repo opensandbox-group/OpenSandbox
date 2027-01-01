@@ -49,6 +49,9 @@ internal sealed class MetricsAdapter : IExecdMetrics
             CpuThrottledUsec = m.CpuThrottledUsec,
             WorkloadCpuNrThrottled = m.WorkloadCpuNrThrottled,
             WorkloadCpuThrottledUsec = m.WorkloadCpuThrottledUsec,
+            CpuSomePressureAvg10 = m.CpuSomePressureAvg10,
+            MemFullPressureAvg10 = m.MemFullPressureAvg10,
+            IoFullPressureAvg10 = m.IoFullPressureAvg10,
         };
     }
 }

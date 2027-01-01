@@ -1,0 +1,44 @@
+# Copyright 2026 The OpenSandbox Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+{{- $pdb := .Values.gateway.podDisruptionBudget | default dict }}
+{{- $pdbEnabled := true }}
+{{- if and (hasKey $pdb "enabled") (ne $pdb.enabled nil) }}
+{{- $pdbEnabled = eq (toString $pdb.enabled) "true" }}
+{{- end }}
+{{- $hasMinAvailable := and (hasKey $pdb "minAvailable") (ne $pdb.minAvailable nil) }}
+{{- $hasMaxUnavailable := and (hasKey $pdb "maxUnavailable") (ne $pdb.maxUnavailable nil) }}
+{{- if and $pdbEnabled $hasMinAvailable $hasMaxUnavailable }}
+{{- fail "gateway.podDisruptionBudget: set either minAvailable or maxUnavailable, not both" }}
+{{- end }}
+{{- if and $pdbEnabled (gt (int .Values.gateway.replicaCount) 1) }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "opensandbox-ingress-gateway.fullname" . }}
+  namespace: {{ include "opensandbox-ingress-gateway.namespace" . }}
+  labels:
+    {{- include "opensandbox-ingress-gateway.labels" . | nindent 4 }}
+spec:
+  {{- if $hasMaxUnavailable }}
+  maxUnavailable: {{ $pdb.maxUnavailable }}
+  {{- else if $hasMinAvailable }}
+  minAvailable: {{ $pdb.minAvailable }}
+  {{- else }}
+  minAvailable: 1
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "opensandbox-ingress-gateway.selectorLabels" . | nindent 6 }}
+{{- end }}

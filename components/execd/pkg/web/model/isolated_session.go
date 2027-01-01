@@ -44,7 +44,7 @@ type CreateIsolatedSessionRequest struct {
 	Uid                *uint32            `json:"uid,omitempty"`
 	Gid                *uint32            `json:"gid,omitempty"`
 	UidMode            string             `json:"uid_mode,omitempty"` // "setpriv" (default) | "userns"
-	IdleTimeoutSeconds int                `json:"idle_timeout_seconds,omitempty"`
+	IdleTimeoutSeconds int                `json:"idle_timeout_seconds,omitempty" validate:"omitempty,lte=9223372036"`
 }
 
 type WorkspaceSpec struct {
@@ -188,7 +188,7 @@ func (r *CreateIsolatedSessionRequest) EffectiveOverlays() []OverlaySpec {
 type IsolatedRunRequest struct {
 	Code           string            `json:"code" validate:"required"`
 	Envs           map[string]string `json:"envs,omitempty"`
-	TimeoutSeconds int               `json:"timeout_seconds,omitempty" validate:"omitempty,gte=0"`
+	TimeoutSeconds int               `json:"timeout_seconds,omitempty" validate:"omitempty,gte=0,lte=9223372036"` // at most what a time.Duration holds
 	Background     bool              `json:"background,omitempty"`
 }
 

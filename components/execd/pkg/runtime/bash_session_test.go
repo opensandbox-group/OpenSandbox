@@ -21,9 +21,15 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -875,6 +881,234 @@ func TestBashSession_DeleteBashSessionKillsRunningProcess(t *testing.T) {
 	require.ErrorIs(t, err, ErrContextNotFound)
 }
 
+func TestBashSession_TimeoutWithDetachedChild(t *testing.T) {
+	requireBash(t)
+	requireSetsid(t)
+
+	pidFile := filepath.Join(t.TempDir(), "escaped.pid")
+	shellPidFile := filepath.Join(t.TempDir(), "shell.pid")
+	workDir := t.TempDir()
+	otherDir := t.TempDir()
+	session := newBashSession("", map[string]string{
+		"ESCAPED_PID_FILE": pidFile,
+		"SHELL_PID_FILE":   shellPidFile,
+	})
+	t.Cleanup(func() { _ = session.close() })
+	t.Cleanup(func() { killPIDFromFile(pidFile) })
+	require.NoError(t, session.start())
+
+	require.NoError(t, session.run(context.Background(), &ExecuteCodeRequest{
+		Code:    "cd " + shellEscape(workDir) + "\nexport KEEP_ME=kept",
+		Timeout: 5 * time.Second,
+	}))
+
+	start := time.Now()
+	err := session.run(context.Background(), &ExecuteCodeRequest{
+		Code: `echo $$ > "$SHELL_PID_FILE"
+cd ` + shellEscape(otherDir) + `
+export KEEP_ME=mutated
+setsid sh -c 'echo $$ > "$ESCAPED_PID_FILE"; exec sleep 30' &`,
+		Timeout: 300 * time.Millisecond,
+	})
+	elapsed := time.Since(start)
+	require.ErrorContains(t, err, "timeout after")
+	require.Less(t, elapsed, 2*time.Second, "timed-out run hung on the detached child holding stdout")
+	waitForPIDFile(t, pidFile, time.Second)
+	shellPID := waitForPIDFile(t, shellPidFile, time.Second)
+	requireLinuxProcessReaped(t, shellPID)
+
+	session.mu.Lock()
+	gotEnv := session.env["KEEP_ME"]
+	gotCwd := session.cwd
+	session.mu.Unlock()
+	require.Equal(t, "kept", gotEnv)
+	require.Equal(t, workDir, gotCwd)
+
+	var stdoutLines []string
+	require.NoError(t, session.run(context.Background(), &ExecuteCodeRequest{
+		Code:    `printf '%s\n' "$KEEP_ME"; pwd`,
+		Timeout: 5 * time.Second,
+		Hooks:   ExecuteResultHook{OnExecuteStdout: func(line string) { stdoutLines = append(stdoutLines, line) }},
+	}))
+	require.Contains(t, stdoutLines, "kept\n")
+	require.Contains(t, stdoutLines, workDir+"\n")
+}
+
+func TestBashSession_InterruptWithDetachedChild(t *testing.T) {
+	requireBash(t)
+	requireSetsid(t)
+
+	pidFile := filepath.Join(t.TempDir(), "escaped.pid")
+	workDir := t.TempDir()
+	otherDir := t.TempDir()
+	session := newBashSession("", map[string]string{"ESCAPED_PID_FILE": pidFile})
+	t.Cleanup(func() { _ = session.close() })
+	t.Cleanup(func() { killPIDFromFile(pidFile) })
+	require.NoError(t, session.start())
+
+	require.NoError(t, session.run(context.Background(), &ExecuteCodeRequest{
+		Code:    "cd " + shellEscape(workDir) + "\nexport KEEP_ME=kept",
+		Timeout: 5 * time.Second,
+	}))
+
+	runDone := make(chan error, 1)
+	safego.Go(func() {
+		runDone <- session.run(context.Background(), &ExecuteCodeRequest{
+			Code: `cd ` + shellEscape(otherDir) + `
+export KEEP_ME=mutated
+setsid sh -c 'echo $$ > "$ESCAPED_PID_FILE"; exec sleep 30' &`,
+			Timeout: 60 * time.Second,
+		})
+	})
+	waitForPIDFile(t, pidFile, 3*time.Second)
+	require.Eventually(t, func() bool {
+		session.mu.Lock()
+		defer session.mu.Unlock()
+		return len(session.activeRuns) > 0
+	}, 3*time.Second, 10*time.Millisecond)
+
+	start := time.Now()
+	session.interrupt()
+	select {
+	case <-runDone:
+	case <-time.After(2 * time.Second):
+		require.Fail(t, "interrupted run did not return within 2s")
+	}
+	require.Less(t, time.Since(start), 2*time.Second, "interrupted run hung on the detached child holding stdout")
+
+	session.mu.Lock()
+	gotEnv := session.env["KEEP_ME"]
+	gotCwd := session.cwd
+	session.mu.Unlock()
+	require.Equal(t, "kept", gotEnv)
+	require.Equal(t, workDir, gotCwd)
+
+	var stdoutLines []string
+	require.NoError(t, session.run(context.Background(), &ExecuteCodeRequest{
+		Code:    `printf '%s\n' "$KEEP_ME"; pwd`,
+		Timeout: 5 * time.Second,
+		Hooks:   ExecuteResultHook{OnExecuteStdout: func(line string) { stdoutLines = append(stdoutLines, line) }},
+	}))
+	require.Contains(t, stdoutLines, "kept\n")
+	require.Contains(t, stdoutLines, workDir+"\n")
+}
+
+func TestBashSession_DeleteWithDetachedChild(t *testing.T) {
+	requireBash(t)
+	requireSetsid(t)
+
+	pidFile := filepath.Join(t.TempDir(), "escaped.pid")
+	t.Setenv("BASH_SESSION_ESCAPED_PID_FILE", pidFile)
+	t.Cleanup(func() { killPIDFromFile(pidFile) })
+
+	c := NewController("", "")
+	sessionID, err := c.CreateBashSession(&CreateContextRequest{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = c.DeleteBashSession(sessionID) })
+
+	runDone := make(chan error, 1)
+	req := &ExecuteCodeRequest{
+		Language: Bash,
+		Context:  sessionID,
+		Code:     `setsid sh -c 'echo $$ > "$BASH_SESSION_ESCAPED_PID_FILE"; exec sleep 30' &`,
+		Timeout:  60 * time.Second,
+	}
+	safego.Go(func() { runDone <- c.RunInBashSession(context.Background(), req) })
+
+	waitForPIDFile(t, pidFile, 3*time.Second)
+	start := time.Now()
+	require.NoError(t, c.DeleteBashSession(sessionID))
+	select {
+	case <-runDone:
+	case <-time.After(2 * time.Second):
+		require.Fail(t, "RunInBashSession did not return within 2s after DeleteBashSession")
+	}
+	require.Less(t, time.Since(start), 2*time.Second, "close hung on the detached child holding stdout")
+}
+
+// Interrupting a session stops its running command and keeps the session,
+// as an isolated session does; DELETE /session is what ends it.
+func TestBashSession_InterruptKeepsSession(t *testing.T) {
+	requireBash(t)
+
+	c := NewController("", "")
+	sessionID, err := c.CreateBashSession(&CreateContextRequest{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = c.DeleteBashSession(sessionID) })
+	run := func(code string, hooks ExecuteResultHook) error {
+		return c.RunInBashSession(context.Background(), &ExecuteCodeRequest{
+			Language: Bash,
+			Context:  sessionID,
+			Code:     code,
+			Timeout:  60 * time.Second,
+			Hooks:    hooks,
+		})
+	}
+	require.NoError(t, run("export FOO=kept", ExecuteResultHook{}))
+
+	runDone := make(chan error, 1)
+	safego.Go(func() { runDone <- run("sleep 30", ExecuteResultHook{}) })
+	session := c.getBashSession(sessionID)
+	require.Eventually(t, func() bool {
+		session.mu.Lock()
+		defer session.mu.Unlock()
+		return len(session.activeRuns) > 0
+	}, 3*time.Second, 10*time.Millisecond)
+
+	require.NoError(t, c.Interrupt(sessionID))
+	select {
+	case <-runDone:
+	case <-time.After(3 * time.Second):
+		require.Fail(t, "the interrupted run did not return within 3s")
+	}
+
+	var stdout []string
+	require.NoError(t, run("echo $FOO", ExecuteResultHook{
+		OnExecuteStdout: func(text string) { stdout = append(stdout, text) },
+	}))
+	require.Equal(t, []string{"kept\n"}, stdout)
+}
+
+// An interrupt that lands after the run reported init but before its process
+// is tracked still stops that run.
+func TestBashSession_InterruptStopsRunStillStarting(t *testing.T) {
+	session := newBashSession("", nil)
+	require.NoError(t, session.start())
+	t.Cleanup(func() { _ = session.close() })
+
+	start := time.Now()
+	require.NoError(t, session.run(context.Background(), &ExecuteCodeRequest{
+		Code:    "sleep 30",
+		Timeout: 60 * time.Second,
+		Hooks: ExecuteResultHook{
+			OnExecuteInit: func(string) { session.interrupt() },
+		},
+	}))
+	require.Less(t, time.Since(start), 10*time.Second, "the interrupted run kept running")
+}
+
+// A run killed partway through the wrapper's environment dump leaves the
+// session environment as it was.
+func TestBashSession_IncompleteEnvDumpKeepsEnv(t *testing.T) {
+	session := newBashSession("", nil)
+	require.NoError(t, session.start())
+	t.Cleanup(func() { _ = session.close() })
+	run := func(code string, hooks ExecuteResultHook) {
+		require.NoError(t, session.run(context.Background(), &ExecuteCodeRequest{
+			Code: code, Timeout: 3 * time.Second, Hooks: hooks,
+		}))
+	}
+
+	run("export FOO=kept", ExecuteResultHook{})
+	run(fmt.Sprintf("printf '%%s\\n' %s 'declare -x ONLY=partial'; kill -KILL $$", envDumpStartMarker), ExecuteResultHook{})
+
+	var stdout []string
+	run("echo $FOO", ExecuteResultHook{
+		OnExecuteStdout: func(text string) { stdout = append(stdout, text) },
+	})
+	require.Equal(t, []string{"kept\n"}, stdout)
+}
+
 func TestBashSession_CloseWithNoActiveRun(t *testing.T) {
 	session := newBashSession("", nil)
 	require.NoError(t, session.start())
@@ -889,6 +1123,173 @@ func TestBashSession_CloseWithNoActiveRun(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		require.Fail(t, "close() did not return within 2s when no run was active")
+	}
+}
+
+func TestKillProcessGroupOnDoneStopWaitsForCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	released := false
+	releaseCancel := func() {
+		if !released {
+			released = true
+			close(release)
+		}
+	}
+	defer releaseCancel()
+
+	stop := killProcessGroupOnDone(ctx, func() {
+		close(entered)
+		<-release
+	})
+	cancel()
+
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		require.Fail(t, "cancel callback was not invoked")
+	}
+
+	stopped := make(chan struct{})
+	go func() {
+		stop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+		require.Fail(t, "stop returned while the cancel callback was still running")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	releaseCancel()
+	select {
+	case <-stopped:
+	case <-time.After(2 * time.Second):
+		require.Fail(t, "stop did not return after the cancel callback completed")
+	}
+
+	again := make(chan struct{})
+	go func() {
+		stop()
+		close(again)
+	}()
+	select {
+	case <-again:
+	case <-time.After(2 * time.Second):
+		require.Fail(t, "second stop call blocked")
+	}
+}
+
+func TestKillProcessGroupOnDoneStopPreventsCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var calls atomic.Int32
+	stop := killProcessGroupOnDone(ctx, func() { calls.Add(1) })
+	stop()
+	stop()
+	cancel()
+	time.Sleep(50 * time.Millisecond)
+	require.Zero(t, calls.Load(), "cancel callback ran after stop")
+}
+
+func TestManagedProcessCancelAfterWaitDoesNotInvokeCallback(t *testing.T) {
+	cmd := exec.Command("sh", "-c", "exit 0")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	mp, err := launchManaged(cmd)
+	require.NoError(t, err)
+	require.NoError(t, mp.Wait())
+	require.Equal(t, 0, mp.ExitCode())
+
+	var invoked atomic.Bool
+	mp.Cancel(func() { invoked.Store(true) })
+	require.False(t, invoked.Load(), "Cancel invoked its callback after the process was reaped")
+}
+
+func TestManagedProcessCancelAfterWaitConcurrent(t *testing.T) {
+	for i := 0; i < 50; i++ {
+		cmd := exec.Command("sh", "-c", "exit 0")
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		mp, err := launchManaged(cmd)
+		require.NoError(t, err)
+
+		var waitReturned atomic.Bool
+		var callbackAfterWait atomic.Bool
+		waitDone := make(chan error, 1)
+		go func() {
+			err := mp.Wait()
+			waitReturned.Store(true)
+			waitDone <- err
+		}()
+
+		cancelDone := make(chan struct{})
+		go func() {
+			defer close(cancelDone)
+			mp.Cancel(func() {
+				if waitReturned.Load() {
+					callbackAfterWait.Store(true)
+				}
+			})
+		}()
+
+		require.NoError(t, <-waitDone)
+		<-cancelDone
+		require.False(t, callbackAfterWait.Load(), "iteration %d: Cancel invoked its callback after Wait returned", i)
+
+		var late atomic.Bool
+		mp.Cancel(func() { late.Store(true) })
+		require.False(t, late.Load(), "iteration %d: late Cancel invoked its callback after reap", i)
+	}
+}
+
+func TestBashSessionConcurrentRunInterruptClose(t *testing.T) {
+	requireBash(t)
+
+	for iter := 0; iter < 3; iter++ {
+		session := newBashSession("", nil)
+		require.NoError(t, session.start())
+
+		var wg sync.WaitGroup
+		for worker := 0; worker < 4; worker++ {
+			wg.Add(1)
+			go func(worker int) {
+				defer wg.Done()
+				for j := 0; j < 3; j++ {
+					_ = session.run(context.Background(), &ExecuteCodeRequest{
+						Code:    fmt.Sprintf("echo run-%d-%d; sleep 0.02", worker, j),
+						Timeout: 2 * time.Second,
+						Hooks:   ExecuteResultHook{OnExecuteStdout: func(string) {}},
+					})
+				}
+			}(worker)
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 8; j++ {
+				session.interrupt()
+				time.Sleep(5 * time.Millisecond)
+			}
+		}()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			time.Sleep(15 * time.Millisecond)
+			_ = session.close()
+		}()
+
+		done := make(chan struct{})
+		go func() {
+			wg.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(8 * time.Second):
+			require.Fail(t, "concurrent run/interrupt/close deadlocked")
+		}
+		_ = session.close()
 	}
 }
 
@@ -1282,4 +1683,60 @@ func TestScanLineFragments_DoesNotSplitRune(t *testing.T) {
 	require.Len(t, fragments, 2)
 	require.Len(t, fragments[0].text, maxScanLineBytes-1)
 	require.Equal(t, long, fragments[0].text+fragments[1].text)
+}
+
+func requireSetsid(t *testing.T) {
+	t.Helper()
+	if _, err := exec.LookPath("setsid"); err != nil {
+		t.Skip("setsid not found in PATH")
+	}
+}
+
+func readPIDFromFile(path string) (int, bool) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0, false
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil || pid <= 0 {
+		return 0, false
+	}
+	return pid, true
+}
+
+func waitForPIDFile(t *testing.T, path string, timeout time.Duration) int {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		_, ok := readPIDFromFile(path)
+		return ok
+	}, timeout, 10*time.Millisecond, "pid file %s was not written", path)
+	pid, ok := readPIDFromFile(path)
+	require.True(t, ok, "pid file %s does not contain a pid", path)
+	return pid
+}
+
+func killPIDFromFile(path string) {
+	pid, ok := readPIDFromFile(path)
+	if !ok {
+		return
+	}
+	_ = syscall.Kill(pid, syscall.SIGKILL)
+}
+
+func requireLinuxProcessReaped(t *testing.T, pid int) {
+	t.Helper()
+	if runtime.GOOS != "linux" {
+		return
+	}
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if os.IsNotExist(err) {
+		return
+	}
+	require.NoError(t, err)
+	// The state field follows the parenthesized comm, which may contain spaces.
+	end := strings.LastIndexByte(string(data), ')')
+	require.Greater(t, end, 0, "unexpected /proc stat format: %q", string(data))
+	fields := strings.Fields(string(data[end+1:]))
+	require.NotEmpty(t, fields, "unexpected /proc stat format: %q", string(data))
+	require.NotEqual(t, "Z", fields[0], "process %d was left as an unreaped zombie", pid)
 }

@@ -74,6 +74,10 @@ type CodeInterpreter struct {
 
 // CreateCodeInterpreter creates a sandbox with the code-interpreter image
 // and returns a CodeInterpreter wrapping it.
+//
+// If the built-in execd ping or runtime readiness check receives HTTP 401 or
+// 403, CreateCodeInterpreter returns the *APIError instead of waiting for the
+// ready timeout.
 func CreateCodeInterpreter(ctx context.Context, config ConnectionConfig, opts CodeInterpreterCreateOptions) (*CodeInterpreter, error) {
 	image := opts.Image
 	if image == "" {
@@ -172,6 +176,10 @@ func (ci *CodeInterpreter) waitRuntimeReady(ctx context.Context, timeout, interv
 		case err == nil && runtimeProbeSucceeded(exec):
 			return nil
 		case err != nil:
+			// A rejected credential cannot recover by polling the same token.
+			if isReadinessAuthError(err) {
+				return err
+			}
 			lastErr = fmt.Errorf("code interpreter runtime (jupyter) readiness probe: %w", err)
 		default:
 			lastErr = fmt.Errorf("code interpreter runtime (jupyter) is not serving")

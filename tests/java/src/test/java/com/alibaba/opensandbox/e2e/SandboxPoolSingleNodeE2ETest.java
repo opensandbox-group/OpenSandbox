@@ -1308,7 +1308,8 @@ public class SandboxPoolSingleNodeE2ETest extends BaseE2ETest {
     @DisplayName("RETRY_NEXT_IDLE skips stale idle candidate and returns healthy warm sandbox")
     @Timeout(value = 4, unit = TimeUnit.MINUTES)
     void testRetryNextIdleSkipsStaleAndReturnsHealthyWarm() throws Exception {
-        // Pre-inject stale before start so FIFO acquisition must retry before reaching the healthy idle.
+        // Pre-inject stale before start so FIFO acquisition must retry before reaching the healthy
+        // idle.
         pool.shutdown(false);
 
         String mixedTag =

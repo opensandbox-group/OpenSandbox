@@ -67,6 +67,10 @@ func (c *PTYController) CreatePTYSession() {
 	}
 	_, err := codeRunner.CreatePTYSession(id, req.Cwd, command)
 	if err != nil {
+		if errors.Is(err, runtime.ErrInvalidContextCwd) {
+			c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest, err.Error())
+			return
+		}
 		c.RespondError(
 			http.StatusInternalServerError,
 			model.ErrorCodeRuntimeError,

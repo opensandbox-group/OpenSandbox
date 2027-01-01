@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING, Dict, List, Optional, Sequence
 
 from fastapi import HTTPException, status
 
+from opensandbox_server.constants import DNS_SUBDOMAIN_PATTERN
 from opensandbox_server.services.constants import RESERVED_LABEL_PREFIX, SandboxErrorCodes
 
 if TYPE_CHECKING:
@@ -53,8 +54,7 @@ def ensure_entrypoint(entrypoint: Sequence[str]) -> None:
         )
 
 
-DNS_LABEL_PATTERN = r"[a-z0-9]([-a-z0-9]*[a-z0-9])?"
-DNS_SUBDOMAIN_RE = re.compile(rf"^(?:{DNS_LABEL_PATTERN}\.)*{DNS_LABEL_PATTERN}$")
+DNS_SUBDOMAIN_RE = re.compile(DNS_SUBDOMAIN_PATTERN)
 LABEL_NAME_RE = re.compile(r"^[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$")
 LABEL_VALUE_RE = re.compile(r"^([A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?)?$")
 HOST_PATH_RE = re.compile(r"^(/|[A-Za-z]:[\\/])")
@@ -252,7 +252,6 @@ def ensure_platform_valid(platform: Optional["PlatformSpec"]) -> None:
 
 
 VOLUME_NAME_RE = re.compile(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
-K8S_RESOURCE_NAME_RE = re.compile(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
 
 
 def ensure_valid_volume_name(name: str) -> None:
@@ -424,7 +423,7 @@ def ensure_valid_pvc_name(claim_name: str) -> None:
                 "message": f"PVC claim name '{claim_name}' exceeds maximum length of 253 characters.",
             },
         )
-    if not K8S_RESOURCE_NAME_RE.fullmatch(claim_name):
+    if not DNS_SUBDOMAIN_RE.fullmatch(claim_name):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={
@@ -674,19 +673,53 @@ def ensure_volumes_valid(
             ensure_valid_ossfs_volume(volume.ossfs)
 
 
+def parse_metadata_query(
+    metadata: Optional[str],
+    *,
+    keep_empty: bool = False,
+) -> Optional[Dict[str, str]]:
+    """Parse URL-encoded metadata filter query string (`key=value&k2=v2`) into a dict."""
+    if not metadata:
+        return None
+    from urllib.parse import parse_qsl
+
+    try:
+        parsed = dict(parse_qsl(metadata, keep_blank_values=True, strict_parsing=True))
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": "INVALID_METADATA_FORMAT",
+                "message": f"Invalid metadata format: {exc}",
+            },
+        ) from exc
+    if not parsed and not keep_empty:
+        return None
+    return parsed
+
+
 __all__ = [
+    "RESERVED_METADATA_LABEL_PREFIXES",
+    "calculate_expiration_or_raise",
+    "ensure_credential_proxy_configured",
+    "ensure_egress_configured",
+    "ensure_egress_runtime_compatible",
     "ensure_entrypoint",
     "ensure_future_expiration",
-    "ensure_valid_port",
-    "ensure_platform_valid",
     "ensure_metadata_labels",
-    "ensure_egress_configured",
-    "ensure_credential_proxy_configured",
-    "ensure_valid_volume_name",
-    "ensure_valid_mount_path",
-    "ensure_valid_sub_path",
+    "ensure_platform_valid",
+    "ensure_timeout_within_limit",
     "ensure_valid_host_path",
-    "ensure_valid_pvc_name",
+    "ensure_valid_mount_path",
     "ensure_valid_ossfs_volume",
+    "ensure_valid_port",
+    "ensure_valid_pvc_name",
+    "ensure_valid_sub_path",
+    "ensure_valid_volume_name",
     "ensure_volumes_valid",
+    "is_valid_label_key",
+    "is_valid_label_value",
+    "normalize_network_policy_action",
+    "normalize_network_policy_actions",
+    "parse_metadata_query",
 ]

@@ -154,25 +154,54 @@ class SandboxRateLimitException
  * [waited] carries the total wall-clock time spent across waits, retries, and
  * request time.
  */
-class SandboxWakeTimeoutException
+class SandboxWakeTimeoutException : SandboxApiException {
+    val attempts: Int
+    val waited: Duration
+
+    // Preserves the original 7-parameter JVM overloads and Kotlin synthetic
+    // $default constructor descriptor for binary compatibility with older callers.
     @JvmOverloads
     constructor(
         message: String? = null,
         cause: Throwable? = null,
-        val attempts: Int = 0,
-        val waited: Duration = Duration.ZERO,
+        attempts: Int = 0,
+        waited: Duration = Duration.ZERO,
         error: SandboxError = SandboxError(SandboxError.WAKE_TIMEOUT, message),
         requestId: String? = null,
         responseBody: String? = null,
-    ) : SandboxApiException(
-            message = message,
-            cause = cause,
-            statusCode = 503,
-            error = error,
-            requestId = requestId,
-            responseBody = responseBody,
-            isRetryable = false,
-        )
+    ) : this(
+        message = message,
+        cause = cause,
+        attempts = attempts,
+        waited = waited,
+        error = error,
+        requestId = requestId,
+        responseBody = responseBody,
+        statusCode = 503,
+    )
+
+    constructor(
+        message: String?,
+        cause: Throwable?,
+        attempts: Int,
+        waited: Duration,
+        error: SandboxError,
+        requestId: String?,
+        responseBody: String?,
+        statusCode: Int,
+    ) : super(
+        message = message,
+        cause = cause,
+        statusCode = statusCode,
+        error = error,
+        requestId = requestId,
+        responseBody = responseBody,
+        isRetryable = false,
+    ) {
+        this.attempts = attempts
+        this.waited = waited
+    }
+}
 
 /**
  * Thrown when the control plane reports that the target sandbox instance does not exist.
@@ -474,6 +503,15 @@ data class SandboxError(
 
         /** The requested file or directory does not exist (server responds with HTTP 404). */
         const val FILE_NOT_FOUND = "FILE_NOT_FOUND"
+
+        /** execd ended a filesystem watch with an `error` event. */
+        const val FILESYSTEM_WATCH_FAILED = "FILESYSTEM_WATCH_FAILED"
+
+        /**
+         * A filesystem watch stream ended without the watched directory going away
+         * or an `error` event, so changes after that point were not seen.
+         */
+        const val FILESYSTEM_WATCH_INTERRUPTED = "FILESYSTEM_WATCH_INTERRUPTED"
 
         /**
          * The target sandbox instance does not exist on the runtime backend. Reported bare

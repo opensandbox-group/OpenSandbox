@@ -274,6 +274,7 @@ class MitmproxyRuntimeRegressionTest(unittest.TestCase):
                 **os.environ,
                 "OPENSANDBOX_CREDENTIAL_PROXY_SOCKET": cls._vault_path,
                 "OPENSANDBOX_TEST_UPSTREAM_PORT": str(cls._upstream_port),
+                "OPENSANDBOX_EGRESS_ACTIVE_VAULT_TIMEOUT_MS": "200",
             },
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,

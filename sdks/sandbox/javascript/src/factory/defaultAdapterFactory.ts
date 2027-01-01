@@ -131,7 +131,11 @@ export class DefaultAdapterFactory implements AdapterFactory {
       baseUrl: opts.lifecycleBaseUrl,
       apiKey: opts.connectionConfig.apiKey,
       headers: opts.connectionConfig.headers,
-      fetch: opts.connectionConfig.fetch,
+      fetch: withRedirectGuard(
+        opts.connectionConfig.fetch,
+        opts.lifecycleBaseUrl,
+        opts.connectionConfig.requestTimeoutSeconds,
+      ),
     }));
     return { sandboxes, diagnostics };
   }
@@ -172,6 +176,7 @@ export class DefaultAdapterFactory implements AdapterFactory {
       baseUrl: opts.execdBaseUrl,
       fetch: execdFetch,
       uploadFetch: execdUploadFetch,
+      sseFetch: execdSseFetch,
       headers,
     });
     const commands = new CommandsAdapter(execdClient, {

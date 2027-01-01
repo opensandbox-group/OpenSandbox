@@ -51,6 +51,10 @@ import com.alibaba.opensandbox.sandbox.api.diagnostic.infrastructure.ClientError
 import com.alibaba.opensandbox.sandbox.api.diagnostic.infrastructure.ClientException as DiagnosticClientException
 import com.alibaba.opensandbox.sandbox.api.diagnostic.infrastructure.ServerError as DiagnosticServerError
 import com.alibaba.opensandbox.sandbox.api.diagnostic.infrastructure.ServerException as DiagnosticServerException
+import com.alibaba.opensandbox.sandbox.api.egress.infrastructure.ClientError as EgressClientError
+import com.alibaba.opensandbox.sandbox.api.egress.infrastructure.ClientException as EgressClientException
+import com.alibaba.opensandbox.sandbox.api.egress.infrastructure.ServerError as EgressServerError
+import com.alibaba.opensandbox.sandbox.api.egress.infrastructure.ServerException as EgressServerException
 import com.alibaba.opensandbox.sandbox.api.execd.infrastructure.ApiResponse as ExecdApiResponse
 import com.alibaba.opensandbox.sandbox.api.execd.infrastructure.ClientError as ExecdClientError
 import com.alibaba.opensandbox.sandbox.api.execd.infrastructure.ClientException as ExecdClientException
@@ -100,11 +104,12 @@ private fun buildSandboxApiException(
     errorBody: Any? = null,
     requestId: String? = null,
     retryAfter: Duration? = null,
+    includeRawBodyInError: Boolean = true,
 ): SandboxApiException {
     val sandboxError =
         parseSandboxError(errorBody) ?: when {
             statusCode == 429 -> SandboxError(SandboxError.RATE_LIMIT, message)
-            errorBody is String -> SandboxError(UNEXPECTED_RESPONSE, errorBody)
+            includeRawBodyInError && errorBody is String -> SandboxError(UNEXPECTED_RESPONSE, errorBody)
             else -> SandboxError(UNEXPECTED_RESPONSE)
         }
     val responseBody = errorBody as? String
@@ -201,6 +206,23 @@ fun Response.toSandboxApiException(
         retryAfter = parseRetryAfter(header("Retry-After")),
     )
 
+/**
+ * Sanitized variant for Credential Vault endpoints: preserves [SandboxApiException.responseBody]
+ * for programmatic callers without copying unparsed raw bodies into [SandboxError.message].
+ */
+internal fun Response.toSanitizedSandboxApiException(
+    responseBody: String? = body?.string(),
+    message: (statusCode: Int, responseBody: String?) -> String,
+): SandboxApiException =
+    buildSandboxApiException(
+        message = message(code, responseBody),
+        statusCode = code,
+        errorBody = responseBody,
+        requestId = header("X-Request-ID"),
+        retryAfter = parseRetryAfter(header("Retry-After")),
+        includeRawBodyInError = false,
+    )
+
 /** Build the same error surface from an execd generated-client HTTP response. */
 internal fun ExecdApiResponse<*>.toSandboxApiException(message: (statusCode: Int, responseBody: String?) -> String): SandboxApiException {
     val errorBody: Any? =
@@ -225,6 +247,7 @@ fun Exception.toSandboxException(): SandboxException {
         is ClientException, is ServerException,
         is ExecdClientException, is ExecdServerException,
         is DiagnosticClientException, is DiagnosticServerException,
+        is EgressClientException, is EgressServerException,
         -> this.toApiException()
         // The retry interceptor exhausted the overall deadline before the next
         // attempt: surface as a timeout, never retryable.
@@ -295,6 +318,8 @@ private fun Exception.toApiException(): SandboxApiException {
             is ExecdServerException -> this.statusCode to this.response
             is DiagnosticClientException -> this.statusCode to this.response
             is DiagnosticServerException -> this.statusCode to this.response
+            is EgressClientException -> this.statusCode to this.response
+            is EgressServerException -> this.statusCode to this.response
             else -> 0 to null
         }
 
@@ -306,6 +331,8 @@ private fun Exception.toApiException(): SandboxApiException {
             is ExecdServerError<*> -> rawResponse.headers
             is DiagnosticClientError<*> -> rawResponse.headers
             is DiagnosticServerError<*> -> rawResponse.headers
+            is EgressClientError<*> -> rawResponse.headers
+            is EgressServerError<*> -> rawResponse.headers
             else -> null
         }
 
@@ -319,6 +346,8 @@ private fun Exception.toApiException(): SandboxApiException {
             is ExecdClientError<*> -> rawResponse.body
             is DiagnosticClientError<*> -> rawResponse.body
             is DiagnosticServerError<*> -> rawResponse.body
+            is EgressClientError<*> -> rawResponse.body
+            is EgressServerError<*> -> rawResponse.body
             else -> null
         }
 

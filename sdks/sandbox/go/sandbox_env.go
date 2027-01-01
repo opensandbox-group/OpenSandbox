@@ -30,15 +30,17 @@ func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
+var doubleQuotedReplacer = strings.NewReplacer(
+	`\`, `\\`,
+	`"`, `\"`,
+	"\n", `\n`,
+	"\r", `\r`,
+	"\t", `\t`,
+)
+
 // escapeDoubleQuoted escapes a value for the runtime env file's double-quoted form.
 func escapeDoubleQuoted(value string) string {
-	return strings.NewReplacer(
-		`\`, `\\`,
-		`"`, `\"`,
-		"\n", `\n`,
-		"\r", `\r`,
-		"\t", `\t`,
-	).Replace(value)
+	return doubleQuotedReplacer.Replace(value)
 }
 
 // buildSetEnvCommand builds the sandbox-side snippet that appends KEY=VALUE to
@@ -65,6 +67,12 @@ func buildSetEnvCommand(key, value string) (string, error) {
 	return strings.Join([]string{
 		fmt.Sprintf("if [ -z \"${EXECD_ENVS:-}\" ]; then printf '%%s\\n' 'EXECD_ENVS is not set; cannot persist environment variable %s' >&2; exit 1; fi", key),
 		`mkdir -p "$(dirname "$EXECD_ENVS")"`,
+		// Command substitution strips LF. If tail fails, execd ignores extra blank lines.
+		`if [ -s "$EXECD_ENVS" ]; then`,
+		`  if ! last=$(tail -c 1 2>/dev/null < "$EXECD_ENVS") || [ -n "$last" ]; then`,
+		`    printf '\n' >> "$EXECD_ENVS" || exit 1`,
+		`  fi`,
+		`fi`,
 		fmt.Sprintf("printf '%%s\\n' %s >> \"$EXECD_ENVS\"", shellQuote(entry)),
 	}, "\n"), nil
 }

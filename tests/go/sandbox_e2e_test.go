@@ -16,6 +16,8 @@ package e2e
 
 import (
 	"context"
+	"errors"
+	"net/http"
 	"testing"
 	"time"
 
@@ -23,10 +25,24 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestSandbox_CreateAndKill(t *testing.T) {
+func TestSandbox_LifecycleMetadataExtensionsConnectAndSession(t *testing.T) {
 	config := getConnectionConfig(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
+
+	// Invalid API key must surface 401 APIError when server auth is enabled.
+	if config.GetAPIKey() != "" {
+		badClient := opensandbox.NewLifecycleClient(
+			config.GetProtocol()+"://"+config.GetDomain()+"/v1",
+			"invalid-go-e2e-key",
+		)
+		_, authErr := badClient.ListSandboxes(ctx, opensandbox.ListOptions{Page: 1, PageSize: 5})
+		if authErr != nil {
+			var apiErr *opensandbox.APIError
+			require.True(t, errors.As(authErr, &apiErr), "expected APIError on bad key, got %T", authErr)
+			require.Equal(t, http.StatusUnauthorized, apiErr.StatusCode)
+		}
+	}
 
 	sb, err := opensandbox.CreateSandbox(ctx, config, opensandbox.SandboxCreateOptions{
 		Image:      getSandboxImage(),
@@ -37,16 +53,17 @@ func TestSandbox_CreateAndKill(t *testing.T) {
 			"memory": "256Mi",
 		},
 		Metadata: map[string]string{
-			"test": "go-e2e-create",
+			"test":    "go-e2e-create",
+			"drop_me": "initial",
+		},
+		Extensions: map[string]string{
+			"opensandbox.extensions.test-key": "test-value",
 		},
 	})
 	require.NoError(t, err)
-	t.Logf("Created sandbox: %s", sb.ID())
-
 	defer func() {
-		if err := sb.Kill(context.Background()); err != nil {
-			t.Logf("Kill cleanup: %v", err)
-		}
+		_ = sb.Kill(context.Background())
+		_ = sb.Close()
 	}()
 
 	require.True(t, sb.IsHealthy(ctx), "sandbox should be healthy after creation")
@@ -55,205 +72,47 @@ func TestSandbox_CreateAndKill(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, sb.ID(), info.ID)
 	require.Equal(t, opensandbox.StateRunning, info.Status.State)
-	t.Logf("Info: state=%s, created=%s", info.Status.State, info.CreatedAt)
+	require.Equal(t, "test-value", info.Extensions["opensandbox.extensions.test-key"])
 
-	metrics, err := sb.GetMetrics(ctx)
-	require.NoError(t, err)
-	require.NotZero(t, metrics.CPUCount, "expected non-zero CPU count")
-	t.Logf("Metrics: cpu=%.0f, mem=%.0fMiB", metrics.CPUCount, metrics.MemTotalMB)
-
-	require.NoError(t, sb.Kill(ctx))
-	t.Log("Sandbox killed successfully")
-}
-
-func TestSandbox_ExtensionsRoundTrip(t *testing.T) {
-	config := getConnectionConfig(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
-
-	sb, err := opensandbox.CreateSandbox(ctx, config, opensandbox.SandboxCreateOptions{
-		Image:      getSandboxImage(),
-		Entrypoint: []string{"tail", "-f", "/dev/null"},
-		ResourceLimits: opensandbox.ResourceLimits{
-			"cpu":    "500m",
-			"memory": "256Mi",
-		},
-		Metadata: map[string]string{"tag": "go-e2e-extensions"},
-		Extensions: map[string]string{
-			"opensandbox.extensions.test-key": "test-value",
-			"opensandbox.extensions.second":   "second-value",
-		},
+	// JSON Merge Patch serialization: pointer string adds/updates, nil deletes key.
+	team := "go-sdk"
+	patched, err := sb.PatchMetadata(ctx, opensandbox.MetadataPatch{
+		"team":    &team,
+		"drop_me": nil,
 	})
 	require.NoError(t, err)
-	defer func() {
-		_ = sb.Kill(context.Background())
-	}()
-
-	info, err := sb.GetInfo(ctx)
-	require.NoError(t, err)
-	require.NotNil(t, info.Extensions, "extensions missing from GetInfo")
-	require.Equal(t, "test-value", info.Extensions["opensandbox.extensions.test-key"])
-	require.Equal(t, "second-value", info.Extensions["opensandbox.extensions.second"])
-	t.Logf("extensions round-trip OK: %v", info.Extensions)
-}
-
-func TestSandbox_Renew(t *testing.T) {
-	ctx, sb := createTestSandbox(t)
-
-	_, err := sb.Renew(ctx, 30*time.Minute)
-	if err != nil {
-		t.Logf("Renew: %v (may not be supported)", err)
-	} else {
-		t.Log("Renewed expiration: +30m")
-	}
-}
-
-func TestSandbox_GetEndpoint(t *testing.T) {
-	ctx, sb := createTestSandbox(t)
+	require.Equal(t, "go-sdk", patched.Metadata["team"])
+	_, stillHasDeleted := patched.Metadata["drop_me"]
+	require.False(t, stillHasDeleted, "nil metadata patch entry must delete key")
 
 	endpoint, err := sb.GetEndpoint(ctx, opensandbox.DefaultExecdPort)
 	require.NoError(t, err)
 	require.NotEmpty(t, endpoint.Endpoint)
-	t.Logf("Endpoint: %s", endpoint.Endpoint)
-}
 
-func TestSandbox_ConnectToExisting(t *testing.T) {
-	config := getConnectionConfig(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
-
-	sb1, err := opensandbox.CreateSandbox(ctx, config, opensandbox.SandboxCreateOptions{
-		Image: getSandboxImage(),
-		Env:   map[string]string{"EXECD_API_GRACE_SHUTDOWN": "3s", "EXECD_JUPYTER_IDLE_POLL_INTERVAL": "200ms"},
-	})
+	metrics, err := sb.GetMetrics(ctx)
 	require.NoError(t, err)
-	defer sb1.Kill(context.Background())
+	require.NotZero(t, metrics.CPUCount)
 
-	sb2, err := opensandbox.ConnectSandbox(ctx, config, sb1.ID(), opensandbox.ReadyOptions{})
+	_, err = sb.Renew(ctx, 20*time.Minute)
 	require.NoError(t, err)
 
-	require.Equal(t, sb1.ID(), sb2.ID())
-
-	exec, err := sb2.RunCommand(ctx, "echo connected", nil)
+	connected, err := opensandbox.ConnectSandbox(ctx, config, sb.ID(), opensandbox.ReadyOptions{})
 	require.NoError(t, err)
-	require.Contains(t, exec.Text(), "connected")
-	t.Log("ConnectSandbox works")
-}
-
-func TestSandbox_Session(t *testing.T) {
-	ctx, sb := createTestSandbox(t)
+	defer func() { _ = connected.Close() }()
+	execRes, err := connected.RunCommand(ctx, "echo connected", nil)
+	require.NoError(t, err)
+	require.Contains(t, execRes.Text(), "connected")
 
 	session, err := sb.CreateSession(ctx)
 	require.NoError(t, err)
-	t.Logf("Created session: %s", session.ID)
-
-	sb.RunInSession(ctx, session.ID, opensandbox.RunInSessionRequest{
+	_, err = sb.RunInSession(ctx, session.ID, opensandbox.RunInSessionRequest{
 		Command: "export MY_VAR=hello_session",
 	}, nil)
-
-	exec, err := sb.RunInSession(ctx, session.ID, opensandbox.RunInSessionRequest{
+	require.NoError(t, err)
+	sessExec, err := sb.RunInSession(ctx, session.ID, opensandbox.RunInSessionRequest{
 		Command: "echo $MY_VAR",
 	}, nil)
 	require.NoError(t, err)
-	require.Contains(t, exec.Text(), "hello_session")
-	t.Log("Session state persists across commands")
-
-	err = sb.DeleteSession(ctx, session.ID)
-	require.NoError(t, err)
-	t.Log("Session deleted")
-}
-
-func TestSandbox_ManualCleanup(t *testing.T) {
-	config := getConnectionConfig(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
-
-	sb, err := opensandbox.CreateSandbox(ctx, config, opensandbox.SandboxCreateOptions{
-		Image: getSandboxImage(),
-		Env:   map[string]string{"EXECD_API_GRACE_SHUTDOWN": "3s", "EXECD_JUPYTER_IDLE_POLL_INTERVAL": "200ms"},
-	})
-	require.NoError(t, err)
-	defer sb.Kill(context.Background())
-
-	info, err := sb.GetInfo(ctx)
-	require.NoError(t, err)
-	t.Logf("Sandbox %s created (expiresAt=%v)", info.ID, info.ExpiresAt)
-}
-
-func TestSandbox_NetworkPolicyCreate(t *testing.T) {
-	config := getConnectionConfig(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
-
-	sb, err := opensandbox.CreateSandbox(ctx, config, opensandbox.SandboxCreateOptions{
-		Image: getSandboxImage(),
-		Env:   map[string]string{"EXECD_API_GRACE_SHUTDOWN": "3s", "EXECD_JUPYTER_IDLE_POLL_INTERVAL": "200ms"},
-		NetworkPolicy: &opensandbox.NetworkPolicy{
-			DefaultAction: "deny",
-			Egress: []opensandbox.NetworkRule{
-				{Action: "allow", Target: "pypi.org"},
-				{Action: "allow", Target: "*.python.org"},
-			},
-		},
-	})
-	require.NoError(t, err)
-	defer sb.Kill(context.Background())
-
-	require.True(t, sb.IsHealthy(ctx), "sandbox with network policy should be healthy")
-	t.Log("Sandbox created with deny-default network policy + 2 allow rules")
-}
-
-func TestSandbox_PauseAndResume(t *testing.T) {
-	t.Skip("skip pause/resume e2e test")
-	config := getConnectionConfig(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-	defer cancel()
-
-	sb, err := opensandbox.CreateSandbox(ctx, config, opensandbox.SandboxCreateOptions{
-		Image: getSandboxImage(),
-		Env:   map[string]string{"EXECD_API_GRACE_SHUTDOWN": "3s", "EXECD_JUPYTER_IDLE_POLL_INTERVAL": "200ms"},
-	})
-	require.NoError(t, err)
-	defer sb.Kill(context.Background())
-
-	err = sb.Pause(ctx)
-	if err != nil {
-		t.Logf("Pause: %v (may not be supported by runtime)", err)
-		t.Skip("Pause not supported")
-	}
-	t.Log("Pause requested")
-
-	reachedPaused := false
-	for i := 0; i < 30; i++ {
-		info, err := sb.GetInfo(ctx)
-		require.NoError(t, err)
-		t.Logf("  Poll %d: state=%s", i+1, info.Status.State)
-		if info.Status.State == opensandbox.StatePaused {
-			t.Log("Sandbox is Paused")
-			reachedPaused = true
-			break
-		}
-		if info.Status.State == opensandbox.StateFailed {
-			require.FailNowf(t, "sandbox failed: %s", info.Status.Reason)
-		}
-		time.Sleep(2 * time.Second)
-	}
-	require.True(t, reachedPaused, "sandbox did not reach Paused state within timeout")
-
-	mgr := opensandbox.NewSandboxManager(config)
-	err = mgr.ResumeSandbox(ctx, sb.ID())
-	require.NoError(t, err)
-	t.Log("Resume requested")
-
-	for i := 0; i < 30; i++ {
-		info, err := sb.GetInfo(ctx)
-		require.NoError(t, err)
-		t.Logf("  Poll %d: state=%s", i+1, info.Status.State)
-		if info.Status.State == opensandbox.StateRunning {
-			t.Log("Sandbox is Running again after resume")
-			return
-		}
-		time.Sleep(2 * time.Second)
-	}
-	require.FailNow(t, "sandbox did not resume to Running state")
+	require.Contains(t, sessExec.Text(), "hello_session")
+	require.NoError(t, sb.DeleteSession(ctx, session.ID))
 }

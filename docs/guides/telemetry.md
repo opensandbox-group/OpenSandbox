@@ -10,7 +10,7 @@ OpenSandbox components export OpenTelemetry metrics (and distributed traces on s
 | Component | Default Service / Scope | Exported Signals |
 |---|---|---|
 | [Lifecycle server](#lifecycle-server) | `opensandbox-server` | HTTP request histograms, SDK create latency, idle-pause counters, W3C traces |
-| [Kubernetes controller](#kubernetes-controller) | `opensandbox-controller` (`opensandbox/controller`) | Pool allocator histograms, capacity gauges (+ `controller-runtime` `/metrics`) |
+| [Kubernetes controller](#kubernetes-controller) | `opensandbox-controller` (`opensandbox/controller`) | Pool allocator and task startup histograms, capacity gauges (+ `controller-runtime` `/metrics`) |
 | [Execd](#execd) | `opensandbox-execd-<version>` (`opensandbox/execd`) | HTTP, command/code execution, CPU/memory/disk/network gauges, OOM kills |
 | [Egress sidecar](#egress-sidecar) | `opensandbox-egress-<version>` (`opensandbox/egress`) | DNS, policy denials, nftables updates, blocked-packet telemetry, quarantine, Fast Sandbox relay traces |
 | [Ingress gateway](#ingress-gateway) | `opensandbox-ingress-<version>` (`opensandbox/ingress`) | Proxied HTTP/WebSocket traffic, upstream dials, wake-on-access, W3C traces |
@@ -58,11 +58,15 @@ Set `OTEL_EXPORTER_OTLP_ENDPOINT` (or `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`) and
 | `controller.allocator.persist_alloc_state.duration` | Histogram | `s` | `namespace`, `pool_name`, `success` | API server patch latency for `alloc-status`. |
 | `controller.allocator.sync_alloc_result.duration` | Histogram | `s` | `namespace`, `pool_name`, `success` | Batch allocation sync round latency across pool sandboxes. |
 | `controller.allocator.sync_single_alloc_result.duration` | Histogram | `s` | `namespace`, `pool_name`, `success` | Per-sandbox allocation/release sync latency. |
+| `controller.task.startup.duration` | Histogram | `s` | `stage`, `success` | `recovery` measures a scheduler’s initial task-state collection from eligible Pods. `dispatch` measures the first task submission to each newly assigned Pod, including the executor response. Retries, periodic syncs, and releases are excluded. |
 | `controller.pool.pods` | ObservableGauge | `{pod}` | `namespace`, `pool_name`, `state` (`total`/`allocated`/`available`/`updated`) | Leader-reported Pool pod counts. |
+| `controller.pool.capacity` | ObservableGauge | `{pod}` | `namespace`, `pool_name`, `bound` (`pool_min`/`pool_max`/`buffer_min`/`buffer_max`) | Configured Pool capacity bounds from `capacitySpec`, for joining against `controller.pool.pods` in saturation dashboards and alerts. |
 | `controller.pool.cpu.requested` / `controller.pool.memory.requested` | ObservableGauge | `{cpu}` / `By` | `namespace`, `pool_name`, `state` | Leader-reported Pool requested CPU and memory. |
 | `controller.batchsandbox.count` | ObservableGauge | `{batchsandbox}` | `namespace`, `phase`, `allocation_mode` (`pool`/`direct`) | Active `BatchSandbox` count by phase. |
 | `controller.batchsandbox.pods` | ObservableGauge | `{pod}` | `namespace`, `state` (`desired`/`current`/`allocated`/`ready`), `allocation_mode` | `BatchSandbox` Pod counts. |
 | `controller.capacity.collect.duration` | ObservableGauge | `s` | — | Informer capacity-collection duration on the leader. |
+
+To investigate a slow dispatch, check the task executor’s `task startup` log entry. It reports the time the task manager received the request (`managerReceivedAt` in UTC), time before writing the task (`beforePersist`), the write duration (`persist`), and the executor start duration (`start`, omitted if the write failed). A successful start does not imply that execd is listening yet.
 
 ## Execd
 
@@ -81,6 +85,20 @@ Shared attributes: `sandbox_id` (from runtime binding or `OPENSANDBOX_ID`) and o
 | `execd.system.oom.kills` | Counter | `{kill}` | `level` (`local`/`descendant`) | Cgroup OOM kills (also logs victim candidates to `execd` stdout). |
 | `execd.isolation.session.count` | ObservableGauge | — | — | Active [Isolation Sessions](/guides/isolation-sessions). |
 
+### Sandbox pressure in local metrics
+
+`GET /metrics` and `GET /metrics/watch` include optional Linux pressure stall information (PSI) from the same resource snapshot. The values are kernel `avg10` percentages in the range 0–100.
+
+| Field | Time spent stalled |
+| --- | --- |
+| `cpu_some_pressure_avg10` | At least one task waiting for CPU time |
+| `mem_full_pressure_avg10` | All non-idle tasks stalled on memory |
+| `io_full_pressure_avg10` | All non-idle tasks stalled on I/O |
+
+Execd reports pressure for dedicated Linux cgroup v2 containers when it can identify the sandbox's own cgroup at the private mount root. If QoS moves processes into child cgroups, sampling stays at the original sandbox base. CPU and memory limits are optional. Each unavailable value is omitted independently and a measured zero is returned as a number. Pressure is omitted once the container enters runtime binding, including after a rolled-back initialization.
+
+In Go, use `GetMetricsWithPressure` for snapshots or decode `WatchMetrics` event data into `MetricsWithPressure`.
+
 ## Egress sidecar
 
 Configure per-sidecar OTLP export via `[egress].otlp_endpoint` in the server's `config.toml` (or `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` on the egress container). Use a **fully qualified domain name or IP** (not a bare single-label service name like `otel-collector`) so the automatic always-allow rule matches without search-domain `NXDOMAIN` failures.
@@ -89,14 +107,17 @@ Configure per-sidecar OTLP export via `[egress].otlp_endpoint` in the server's `
 |---|---|---|---|
 | `egress.dns.query.duration` | Histogram | `s` | Upstream DNS resolution latency across the resolver chain (`0.001s`–`600s` buckets). |
 | `egress.dns.query.failed_total` | Counter | — | Upstream DNS resolution failures by `reason` (`no_upstreams`, `upstream_error`, `empty_response`, `rcode`) — **alert on growth**. |
-| `egress.dns.reply.failed_total` | Counter | — | Local DNS reply write failures by `stage` — **alert on nonzero**. |
+| `egress.dns.reply.failed_total` | Counter | — | Local DNS reply write failures by `stage` (`malformed`, `unknown_source`, `deny`, `upstream_error`, `policy_error`, `answer`) — **alert on nonzero**. |
 | `egress.policy.denied_total` | Counter | — | DNS queries denied by policy (expected when workloads probe disallowed domains). |
 | `egress.nftables.rules.count` | ObservableGauge | `{element}` | Active static policy rule count. |
-| `egress.nftables.updates.count` / `updates.failed_total` | Counter | — | Successful and failed nftables updates by `operation` (`static_apply`, `dynamic_add`, `remove`, `deny_first`, `reset`) — **alert on `dynamic_add` failures**. |
+| `egress.nftables.updates.count` / `updates.failed_total` | Counter | — | Successful nftables static applies and dynamic IP adds (unlabeled) and failed nftables updates by `operation` (`static_apply`, `dynamic_add`, `remove`, `upstream_proxy_add`, `upstream_proxy_sync`, `telemetry_add`, `blocked_webhook_add`, `reset`, `deny_first`, `quarantine`) — **alert on `dynamic_add` failures**. |
+| `egress.credential.resolutions_total` / `credential.resolution.duration` | Counter / Histogram | — / `s` | Exchange credential resolver RPC count and latency by `resolution` (`resolved`, `denied`, `timeout`, `caller_auth_rejected`). |
+| `egress.mitm.shadow.requests_total` | Counter | — | Request-weighted TLS host-scope shadow observations by `decision` (`decrypt`, `passthrough`, `unavailable`) and `reason`. |
 | `egress.blocked.packets` / `blocked.samples` | Counter | — | [Kernel drop telemetry](/guides/egress-drop-telemetry) counter deltas and sampled blocked packets by `reason`. |
 | `egress.drop_telemetry.sampler_up` | ObservableGauge | — | `1` when `NFLOG` sampling is active; `0` by `cause` (`disabled`, `bind`, `ruleset`, `receive`). |
-| `egress.quarantine.total` / `quarantine.active` | Counter / Gauge | — | [Scan detection](/guides/scan-detection) confirmed quarantines (`{profile,trigger}`) and active containment state. |
-| `egress.process.memory.usage_bytes` / `process.cpu.time` | Gauge / Counter | `By` / `s` | Sidecar cgroup memory and cumulative CPU seconds (use `rate()`; preferred over node-wide `egress.system.*`). |
+| `egress.quarantine.total` / `quarantine.active` | Counter / ObservableGauge | — | Sidecar [Scan detection](/guides/scan-detection) confirmed quarantines (`{profile="sidecar",trigger}`) and active containment state (`{profile="sidecar"}`). |
+| `egress.process.memory.usage_bytes` / `process.cpu.time` | ObservableGauge / ObservableCounter | `By` / `s` | Sidecar cgroup memory and cumulative CPU seconds (use `rate()`; preferred over node-wide `egress.system.*`). |
+| `egress.system.memory.usage_bytes` / `system.cpu.utilization` | ObservableGauge | `By` / `1` | Node-wide Linux `/proc` memory used bytes and CPU busy ratio (`0`–`1`); prefer `egress.process.*` for per-sandbox usage. |
 
 ### Experimental Fast Sandbox budget and transition metrics
 
@@ -104,10 +125,13 @@ Emitted only when [Fast Sandbox credential-bound mode](/guides/credential-vault#
 
 | Metric | Type | Labels | Description |
 |---|---|---|---|
-| `egress.mitm.tls.connections_total` | Counter | `mode`, `decision` (`decrypt`/`passthrough`/`deny`), `reason` | Sidecar live-mode `ClientHello` admission decisions. |
-| `egress.mitm.tls.registry.occupancy` / `configured_budget` | Histogram | `profile`, `scope` (`process`/`subject`) | Fast Sandbox decrypted-TLS slot usage and budget sampled at admission/release. |
+| `egress.mitm.tls.connections_total` | Counter | `mode`, `decision` (`decrypt`/`passthrough`/`deny`), `reason` | Live-mode `ClientHello` admission decisions across Fast Sandbox credential-bound and sidecar live-admission runtimes. |
+| `egress.mitm.tls.active_connections` | ObservableGauge | `profile` (`fast-sandbox`/`sidecar`), `state` (`active`/`draining`) | Occupied decrypted TLS connection slots sampled about every five seconds. |
+| `egress.mitm.tls.registry.occupancy` / `configured_budget` | Histogram | `profile` (`fast-sandbox`/`sidecar`), `scope` (`process`, plus `subject` on `fast-sandbox`) | Decrypted-TLS slot usage and configured budget (`{slot}`) sampled at admission/release. |
 | `egress.credential_vault.transitions_total` / `transition.duration` | Counter / Histogram | `transition` (`register`/`install`/`suspend`/`unload`/`replay`), `result` (`ok`/`rejected`/`indeterminate`/`failed`) | Fast Sandbox worker IPC calls and durations (`s`). |
 | `egress.credential_vault.install.queue.duration` | Histogram | `transition` (`install`/`replay`) | Queue wait (`s`) before a Fast Sandbox credential snapshot dispatches to the installer. |
+
+Sum the two `state` values to get the process occupancy at the last sample. A connection counts once as `draining` if its registry has closed, it can no longer accept requests, or the connection or one of its requests has a retirement deadline. The split is approximate when connections open or close during a sweep. Both states report zero after the proxy exits and until its replacement sends its first sample.
 
 ## Ingress gateway
 

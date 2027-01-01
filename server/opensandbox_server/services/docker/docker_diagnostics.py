@@ -14,7 +14,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from docker.errors import DockerException
 from fastapi import HTTPException, status
@@ -31,18 +31,19 @@ _SUPPORTED_LOG_SCOPES = ("container", "all")
 _SUPPORTED_EVENT_SCOPES = ("runtime", "all")
 _STABLE_LOG_LINE_LIMIT = 100
 _STABLE_EVENT_LINE_LIMIT = 50
+_HEALTH_OUTPUT_CHAR_LIMIT = 200
 
 
 def _container_lifecycle_state(container: Any) -> tuple[str, str, str]:
     """Classify container inspect data without looking up its image."""
-    state = container.attrs.get("State", {})
-    status_value = (state.get("Status") or container.status or "").lower()
-    if state.get("Running", False) and not state.get("Paused", False):
-        return "Running", "CONTAINER_RUNNING", "Sandbox container is running."
+    state = (getattr(container, "attrs", None) or {}).get("State", {})
+    status_value = (state.get("Status") or getattr(container, "status", None) or "").lower()
     if state.get("Paused", False):
         return "Paused", "CONTAINER_PAUSED", "Sandbox container is paused."
     if state.get("Restarting", False):
         return "Running", "CONTAINER_RESTARTING", "Sandbox container is restarting."
+    if state.get("Running", False):
+        return "Running", "CONTAINER_RUNNING", "Sandbox container is running."
     if status_value in {"created", "starting"}:
         return "Pending", "CONTAINER_STARTING", "Sandbox container is starting."
     if status_value in {"exited", "dead"}:
@@ -57,6 +58,8 @@ def _container_lifecycle_state(container: Any) -> tuple[str, str, str]:
 
 
 class DockerDiagnosticsMixin:
+    if TYPE_CHECKING:
+        def _get_container_by_sandbox_id(self, sandbox_id: str) -> Any: ...
 
 
     def get_sandbox_diagnostic_context(self, sandbox_id: str) -> DiagnosticContext:
@@ -114,7 +117,7 @@ class DockerDiagnosticsMixin:
         if normalized_scope not in _SUPPORTED_EVENT_SCOPES:
             raise unsupported_scope_error("events", scope, _SUPPORTED_EVENT_SCOPES)
 
-        content = self.get_sandbox_events(
+        content, clipped = self._collect_sandbox_events(
             sandbox_id,
             limit=_STABLE_EVENT_LINE_LIMIT + 1,
         )
@@ -123,6 +126,7 @@ class DockerDiagnosticsMixin:
             _STABLE_EVENT_LINE_LIMIT,
             keep_tail=False,
         )
+        truncated = truncated or clipped
         warnings: tuple[str, ...] = ()
         if normalized_scope == "all":
             warnings = ("The current backend only contributes runtime events to the all scope.",)
@@ -157,11 +161,17 @@ class DockerDiagnosticsMixin:
         return output or "(no logs)"
 
     def get_sandbox_events(self, sandbox_id: str, limit: int = 50) -> str:
+        content, _ = self._collect_sandbox_events(sandbox_id, limit)
+        return content
+
+    def _collect_sandbox_events(self, sandbox_id: str, limit: int) -> tuple[str, bool]:
+        """Return the event text and whether any health check output was clipped."""
         container = self._get_container_by_sandbox_id(sandbox_id)
         attrs = container.attrs or {}
         state = attrs.get("State", {})
 
         lines: list[str] = []
+        clipped = False
 
         # Docker does not have a per-container event history in the same way
         # K8s does. We reconstruct key state transitions from container attrs.
@@ -191,10 +201,13 @@ class DockerDiagnosticsMixin:
             for entry in (health.get("Log") or [])[-limit:]:
                 ts = entry.get("Start", "")
                 exit_code_h = entry.get("ExitCode", "")
-                output_h = (entry.get("Output") or "").strip()[:200]
+                output_h = (entry.get("Output") or "").strip()
+                if len(output_h) > _HEALTH_OUTPUT_CHAR_LIMIT:
+                    output_h = output_h[:_HEALTH_OUTPUT_CHAR_LIMIT]
+                    clipped = True
                 lines.append(f"  [{ts}] exit={exit_code_h} {output_h}")
 
         if len(lines) <= 3:
             lines.append("(no notable events)")
 
-        return "\n".join(lines)
+        return "\n".join(lines), clipped

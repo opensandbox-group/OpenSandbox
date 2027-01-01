@@ -142,9 +142,10 @@ class NetworkPolicyAdapterSync(EgressSync):
         )
         policy = parsed.policy
         if isinstance(policy, Unset):
-            raise ValueError(
+            raise SandboxApiException(
                 f"Network policy response for sandbox {self.sandbox_id} "
-                "is missing the policy payload"
+                "is missing the policy payload",
+                status_code=int(response_obj.status_code),
             )
         return policy
 
@@ -213,7 +214,7 @@ class NetworkPolicyAdapterSync(EgressSync):
     ) -> object:
         path = _VAULT_PATH.format(sandbox_id=quote(self.sandbox_id, safe="")) + suffix
         response = self._httpx_client.request(method, path, json=json_body)
-        if response.status_code >= 400:
+        if response.status_code < 200 or response.status_code >= 300:
             logger.debug(f"{operation} failed with HTTP {response.status_code}")
             raise build_api_exception_from_httpx(response, operation)
         if response.status_code == 204 or not response.content:

@@ -57,17 +57,18 @@ def should_retry(
 
     Checks budget/deadline/cancellation first, then the transport-vs-status
     branch. Pre-send transport failures retry on any method; post-send
-    and opaque transport failures retry on idempotent methods only.
+    and opaque transport failures require both an idempotent method and a
+    replayable body.
 
-    ``body_replayable`` guards non-idempotent uploads: when the request
-    body cannot be re-sent (async/sync generators, file-like streams,
-    multipart ``files=`` bodies), re-dispatching the same
-    ``httpx.Request`` would raise ``StreamConsumed`` or send a truncated
-    body. A status-code retry always consumes the body first, so it is
-    suppressed for non-replayable bodies. A pre-send failure writes no
-    bytes on the *first* attempt, so it may still be retried once; but a
-    stream may already be partially consumed after that, so pre-send
-    retries beyond the first attempt are also suppressed.
+    ``body_replayable`` guards streaming uploads regardless of method: when
+    the body is classified as non-replayable (async/sync generators,
+    file-like streams, multipart ``files=`` bodies), re-dispatching the
+    same ``httpx.Request`` may raise ``StreamConsumed`` or send a truncated
+    body. Status-code and post-send transport retries are suppressed for
+    non-replayable bodies. A pre-send failure writes no bytes on the
+    *first* attempt, so it may still be retried once; but a stream may
+    already be partially consumed after that, so pre-send retries beyond
+    the first attempt are also suppressed.
     """
     if retries_used >= policy.max_retries:
         return False
@@ -89,7 +90,7 @@ def should_retry(
             if not body_replayable and retries_used >= 1:
                 return False
             return True
-        return idempotent
+        return idempotent and body_replayable
 
     if outcome.status_code is None:
         return False
@@ -139,7 +140,17 @@ def compute_backoff(
     base_s = policy.initial_backoff.total_seconds()
     m = policy.backoff_multiplier
 
-    exp_s = min(max_s, base_s * (m**retry_index)) if base_s > 0 else 0.0
+    exp_s = 0.0
+    if policy.jitter is not JitterMode.DECORRELATED and base_s > 0:
+        if base_s >= max_s:
+            exp_s = max_s
+        else:
+            try:
+                exp_s = min(max_s, base_s * (m**retry_index))
+            except OverflowError:
+                # An overflowing power with a positive timedelta base
+                # exceeds every representable timedelta cap.
+                exp_s = max_s
 
     if policy.jitter is JitterMode.NONE:
         sleep_s = exp_s
@@ -160,7 +171,12 @@ def compute_backoff(
             else:
                 sleep_s = rng.uniform(lower, upper)
 
-    return timedelta(seconds=max(0.0, sleep_s))
+    # total_seconds() can round a large timedelta cap up, even beyond
+    # timedelta.max. Return the exact configured cap instead of reconstructing
+    # it from that rounded value.
+    if sleep_s >= max_s:
+        return policy.max_backoff
+    return min(policy.max_backoff, timedelta(seconds=max(0.0, sleep_s)))
 
 
 # Fixed operational ceiling for server-supplied ``Retry-After`` waits.

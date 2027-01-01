@@ -28,6 +28,7 @@ import httpx
 from opensandbox._httpx import build_async_redirect_client_options
 from opensandbox.adapters.converter.command_execution import (
     infer_foreground_exit_code,
+    require_command_terminal,
 )
 from opensandbox.adapters.converter.event_node import EventNode
 from opensandbox.adapters.converter.exception_converter import (
@@ -41,11 +42,13 @@ from opensandbox.adapters.converter.response_handler import (
     handle_api_error,
     require_parsed,
 )
+from opensandbox.adapters.sse import aiter_sse_events
 from opensandbox.config import ConnectionConfig
 from opensandbox.exceptions import InvalidArgumentException
+from opensandbox.internal.readiness import is_readiness_auth_error
 from opensandbox.models.execd import Execution, ExecutionHandlers
 from opensandbox.models.sandboxes import SandboxEndpoint
-from opensandbox.transport import streaming_transport
+from opensandbox.transport import sse_timeout, streaming_transport
 
 from code_interpreter.adapters.converter.code_execution_converter import (
     CodeExecutionConverter,
@@ -142,12 +145,7 @@ class CodesAdapter(Codes):
         )
         self._sse_client = httpx.AsyncClient(
             headers=sse_headers,
-            timeout=httpx.Timeout(
-                connect=timeout_seconds,
-                read=None,
-                write=timeout_seconds,
-                pool=None,
-            ),
+            timeout=sse_timeout(timeout_seconds),
             transport=streaming_transport(sse_transport),
             **build_async_redirect_client_options(self.connection_config, base_url),
         )
@@ -286,6 +284,7 @@ class CodesAdapter(Codes):
         language: str | None = None,
         context: CodeContext | None = None,
         handlers: ExecutionHandlers | None = None,
+        cancel_on_disconnect: bool = False,
     ) -> Execution:
         """
         Executes code within the specified context using SSE streaming.
@@ -310,7 +309,9 @@ class CodesAdapter(Codes):
             # When context.id is omitted, execd will create/reuse a default session per language.
             if context is None:
                 context = CodeContext(language=language or SupportedLanguage.PYTHON)
-            api_request = CodeExecutionConverter.to_api_run_code_request(code, context)
+            api_request = CodeExecutionConverter.to_api_run_code_request(
+                code, context, cancel_on_disconnect=cancel_on_disconnect
+            )
 
             # Prepare URL
             url = self._get_execd_url(self.RUN_CODE_PATH)
@@ -337,26 +338,22 @@ class CodesAdapter(Codes):
 
                 dispatcher = ExecutionEventDispatcher(execution, handlers)
 
-                async for line in response.aiter_lines():
-                    if not line.strip():
+                async for event in aiter_sse_events(response):
+                    data = event.data
+                    if not data.strip():
                         continue
-
-                    # Handle potential SSE format "data: ..."
-                    data = line
-                    if data.startswith("data:"):
-                        data = data[5:].strip()
-
                     try:
                         event_dict = _normalize_sse_event(json.loads(data))
                         event_node = EventNode(**event_dict)
                     except json.JSONDecodeError:
-                        logger.debug(f"Failed to parse SSE line: {line}")
+                        logger.debug(f"Failed to parse SSE event: {data}")
                         continue
                     except Exception as e:
                         logger.error(f"Failed to decode SSE event: {data}", exc_info=e)
                         continue
                     await dispatcher.dispatch(event_node)
 
+            require_command_terminal(execution)
             # Same inference as commands.run and the other SDKs' code interpreters:
             # 0 on completion, otherwise the error's exit code when it has one.
             execution.exit_code = infer_foreground_exit_code(execution)
@@ -393,6 +390,9 @@ class CodesAdapter(Codes):
 
         Uses the shared generated API client so the ping exercises the same
         HTTP client and endpoint that serve code execution requests.
+
+        Raises:
+            SandboxApiException: If execd rejects the credentials with HTTP 401 or 403.
         """
         try:
             from opensandbox.api.execd.api.health import ping as ping_api
@@ -404,5 +404,7 @@ class CodesAdapter(Codes):
             return True
 
         except Exception as e:
+            if is_readiness_auth_error(e):
+                raise
             logger.debug(f"Code interpreter ping failed: {e}")
             return False

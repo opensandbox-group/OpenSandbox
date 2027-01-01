@@ -1,6 +1,6 @@
 ---
 title: Lifecycle Hooks
-description: Run setup commands before a sandbox entrypoint starts and schedule recurring background tasks on Kubernetes sandboxes.
+description: Run setup commands before a sandbox entrypoint starts and schedule recurring background tasks on Docker and Kubernetes sandboxes.
 ---
 
 # Lifecycle Hooks
@@ -16,7 +16,8 @@ Lifecycle hooks run declarative commands inside a sandbox at defined points in i
 
 ## Availability and Constraints
 
-- **Kubernetes Pod sandboxes only**: Lifecycle hooks (`preStart` and `periodic`) are supported on the Kubernetes provider and rejected (`400 Bad Request`) on Docker and Fast Sandbox.
+- Kubernetes Pod sandboxes and Linux Docker sandboxes support `preStart` and `periodic`. The Docker Windows profile and Fast Sandbox reject hooks with `400 Bad Request`.
+- Creating a snapshot of a Docker sandbox with lifecycle hooks returns `409 Conflict`.
 - **On-demand image creation only**: Lifecycle hooks cannot be combined with `templateId` or `extensions.poolRef` (note that non-hook fields under `lifecycle`, such as [`renewalPolicy`](/guides/renew-on-access), remain compatible with `poolRef`).
 - **Direct exec, no implicit shell**: `command` is executed directly as an argument vector without a shell. Wrap shell pipelines, redirections, or `$VAR` expansion with `["sh", "-c", "..."]`.
 
@@ -115,6 +116,36 @@ sandbox, err := opensandbox.CreateSandbox(ctx, config, opensandbox.SandboxCreate
 | `schedule` | Yes | 5-field cron or `@hourly` / `@every <Ns>` | Cron schedule or interval (`@every` requires whole seconds `>= 1s`, e.g., `@every 30s` or `@every 5m`). |
 | `command` | Yes | Non-empty `string[]` | Command and arguments executed in the sandbox environment. |
 | `timeoutSeconds` | No | `60` (`1`–`300`, up to 5 minutes) | Per-run timeout validated by the Lifecycle Server. |
+
+## Check Hook Status
+
+`GET /v1/lifecycle/status` on the `execd` endpoint (port `44772`) reports how startup and the hooks are doing. Unlike `/ping` and `/ready`, it requires the sandbox access token when one is configured:
+
+```json
+{
+  "startup": { "state": "succeeded" },
+  "preStart": {
+    "lastRunAt": "2026-12-22T09:08:05Z",
+    "lastExitCode": 0,
+    "consecutiveFailures": 0
+  },
+  "periodic": [
+    {
+      "name": "checkpoint",
+      "lastRunAt": "2026-12-22T09:13:05Z",
+      "lastExitCode": 1,
+      "consecutiveFailures": 2,
+      "nextRunAt": "2026-12-22T09:18:05Z"
+    }
+  ]
+}
+```
+
+- `startup.state` is `pending`, `running`, `succeeded`, or `failed`. A `preStart` failure also stops the container, so `failed` may only be visible briefly. A runtime restored from a snapshot reports `succeeded` without `preStart`, because the hook did not run in this `execd` process.
+- The `last*` fields describe the most recent finished run. `lastExitCode` is missing when the command could not be started or was killed, for example on timeout.
+- `nextRunAt` is missing once a periodic hook has been disabled.
+- The status is kept in memory and starts over when the container restarts. Hook output is in the `execd` logs, not in the status.
+- Older `execd` versions return `404`.
 
 ::: tip Best Practices
 Keep `preStart` fast and deterministic since user workloads wait on it, avoid hardcoding secrets inside hook commands (use [Credential Vault](/guides/credential-vault) instead), and write outputs that must survive Pod eviction to a mounted persistent volume or external storage.

@@ -327,6 +327,28 @@ func (s *LoadSampler) LatestHostSnapshot() (HostSample, bool) {
 	return HostSample{}, false
 }
 
+// LatestNodeSnapshot returns the most recent HostSample for a specific nodeName
+// (with OOMKillTotal normalized to the delta since that node's initial baseline reading),
+// falling back to LatestHostSnapshot when nodeName is empty.
+func (s *LoadSampler) LatestNodeSnapshot(nodeName string) (HostSample, bool) {
+	nodeName = strings.TrimSpace(nodeName)
+	if nodeName == "" {
+		return s.LatestHostSnapshot()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := len(s.samples) - 1; i >= 0; i-- {
+		for _, h := range s.samples[i].Hosts {
+			if h.NodeName == nodeName {
+				out := h
+				out.OOMKillTotal = s.oomDeltaLocked(h)
+				return out, true
+			}
+		}
+	}
+	return HostSample{}, false
+}
+
 func (s *LoadSampler) oomDeltaLocked(h HostSample) int64 {
 	if base, ok := s.baselineOOM[h.NodeName]; ok {
 		delta := h.OOMKillTotal - base

@@ -76,24 +76,32 @@ def test_sync_health_reports_latest_error_on_timeout() -> None:
     assert str(caught.value.__cause__) == errors[-1]
 
 
-def test_sync_run_records_latest_error_not_first() -> None:
-    budget = _short_budget()
-    errors: list[str] = []
+def test_sync_run_records_latest_error_not_first(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
 
-    def action() -> None:
-        errors.append(f"error {len(errors) + 1}")
-        raise RuntimeError(errors[-1])
+    from opensandbox.internal import readiness
 
+    clock = {"now": 0.0}
+    monkeypatch.setattr(
+        readiness,
+        "time",
+        SimpleNamespace(monotonic=lambda: clock["now"], sleep=lambda *_: None),
+    )
+    budget = ReadinessBudget(
+        timeout=timedelta(milliseconds=50), interval=timedelta(milliseconds=5)
+    )
+
+    for idx, t in enumerate((0.0, 0.01, 0.02), start=1):
+        clock["now"] = t
+        with pytest.raises(RuntimeError):
+            budget.run_sync(lambda i=idx: (_ for _ in ()).throw(RuntimeError(f"error {i}")))
+
+    clock["now"] = 0.06
     with pytest.raises(SandboxReadyTimeoutException):
-        while True:
-            try:
-                budget.run_sync(action)
-            except SandboxReadyTimeoutException:
-                raise
-            except RuntimeError:
-                # Keep hammering until the budget expires.
-                continue
+        budget.run_sync(lambda: None)
 
-    assert str(budget.last_error) == errors[-1], (
-        "run_sync must record the latest error, not the first one"
+    assert str(budget.last_error) == "error 3", (
+        "run_sync must record the latest pre-deadline error, not the first one"
     )

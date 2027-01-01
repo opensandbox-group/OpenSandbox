@@ -60,6 +60,10 @@ class BaseSandboxTemplateManager:
                 f"Failed to load {self._template_kind} template from {template_path}: {e}"
             ) from e
 
+    def peek_base_template(self) -> Dict[str, Any]:
+        """Return a read-only view of the loaded template; callers must not mutate it."""
+        return self._template if self._template is not None else {}
+
     def get_base_template(self) -> Dict[str, Any]:
         if self._template:
             return self._deep_copy(self._template)

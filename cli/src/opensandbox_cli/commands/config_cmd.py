@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from datetime import timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -34,6 +35,9 @@ from opensandbox_cli.utils import (
     parse_nullable_duration,
     prepare_output,
 )
+
+# The lifecycle API rejects finite sandbox timeouts shorter than this.
+_MIN_SANDBOX_TIMEOUT = timedelta(seconds=60)
 
 
 @click.group("config", invoke_without_command=True)
@@ -103,6 +107,8 @@ def config_show(obj: ClientContext, output_format: str | None) -> None:
         cli_use_server_proxy=obj.cli_overrides.get("use_server_proxy"),
         config_path=obj.config_path,
     )
+    if obj.cli_overrides.get("no_color"):
+        resolved["color"] = False
     obj.output.print_dict(
         {
             **_sanitize_config_for_display(resolved),
@@ -159,24 +165,34 @@ def _validated_config_value(key: str, raw: str) -> Any:
             return True
         if normalized in ("0", "false", "no", "off"):
             return False
-        as_number: float | None = None
         try:
-            as_number = float(raw)
-        except ValueError:
-            as_number = None
-        if as_number is not None and as_number in (0, 1):
-            return bool(as_number)
+            # Preserve the existing numeric spelling rules for underscores.
+            if "_" in raw:
+                float(raw)
+            number = Decimal(raw)
+        except (InvalidOperation, ValueError):
+            number = Decimal("NaN")
+        if number.is_finite() and number in (0, 1):
+            return number == 1
         raise click.ClickException(
             f"Invalid value for {key}: '{raw}'. Must be a boolean (true/false)."
         )
     if kind != "duration-or-none":
         raise click.ClickException(f"Unsupported value kind '{kind}' for {key}.")
     try:
-        parse_nullable_duration(raw)
+        duration = parse_nullable_duration(raw)
     except click.BadParameter as exc:
         raise click.ClickException(
             f"Invalid value for {key}: '{raw}'. Use format like 10m, 1h30m, 90s, or 'none'."
         ) from exc
+    if (
+        key == "defaults.timeout"
+        and duration is not None
+        and duration < _MIN_SANDBOX_TIMEOUT
+    ):
+        raise click.ClickException(
+            f"Invalid value for {key}: '{raw}'. Sandbox timeout must be at least 60s, or 'none'."
+        )
     return raw
 
 

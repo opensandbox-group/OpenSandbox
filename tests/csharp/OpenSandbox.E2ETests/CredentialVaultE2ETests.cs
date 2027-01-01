@@ -18,6 +18,10 @@ using Xunit;
 
 namespace OpenSandbox.E2ETests;
 
+/// <summary>
+/// Thin C# SDK Credential Vault serialization and header-injection contract test.
+/// Full auth-type, placeholder, and streaming matrices run in tests/python.
+/// </summary>
 [Collection("CSharp E2E Tests")]
 public class CredentialVaultE2ETests : IClassFixture<E2ETestFixture>
 {
@@ -26,15 +30,7 @@ public class CredentialVaultE2ETests : IClassFixture<E2ETestFixture>
     private static readonly IReadOnlyDictionary<string, string> SecretValues = new Dictionary<string, string>
     {
         ["bearer-token"] = "vault-bearer-token",
-        ["basic-token"] = "dXNlcjpwYXNz",
-        ["api-key-token"] = "vault-api-key-token",
-        ["client-id"] = "vault-client-id",
-        ["client-secret"] = "vault-client-secret",
-        ["query-secret"] = "vault-query-secret",
-        ["path-secret"] = "vault-path-secret",
-        ["body-secret"] = "vault-body-secret",
-        ["runtime-token"] = "vault-runtime-token",
-        ["runtime-token-replaced"] = "vault-runtime-token-replaced"
+        ["runtime-token"] = "vault-runtime-token"
     };
 
     private readonly E2ETestFixture _fixture;
@@ -45,7 +41,7 @@ public class CredentialVaultE2ETests : IClassFixture<E2ETestFixture>
     }
 
     [Fact(Timeout = 5 * 60 * 1000)]
-    public async Task CredentialVault_Injects_All_Auth_Types()
+    public async Task CredentialVault_Create_Inject_And_Patch_Contract()
     {
         var targetIp = CredentialVaultTargetIp();
         if (targetIp is null)
@@ -58,154 +54,25 @@ public class CredentialVaultE2ETests : IClassFixture<E2ETestFixture>
         try
         {
             var state = await sandbox.CreateCredentialVaultAsync(
-                Credentials(
-                    "bearer-token",
-                    "basic-token",
-                    "api-key-token",
-                    "client-id",
-                    "client-secret",
-                    "runtime-token",
-                    "runtime-token-replaced"),
+                Credentials("bearer-token"),
                 new[]
                 {
-                    Binding("bearer", "/bearer", BearerAuth("bearer-token")),
-                    Binding("basic", "/basic", BasicAuth("basic-token")),
-                    Binding("api-key", "/api-key", ApiKeyAuth("X-Api-Key", "api-key-token")),
-                    Binding(
-                        "custom-headers",
-                        "/custom-headers",
-                        CustomHeadersAuth(
-                            new CustomHeaderEntry { Name = "X-Client-Id", Credential = "client-id" },
-                            new CustomHeaderEntry { Name = "X-Client-Secret", Credential = "client-secret" }))
+                    Binding("bearer", "/bearer", BearerAuth("bearer-token"))
                 });
-
-            var authTypes = state.Bindings
-                .Select(binding => binding.Auth?.Type)
-                .Where(type => type is not null)
-                .Select(type => type!)
-                .ToHashSet(StringComparer.Ordinal);
-            Assert.True(
-                new HashSet<string>(StringComparer.Ordinal)
-                {
-                    "bearer",
-                    "basic",
-                    "apiKey",
-                    "customHeaders"
-                }.SetEquals(authTypes));
-            AssertStateDoesNotContainSecrets(state);
-
-            foreach (var path in new[] { "/bearer", "/basic", "/api-key", "/custom-headers" })
-            {
-                using var response = await CurlJsonAsync(sandbox, targetIp, path);
-                AssertJsonCase(response, path.TrimStart('/'), expectedOk: true, Array.Empty<string>());
-            }
-        }
-        finally
-        {
-            await KillSandboxAsync(sandbox);
-        }
-    }
-
-    [Fact(Timeout = 5 * 60 * 1000)]
-    public async Task CredentialVault_Substitutes_Placeholders_In_Query_Path_And_Body()
-    {
-        var targetIp = CredentialVaultTargetIp();
-        if (targetIp is null)
-        {
-            return;
-        }
-
-        var sandbox = await CreateCredentialVaultSandboxAsync(targetIp);
-
-        try
-        {
-            var state = await sandbox.CreateCredentialVaultAsync(
-                Credentials("query-secret", "path-secret", "body-secret"),
-                new[]
-                {
-                    Binding(
-                        "query-substitution",
-                        "/query-substitution",
-                        PassthroughAuth(
-                            Substitution("query-secret", "__query_secret__", "query"))),
-                    Binding(
-                        "path-substitution",
-                        "/tenant/*",
-                        PassthroughAuth(
-                            Substitution("path-secret", "__path_secret__", "path"))),
-                    Binding(
-                        "body-substitution",
-                        "/body-substitution",
-                        PassthroughAuth(
-                            Substitution("body-secret", "__body_secret__", "body")),
-                        new[] { "POST" })
-                });
-
-            AssertStateDoesNotContainSecrets(state);
-            var statePayload = JsonSerializer.Serialize(state);
-            foreach (var placeholder in new[] { "__query_secret__", "__path_secret__", "__body_secret__" })
-            {
-                Assert.DoesNotContain(placeholder, statePayload, StringComparison.Ordinal);
-            }
-
-            using (var response = await CurlJsonAsync(
-                       sandbox,
-                       targetIp,
-                       "/query-substitution?api_key=__query_secret__"))
-            {
-                AssertJsonCase(response, "query-substitution", expectedOk: true, Array.Empty<string>());
-            }
-
-            using (var response = await CurlJsonAsync(
-                       sandbox,
-                       targetIp,
-                       "/tenant/__path_secret__/resource?tenant=__path_secret__"))
-            {
-                AssertJsonCase(response, "path-substitution", expectedOk: true, Array.Empty<string>());
-                Assert.True(response.RootElement.GetProperty("queryStillPlaceholder").GetBoolean());
-            }
-
-            using (var response = await CurlJsonAsync(
-                       sandbox,
-                       targetIp,
-                       "/body-substitution",
-                       method: "POST",
-                       headers: new[] { "content-type: application/json" },
-                       data: "{\"client_secret\":\"__body_secret__\"}"))
-            {
-                AssertJsonCase(response, "body-substitution", expectedOk: true, Array.Empty<string>());
-            }
-        }
-        finally
-        {
-            await KillSandboxAsync(sandbox);
-        }
-    }
-
-    [Fact(Timeout = 5 * 60 * 1000)]
-    public async Task CredentialVault_Runtime_Mutation_Adds_Replaces_And_Deletes_Binding()
-    {
-        var targetIp = CredentialVaultTargetIp();
-        if (targetIp is null)
-        {
-            return;
-        }
-
-        var sandbox = await CreateCredentialVaultSandboxAsync(targetIp);
-
-        try
-        {
-            var state = await sandbox.CreateCredentialVaultAsync(Array.Empty<Credential>(), Array.Empty<CredentialBinding>());
             Assert.Equal(1, state.Revision);
-            Assert.Empty(state.Credentials);
-            Assert.Empty(state.Bindings);
+            AssertStateDoesNotContainSecrets(state);
+
+            using (var response = await CurlJsonAsync(sandbox, targetIp, "/bearer"))
+            {
+                AssertJsonCase(response, "bearer", expectedOk: true, Array.Empty<string>());
+            }
 
             state = await sandbox.PatchCredentialVaultAsync(new CredentialVaultPatchRequest
             {
                 ExpectedRevision = state.Revision,
                 Credentials = new CredentialMutationSet
                 {
-                    Add = new[] { Credential("runtime-token", "runtime-token") }
+                    Add = Credentials("runtime-token")
                 },
                 Bindings = new CredentialBindingMutationSet
                 {
@@ -219,80 +86,12 @@ public class CredentialVaultE2ETests : IClassFixture<E2ETestFixture>
                 }
             });
             Assert.Equal(2, state.Revision);
-            Assert.Equal(new[] { "runtime-token" }, state.Credentials.Select(credential => credential.Name));
-            Assert.Equal(new[] { "runtime-added" }, state.Bindings.Select(binding => binding.Name));
             AssertStateDoesNotContainSecrets(state);
 
             using (var response = await CurlJsonAsync(sandbox, targetIp, "/runtime-added"))
             {
                 AssertJsonCase(response, "runtime-added", expectedOk: true, Array.Empty<string>());
             }
-
-            state = await sandbox.PatchCredentialVaultAsync(new CredentialVaultPatchRequest
-            {
-                ExpectedRevision = state.Revision,
-                Bindings = new CredentialBindingMutationSet
-                {
-                    Delete = new[] { "runtime-added" }
-                }
-            });
-            Assert.Equal(3, state.Revision);
-            Assert.Empty(state.Bindings);
-
-            state = await sandbox.PatchCredentialVaultAsync(new CredentialVaultPatchRequest
-            {
-                ExpectedRevision = state.Revision,
-                Credentials = new CredentialMutationSet
-                {
-                    Replace = new[] { Credential("runtime-token", "runtime-token-replaced") }
-                },
-                Bindings = new CredentialBindingMutationSet
-                {
-                    Add = new[]
-                    {
-                        Binding(
-                            "runtime-replaced",
-                            "/runtime-replaced",
-                            ApiKeyAuth("X-Runtime-Token", "runtime-token"))
-                    }
-                }
-            });
-            Assert.Equal(4, state.Revision);
-            Assert.Equal(new[] { "runtime-token" }, state.Credentials.Select(credential => credential.Name));
-            Assert.Equal(new[] { "runtime-replaced" }, state.Bindings.Select(binding => binding.Name));
-            AssertStateDoesNotContainSecrets(state);
-
-            using (var response = await CurlJsonAsync(sandbox, targetIp, "/runtime-replaced"))
-            {
-                AssertJsonCase(response, "runtime-replaced", expectedOk: true, Array.Empty<string>());
-            }
-
-            using (var response = await CurlJsonAsync(sandbox, targetIp, "/runtime-added", failOnHttpError: false))
-            {
-                AssertJsonCase(response, "runtime-added", expectedOk: false, new[] { "x-runtime-token" });
-            }
-
-            state = await sandbox.PatchCredentialVaultAsync(new CredentialVaultPatchRequest
-            {
-                ExpectedRevision = state.Revision,
-                Bindings = new CredentialBindingMutationSet
-                {
-                    Delete = new[] { "runtime-replaced" }
-                }
-            });
-            Assert.Equal(5, state.Revision);
-            Assert.Empty(state.Bindings);
-
-            state = await sandbox.PatchCredentialVaultAsync(new CredentialVaultPatchRequest
-            {
-                ExpectedRevision = state.Revision,
-                Credentials = new CredentialMutationSet
-                {
-                    Delete = new[] { "runtime-token" }
-                }
-            });
-            Assert.Equal(6, state.Revision);
-            Assert.Empty(state.Credentials);
         }
         finally
         {
@@ -334,23 +133,14 @@ public class CredentialVaultE2ETests : IClassFixture<E2ETestFixture>
 
     private static IReadOnlyList<Credential> Credentials(params string[] names)
     {
-        return names.Select(name => Credential(name, name)).ToList();
-    }
-
-    private static Credential Credential(string name, string valueName)
-    {
-        return new Credential
+        return names.Select(name => new Credential
         {
             Name = name,
-            Source = new InlineCredentialSource { Value = SecretValues[valueName] }
-        };
+            Source = new InlineCredentialSource { Value = SecretValues[name] }
+        }).ToList();
     }
 
-    private static CredentialBinding Binding(
-        string name,
-        string path,
-        CredentialAuth auth,
-        IReadOnlyList<string>? methods = null)
+    private static CredentialBinding Binding(string name, string path, CredentialAuth auth)
     {
         return new CredentialBinding
         {
@@ -359,7 +149,7 @@ public class CredentialVaultE2ETests : IClassFixture<E2ETestFixture>
             {
                 Schemes = new[] { "http" },
                 Hosts = new[] { CredentialVaultTargetHost() },
-                Methods = methods ?? new[] { "GET" },
+                Methods = new[] { "GET" },
                 Paths = new[] { path }
             },
             Auth = auth
@@ -371,51 +161,18 @@ public class CredentialVaultE2ETests : IClassFixture<E2ETestFixture>
         return new CredentialAuth { Type = "bearer", Credential = credential };
     }
 
-    private static CredentialAuth BasicAuth(string credential)
-    {
-        return new CredentialAuth { Type = "basic", Credential = credential };
-    }
-
     private static CredentialAuth ApiKeyAuth(string name, string credential)
     {
         return new CredentialAuth { Type = "apiKey", Name = name, Credential = credential };
     }
 
-    private static CredentialAuth CustomHeadersAuth(params CustomHeaderEntry[] headers)
-    {
-        return new CredentialAuth { Type = "customHeaders", Headers = headers };
-    }
-
-    private static CredentialAuth PassthroughAuth(params CredentialSubstitution[] substitutions)
-    {
-        return new CredentialAuth { Type = "passthrough", Substitutions = substitutions };
-    }
-
-    private static CredentialSubstitution Substitution(string credential, string placeholder, params string[] surfaces)
-    {
-        return new CredentialSubstitution
-        {
-            Credential = credential,
-            Placeholder = placeholder,
-            In = surfaces
-        };
-    }
-
     private static async Task<JsonDocument> CurlJsonAsync(
         Sandbox sandbox,
         string targetIp,
-        string path,
-        bool failOnHttpError = true,
-        string? method = null,
-        IReadOnlyList<string>? headers = null,
-        string? data = null)
+        string path)
     {
-        var failFlag = failOnHttpError ? "--fail " : "";
-        var methodFlag = method is null ? "" : $"--request {method} ";
-        var headerFlags = string.Concat((headers ?? Array.Empty<string>()).Select(header => $"--header {ShellQuote(header)} "));
-        var dataFlag = data is null ? "" : $"--data {ShellQuote(data)} ";
         var command =
-            $"curl {failFlag}--silent --show-error --connect-timeout 5 --max-time 20 {methodFlag}{headerFlags}{dataFlag}" +
+            $"curl --fail --silent --show-error --connect-timeout 5 --max-time 20 " +
             $"--resolve {CredentialVaultTargetHost()}:80:{targetIp} " +
             $"http://{CredentialVaultTargetHost()}{path}";
         foreach (var secret in SecretValues.Values)
@@ -429,11 +186,6 @@ public class CredentialVaultE2ETests : IClassFixture<E2ETestFixture>
         var stdout = string.Join("", result.Logs.Stdout.Select(output => output.Text));
         Assert.False(string.IsNullOrWhiteSpace(stdout));
         return JsonDocument.Parse(stdout);
-    }
-
-    private static string ShellQuote(string value)
-    {
-        return "'" + value.Replace("'", "'\\''", StringComparison.Ordinal) + "'";
     }
 
     private static void AssertJsonCase(

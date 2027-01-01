@@ -198,7 +198,11 @@ internal static class NetworkPolicyCodec
 
     public static NetworkRule ParseNetworkRule(JsonElement element)
     {
-        var actionText = element.GetProperty("action").GetString();
+        if (!element.TryGetProperty("action", out var actionElement) || actionElement.ValueKind != JsonValueKind.String)
+        {
+            throw new SandboxApiException("Missing or invalid action in network rule");
+        }
+        var actionText = actionElement.GetString();
 
         // The sidecar marshals target without omitempty: a port-only rule
         // arrives as "target": "". Treat blank the same as absent; a

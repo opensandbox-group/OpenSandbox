@@ -56,6 +56,17 @@ public static class SandboxErrorCodes
     /// manual retry is safe.
     /// </summary>
     public const string WakeTimeout = "WAKE_TIMEOUT";
+
+    /// <summary>
+    /// execd ended a filesystem watch with an <c>error</c> event.
+    /// </summary>
+    public const string FilesystemWatchFailed = "FILESYSTEM_WATCH_FAILED";
+
+    /// <summary>
+    /// A filesystem watch stream ended without the watched directory going away
+    /// or an <c>error</c> event, so changes after that point were not seen.
+    /// </summary>
+    public const string FilesystemWatchInterrupted = "FILESYSTEM_WATCH_INTERRUPTED";
 }
 
 /// <summary>
@@ -204,7 +215,8 @@ public class SandboxWakeTimeoutException : SandboxApiException
     public TimeSpan Waited { get; }
 
     /// <summary>
-    /// Initializes a new instance of the <see cref="SandboxWakeTimeoutException"/> class.
+    /// Initializes a new instance of the <see cref="SandboxWakeTimeoutException"/> class
+    /// with the default HTTP 503 status code.
     /// </summary>
     /// <param name="attempts">The number of marked wake-timeout responses received.</param>
     /// <param name="waited">The total wall-clock time spent waiting.</param>
@@ -219,10 +231,40 @@ public class SandboxWakeTimeoutException : SandboxApiException
         string? requestId = null,
         object? rawBody = null,
         Exception? innerException = null)
+        : this(
+            attempts,
+            waited,
+            statusCode: 503,
+            message: message,
+            requestId: requestId,
+            rawBody: rawBody,
+            innerException: innerException)
+    {
+    }
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="SandboxWakeTimeoutException"/> class
+    /// with an explicit HTTP status code (for example 503 or 429).
+    /// </summary>
+    /// <param name="attempts">The number of marked wake-timeout responses received.</param>
+    /// <param name="waited">The total wall-clock time spent waiting.</param>
+    /// <param name="statusCode">The HTTP status code of the last marked response.</param>
+    /// <param name="message">The error message.</param>
+    /// <param name="requestId">The request ID from the last marked response.</param>
+    /// <param name="rawBody">The raw body of the last marked response.</param>
+    /// <param name="innerException">The inner exception.</param>
+    public SandboxWakeTimeoutException(
+        int attempts,
+        TimeSpan waited,
+        int statusCode,
+        string? message = null,
+        string? requestId = null,
+        object? rawBody = null,
+        Exception? innerException = null)
         : base(
             message ?? "sandbox wake timeout: restore did not finish within the wake retry budget; " +
                 "the request was never forwarded and is safe to retry",
-            statusCode: 503,
+            statusCode: statusCode,
             requestId: requestId,
             rawBody: rawBody,
             innerException: innerException,

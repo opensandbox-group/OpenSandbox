@@ -36,4 +36,4 @@ Before a node can receive any `SandboxPool` Fastlets, the runtime-agent validate
 - **Dedicated per-VM gateway & L3/L4 isolation**: Each microVM attaches to its own TAP/veth pair and dedicated gateway IP inside the Fastlet pod network namespace (avoiding multi-VM ARP ambiguity). Sibling microVMs are isolated from one another by `privateCidr` rules and DNS policy.
 - **Tamper-proof pod-netns enforcement**: MicroVM traffic traverses the Fastlet pod network namespace's `forward` and `prerouting` chains outside the guest VM. Because the guest holds zero privileges in the host or pod network namespace, egress `nftables` rules and Credential Vault secrets are completely invisible and immutable from inside the sandbox.
 
-For real-cluster Firecracker performance methodology and release baselines, see [`benchmark/`](https://github.com/opensandbox-group/OpenSandbox/tree/main/benchmark).
+For real-cluster Firecracker performance methodology and release baselines, see [Benchmarks](/benchmarks/).

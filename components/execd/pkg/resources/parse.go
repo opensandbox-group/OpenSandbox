@@ -20,6 +20,26 @@ import (
 	"strings"
 )
 
+func parsePressureAvg10(data []byte, stall string) *float64 {
+	for line := range strings.SplitSeq(string(data), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 || fields[0] != stall {
+			continue
+		}
+		for _, field := range fields[1:] {
+			if raw, ok := strings.CutPrefix(field, "avg10="); ok {
+				value, err := strconv.ParseFloat(raw, 64)
+				if err == nil && value >= 0 && value <= 100 {
+					return &value
+				}
+				return nil
+			}
+		}
+		return nil
+	}
+	return nil
+}
+
 // parseMemoryStatField extracts one "<field> <value>" line from a cgroup
 // memory.stat file (v2 and v1 share the format).
 func parseMemoryStatField(data []byte, field string) (int64, bool) {

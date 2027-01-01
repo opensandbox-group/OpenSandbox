@@ -74,12 +74,19 @@ class DockerfileH2DependencyTests(unittest.TestCase):
                 self.assertFalse(any("==" in word for word in words))
         setups = re.findall(r"uses: actions/setup-python@[^\n]+\n(.*?)(?=\n      - name:)",
                             workflow, re.DOTALL)
-        self.assertEqual(len(setups), 3)
+        self.assertEqual(len(setups), 4)
         self.assertEqual([re.search(r"python-version: '([^']+)'", setup).group(1)
-                          for setup in setups], ["3.10", "3.11", "3.12"])
+                          for setup in setups], ["3.10", "3.11", "3.12", "3.11"])
         for setup in setups:
             self.assertIn("cache: pip", setup)
             self.assertIn("cache-dependency-path: components/egress/requirements-mitmproxy.txt", setup)
+
+    def test_workflow_builds_egress_image_once_per_runner_job(self):
+        workflow = WORKFLOW.read_text().replace("\\\n", "")
+        builds = [line.strip() for line in workflow.splitlines()
+                  if "docker build" in line and "components/egress/Dockerfile" in line]
+        self.assertEqual(len(builds), 2, builds)
+        self.assertIn("SKIP_BUILD: '1'", workflow)
 
     def test_build_checks_copied_adapter_with_its_runtime_gate(self):
         dockerfile = DOCKERFILE.read_text()
@@ -132,6 +139,10 @@ class DockerfileBuildOverrideTests(unittest.TestCase):
                      'if [ "$1" = env ]; then exit "$ENV_STATUS"; fi\n')
         self.command("sed", 'echo "sed" >> "$EVENTS"\n'
                      'if [ "$SED_STATUS" -ne 0 ]; then exit "$SED_STATUS"; fi\n'
+                     'if ! "$REAL_SED" --version >/dev/null 2>&1 && [ "${1:-}" = "-i" ]; then\n'
+                     '  shift\n'
+                     '  exec "$REAL_SED" -i "" "$@"\n'
+                     'fi\n'
                      'exec "$REAL_SED" "$@"\n')
         self.command("next-step", 'echo next-step >> "$EVENTS"\n')
 

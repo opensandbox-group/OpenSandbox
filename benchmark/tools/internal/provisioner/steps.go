@@ -97,7 +97,7 @@ var upSteps = []upStepDef{
 		return nil
 	}},
 	{StepRunnerRBAC, alwaysEnabled, func(p *OverlayBDProvisioner, ctx context.Context, e *upEnv) error {
-		return p.ensureRunnerRBAC(ctx, e.rc.kube, e.benchNS)
+		return p.ensureRunnerRBAC(ctx, e.rc.kube, e.benchNS, e.systemNS)
 	}},
 	{StepLoggingConfig, alwaysEnabled, func(p *OverlayBDProvisioner, ctx context.Context, e *upEnv) error {
 		return p.ensureFastSandboxLoggingConfig(ctx, e.rc.kube, e.systemNS, e.resourceNS)

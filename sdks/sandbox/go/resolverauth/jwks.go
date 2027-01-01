@@ -230,7 +230,12 @@ func buildVerifiedHTTPClient(rootCAs *x509.CertPool, caCertPEM []byte, caCertFil
 			return nil, errors.New("failed to parse custom CA PEM certificate")
 		}
 	}
-	tr := http.DefaultTransport.(*http.Transport).Clone()
+	var tr *http.Transport
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
+		tr = dt.Clone()
+	} else {
+		tr = &http.Transport{Proxy: http.ProxyFromEnvironment}
+	}
 	tr.TLSClientConfig = &tls.Config{
 		MinVersion:         tls.VersionTLS12,
 		InsecureSkipVerify: false,

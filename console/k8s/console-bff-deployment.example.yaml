@@ -56,10 +56,35 @@ spec:
             #   value: "your-bucket"
             # - name: BFF_NODEAGENT_OSS_KEY_PREFIX
             #   value: "logs"
+            # Optional sandbox lifecycle history (shared PostgreSQL with Server [store])
+            # - name: BFF_HISTORY_ENABLED
+            #   value: "true"
+            # - name: BFF_HISTORY_DATABASE_URL
+            #   value: "postgresql://opensandbox:pass@postgres:5432/opensandbox?sslmode=disable"
+            # - name: BFF_HISTORY_RECONCILE_ON_READ
+            #   value: "false"
+            # - name: BFF_HISTORY_RECONCILE_INTERVAL_SECONDS
+            #   value: "600"
+            # Resource recommendations (requires Prometheus reachable from BFF)
+            # - name: BFF_RESOURCE_RECOMMENDATION_ENABLED
+            #   value: "true"
+            # - name: BFF_PROMETHEUS_URL
+            #   value: "http://prometheus.monitoring.svc.cluster.local:9090"
+            # - name: BFF_PROMETHEUS_ALLOW_INTERNAL
+            #   value: "true"
+            # Optional image catalog & node preheat
+            # - name: BFF_IMAGE_CATALOG_PATH
+            #   value: "/tmp/image-catalog.json"
+            # - name: BFF_SNAPSHOT_IMAGE_REGISTRY
+            #   value: ""
+            # - name: BFF_PREHEAT_PAUSE_IMAGE
+            #   value: "registry.k8s.io/pause:3.9"
           envFrom:
             - secretRef:
                 name: opensandbox-console-bff
           volumeMounts:
+            # subPath 挂载收不到 ConfigMap 更新：从 opensandbox-tenants 删除 API key 后，
+            # 需 kubectl rollout restart deployment/opensandbox-console-bff，该 key 的登录与已有会话才会失效
             - name: tenants
               mountPath: /etc/opensandbox/tenants.toml
               subPath: tenants.toml

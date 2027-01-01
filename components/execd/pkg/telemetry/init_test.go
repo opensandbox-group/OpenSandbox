@@ -95,11 +95,11 @@ func setupMetricsReaderWithSnapshot(t *testing.T, readSnapshot func() (resources
 	reader := sdkmetric.NewManualReader()
 	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
 	originalProvider := otel.GetMeterProvider()
-	originalHTTP, originalDuration, originalOOM := httpRequestDuration, executionDuration, oomKills
+	original := active.Load()
 	otel.SetMeterProvider(provider)
 	t.Cleanup(func() {
 		otel.SetMeterProvider(originalProvider)
-		httpRequestDuration, executionDuration, oomKills = originalHTTP, originalDuration, originalOOM
+		active.Store(original)
 		require.NoError(t, provider.Shutdown(context.Background()))
 	})
 	require.NoError(t, registerExecdMetrics(readSnapshot))

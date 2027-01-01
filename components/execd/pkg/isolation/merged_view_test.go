@@ -16,6 +16,7 @@ package isolation
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -129,6 +130,36 @@ func TestMergedView_RemoveAll(t *testing.T) {
 
 	_, err := os.Stat(filepath.Join(mv.UpperDir, "subdir"))
 	assert.True(t, os.IsNotExist(err))
+}
+
+// The workspace root is the overlay upper dir or the bind source of a live
+// mount, so removing it would leave the session on a deleted directory.
+func TestMergedView_RemoveRejectsWorkspaceRoot(t *testing.T) {
+	removers := map[string]func(*MergedView, string) error{
+		"Remove":    (*MergedView).Remove,
+		"RemoveAll": (*MergedView).RemoveAll,
+	}
+	roots := map[string]func(*MergedView) string{
+		"empty":    func(*MergedView) string { return "" },
+		"dot":      func(*MergedView) string { return "." },
+		"absolute": func(mv *MergedView) string { return mv.LowerDir },
+	}
+	for _, mode := range []WorkspaceMode{WorkspaceRW, WorkspaceOverlay} {
+		for removerName, remove := range removers {
+			for rootName, root := range roots {
+				t.Run(fmt.Sprintf("%s/%s/%s", mode, removerName, rootName), func(t *testing.T) {
+					mv := newTestMergedView(t, mode)
+					require.NoError(t, os.WriteFile(filepath.Join(mv.LowerDir, "kept.txt"), []byte("x"), 0o644))
+					path := root(mv)
+
+					require.EqualError(t, remove(mv, path), fmt.Sprintf("cannot remove workspace root %q", path))
+					entries, err := os.ReadDir(mv.UpperDir)
+					require.NoError(t, err)
+					assert.Empty(t, entries)
+				})
+			}
+		}
+	}
 }
 
 func TestMergedView_MkdirAll(t *testing.T) {
@@ -254,6 +285,30 @@ func TestMergedView_Rename_LowerSymlinkStaysSymlink(t *testing.T) {
 	target, err := os.Readlink(filepath.Join(mv.UpperDir, "moved"))
 	require.NoError(t, err)
 	assert.Equal(t, "/etc/hostname", target)
+}
+
+// A symlink the session can plant below UpperDir is refused; one above it is
+// part of where the session lives and is followed.
+func TestMergedView_RejectsSymlinkOnlyBelowUpperDir(t *testing.T) {
+	target := t.TempDir()
+	link := filepath.Join(t.TempDir(), "link")
+	require.NoError(t, os.Symlink(target, link))
+	require.NoError(t, os.Mkdir(filepath.Join(target, "workspace"), 0o755))
+	workspace := filepath.Join(link, "workspace")
+	mv := NewMergedView(workspace, workspace, WorkspaceRW, uint32(os.Getuid()), uint32(os.Getgid()))
+
+	require.NoError(t, mv.WriteFile("file.txt", []byte("x"), 0o644))
+	data, err := mv.ReadFile("file.txt")
+	require.NoError(t, err)
+	assert.Equal(t, "x", string(data))
+
+	require.NoError(t, os.Mkdir(filepath.Join(target, "outside"), 0o755))
+	require.NoError(t, os.Symlink(filepath.Join(target, "outside"), filepath.Join(workspace, "escape")))
+	_, err = mv.Stat("escape")
+	assert.ErrorIs(t, err, ErrSymlinkDenied)
+	err = mv.WriteFile("escape/file.txt", []byte("x"), 0o644)
+	assert.ErrorIs(t, err, ErrSymlinkDenied)
+	assert.NoFileExists(t, filepath.Join(target, "outside", "file.txt"))
 }
 
 func TestMergedView_Chmod_LowerSymlinkDenied(t *testing.T) {

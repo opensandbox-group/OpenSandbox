@@ -42,6 +42,9 @@ func (s *Sandbox) RunCommandWithOpts(ctx context.Context, req RunCommandRequest,
 	}
 
 	exec := &Execution{}
+	if !req.Background {
+		exec.commandOutput = commandOutputCommand
+	}
 	err := s.execd.RunCommand(ctx, req, func(event StreamEvent) error {
 		return processStreamEvent(exec, event, handlers)
 	})
@@ -55,16 +58,21 @@ func (s *Sandbox) RunCommandWithOpts(ctx context.Context, req RunCommandRequest,
 }
 
 // ExecuteCode executes code in a context and streams output via SSE.
+// If a foreground stream ends normally without a completion or execution error
+// event, it returns the result collected so far and [ErrIncompleteCommand].
 func (s *Sandbox) ExecuteCode(ctx context.Context, req RunCodeRequest, handlers *ExecutionHandlers) (*Execution, error) {
 	if s.execd == nil {
 		return nil, fmt.Errorf("opensandbox: execd client not initialized")
 	}
 	exec := &Execution{}
+	background := false
 	if req.Context != nil {
 		// An omitted language selects shell execution in execd, as do the
 		// explicit command modes. Keep their legacy line separators.
 		switch req.Context.Language {
-		case "", "command", "background-command":
+		case "", "command":
+		case "background-command":
+			background = true
 		default:
 			exec.codeExecution = true
 		}
@@ -72,6 +80,12 @@ func (s *Sandbox) ExecuteCode(ctx context.Context, req RunCodeRequest, handlers 
 	err := s.execd.ExecuteCode(ctx, req, func(event StreamEvent) error {
 		return processStreamEvent(exec, event, handlers)
 	})
+	if background {
+		// Always clear the fallback because neither background startup nor launch failure carries an exit status.
+		exec.ExitCode = nil
+	} else if isIncompleteCommandStream(exec, err) {
+		err = ErrIncompleteCommand
+	}
 	return exec, err
 }
 
@@ -114,7 +128,7 @@ func (s *Sandbox) RunInSession(ctx context.Context, sessionID string, req RunInS
 	if s.execd == nil {
 		return nil, fmt.Errorf("opensandbox: execd client not initialized")
 	}
-	exec := &Execution{}
+	exec := &Execution{commandOutput: commandOutputSession}
 	err := s.execd.RunInSession(ctx, sessionID, req, func(event StreamEvent) error {
 		return processStreamEvent(exec, event, handlers)
 	})
@@ -132,6 +146,15 @@ func (s *Sandbox) DeleteSession(ctx context.Context, sessionID string) error {
 	return s.execd.DeleteSession(ctx, sessionID)
 }
 
+// GetLifecycleStatus returns the startup state and hook results without waiting
+// for startup to finish. [Sandbox.Ping] can succeed while preStart is running.
+func (s *Sandbox) GetLifecycleStatus(ctx context.Context) (*LifecycleStatus, error) {
+	if s.execd == nil {
+		return nil, fmt.Errorf("opensandbox: execd client not initialized")
+	}
+	return s.execd.GetLifecycleStatus(ctx)
+}
+
 // GetMetrics returns current system resource metrics from the sandbox.
 func (s *Sandbox) GetMetrics(ctx context.Context) (*Metrics, error) {
 	if s.execd == nil {
@@ -146,4 +169,12 @@ func (s *Sandbox) GetMetricsWithThrottling(ctx context.Context) (*MetricsWithThr
 		return nil, fmt.Errorf("opensandbox: execd client not initialized")
 	}
 	return s.execd.GetMetricsWithThrottling(ctx)
+}
+
+// GetMetricsWithPressure returns resource usage, CPU throttling and pressure.
+func (s *Sandbox) GetMetricsWithPressure(ctx context.Context) (*MetricsWithPressure, error) {
+	if s.execd == nil {
+		return nil, fmt.Errorf("opensandbox: execd client not initialized")
+	}
+	return s.execd.GetMetricsWithPressure(ctx)
 }

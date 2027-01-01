@@ -89,6 +89,8 @@ def sync_detailed(
 
      Interrupts the currently running command execution in the specified context.
     This sends a signal to terminate the execution process and releases associated resources.
+    For a shell session created with `POST /session`, only the running command is
+    stopped; the session stays open. Use `DELETE /session/{sessionId}` to end it.
 
     Args:
         id (str):
@@ -121,6 +123,8 @@ def sync(
 
      Interrupts the currently running command execution in the specified context.
     This sends a signal to terminate the execution process and releases associated resources.
+    For a shell session created with `POST /session`, only the running command is
+    stopped; the session stays open. Use `DELETE /session/{sessionId}` to end it.
 
     Args:
         id (str):
@@ -148,6 +152,8 @@ async def asyncio_detailed(
 
      Interrupts the currently running command execution in the specified context.
     This sends a signal to terminate the execution process and releases associated resources.
+    For a shell session created with `POST /session`, only the running command is
+    stopped; the session stays open. Use `DELETE /session/{sessionId}` to end it.
 
     Args:
         id (str):
@@ -178,6 +184,8 @@ async def asyncio(
 
      Interrupts the currently running command execution in the specified context.
     This sends a signal to terminate the execution process and releases associated resources.
+    For a shell session created with `POST /session`, only the running command is
+    stopped; the session stays open. Use `DELETE /session/{sessionId}` to end it.
 
     Args:
         id (str):

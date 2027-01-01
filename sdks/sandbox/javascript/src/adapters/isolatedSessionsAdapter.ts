@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import { SandboxError, SandboxException } from "../core/exceptions.js";
 import { createExecdClient } from "../openapi/execdClient.js";
 import { IsolatedFilesystemAdapter } from "./isolatedFilesystemAdapter.js";
 import { throwOnFailedResponse } from "./openapiError.js";
@@ -136,11 +137,9 @@ export class IsolatedSessionsAdapter implements IsolationService {
     body?: unknown,
   ): Promise<T> {
     const url = joinUrl(this.opts.baseUrl, pathname);
-    const headers: Record<string, string> = {
-      "content-type": "application/json",
-      accept: "application/json",
-      ...(this.opts.headers ?? {}),
-    };
+    const headers = new Headers(this.opts.headers);
+    headers.set("content-type", "application/json");
+    headers.set("accept", "application/json");
     const res = await this.fetch(url, {
       method,
       headers,
@@ -217,13 +216,12 @@ export class IsolatedSessionsAdapter implements IsolationService {
       this.opts.baseUrl,
       `/v1/isolated/session/${encodeURIComponent(sessionId)}/run`,
     );
+    const headers = new Headers(this.opts.headers);
+    headers.set("accept", "text/event-stream");
+    headers.set("content-type", "application/json");
     const res = await this.sseFetch(url, {
       method: "POST",
-      headers: {
-        accept: "text/event-stream",
-        "content-type": "application/json",
-        ...(this.opts.headers ?? {}),
-      },
+      headers,
       body: JSON.stringify(body),
       signal,
     });
@@ -238,6 +236,13 @@ export class IsolatedSessionsAdapter implements IsolationService {
       fallbackErrorMessage: "Run in isolated session failed",
     })) {
       await dispatcher.dispatch(ev as any);
+    }
+
+    if (execution.complete == null && execution.error == null) {
+      throw new SandboxException({
+        message: "Foreground command stream ended without a terminal event",
+        error: new SandboxError(SandboxError.COMMAND_STREAM_INCOMPLETE),
+      });
     }
 
     execution.exitCode = inferExecutionExitCode(execution);
@@ -265,13 +270,12 @@ export class IsolatedSessionsAdapter implements IsolationService {
     // timeout_seconds is foreground-only and deliberately not sent.
 
     const pathname = `/v1/isolated/session/${encodeURIComponent(sessionId)}/run`;
+    const headers = new Headers(this.opts.headers);
+    headers.set("accept", "application/json");
+    headers.set("content-type", "application/json");
     const res = await this.fetch(joinUrl(this.opts.baseUrl, pathname), {
       method: "POST",
-      headers: {
-        accept: "application/json",
-        "content-type": "application/json",
-        ...(this.opts.headers ?? {}),
-      },
+      headers,
       body: JSON.stringify(body),
     });
     if (res.status !== 202) {
@@ -309,12 +313,11 @@ export class IsolatedSessionsAdapter implements IsolationService {
     if (cursor > 0) {
       url.searchParams.set("cursor", String(cursor));
     }
+    const headers = new Headers(this.opts.headers);
+    headers.set("accept", "text/plain");
     const res = await this.fetch(url.toString(), {
       method: "GET",
-      headers: {
-        accept: "text/plain",
-        ...(this.opts.headers ?? {}),
-      },
+      headers,
     });
     if (!res.ok) {
       await throwOnFailedResponse(res, `GET ${pathname} failed (status=${res.status})`);

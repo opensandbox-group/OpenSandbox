@@ -23,6 +23,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func newIsolationSessionForTest(sb *Sandbox, sessionID string) *IsolationSession {
@@ -120,6 +121,32 @@ func TestIsolationRunBackground_NotFound(t *testing.T) {
 	var apiErr *APIError
 	require.ErrorAs(t, err, &apiErr)
 	require.Equal(t, http.StatusNotFound, apiErr.StatusCode)
+}
+
+// An execd from before background runs ignores the background flag and
+// streams the run in the foreground. RunBackground must fail at once instead
+// of returning an empty handle once the run ends.
+func TestIsolationRunBackground_ForegroundStreamFromOlderExecd(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		io.WriteString(w, `{"type":"stdout","text":"started","timestamp":1}`+"\n\n")
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	execd := NewExecdClient(srv.URL, "test-key")
+	sb := &Sandbox{id: "sbx-test", execd: execd}
+	session := newIsolationSessionForTest(sb, "sess-1")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	run, err := session.RunBackground(ctx, "sleep 60")
+	require.ErrorIs(t, err, ErrUnexpectedEventStream)
+	require.True(t, strings.Contains(err.Error(), "does not support background runs"), err.Error())
+	require.True(t, run == nil, "RunBackground returned a handle for a foreground stream: %+v", run)
+	require.NoError(t, ctx.Err(), "RunBackground waited for the foreground stream to end")
 }
 
 func TestIsolationGetRunStatus_ParsesRunningAndFinished(t *testing.T) {
@@ -275,6 +302,38 @@ func TestIsolationGetRunLogs_InvalidHeaderFallsBack(t *testing.T) {
 	_, nextCursor, err := session.GetRunLogs(context.Background(), "run-1", 3)
 	require.NoError(t, err)
 	require.Equal(t, int64(8), nextCursor)
+}
+
+func TestIsolationGetRunLogs_RejectsUnexpectedStatus(t *testing.T) {
+	for _, status := range []int{http.StatusAccepted, http.StatusNoContent, http.StatusFound} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("X-Request-Id", "req-logs")
+				if status == http.StatusFound {
+					http.Redirect(w, r, "/elsewhere", status)
+					return
+				}
+				w.Header().Set(execdIsolatedTailCursorHeader, "99")
+				w.WriteHeader(status)
+				if status == http.StatusAccepted {
+					_, _ = io.WriteString(w, "pending")
+				}
+			}))
+			defer srv.Close()
+
+			execd := NewExecdClient(srv.URL, "test-key", WithHTTPClient(&http.Client{
+				CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+			}))
+			session := newIsolationSessionForTest(&Sandbox{execd: execd}, "sess-1")
+			text, next, err := session.GetRunLogs(context.Background(), "run-1", 4)
+			var apiErr *APIError
+			require.ErrorAs(t, err, &apiErr, "got log text %q and cursor %d", text, next)
+			require.Equal(t, status, apiErr.StatusCode)
+			require.Equal(t, "req-logs", apiErr.RequestID)
+			require.Equal(t, "", text)
+			require.Equal(t, int64(0), next)
+		})
+	}
 }
 
 func TestIsolationGetRunLogs_NotFound(t *testing.T) {

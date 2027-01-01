@@ -20,9 +20,11 @@ from click.testing import CliRunner
 from opensandbox_cli.main import cli
 
 
-@pytest.fixture()
-def runner() -> CliRunner:
-    return CliRunner()
+def test_resume_help_distinguishes_lifetime_from_readiness(runner: CliRunner) -> None:
+    result = runner.invoke(cli, ["sandbox", "resume", "--help"])
+    assert result.exit_code == 0
+    assert "--timeout" in result.output
+    assert "--resume-timeout" in result.output
 
 
 class TestRootCLI:
@@ -54,6 +56,19 @@ class TestRootCLI:
 
 
 class TestSandboxHelp:
+    def test_create_help_describes_minimum_lifetime(self, runner: CliRunner) -> None:
+        result = runner.invoke(cli, ["sandbox", "create", "--help"])
+        assert result.exit_code == 0
+        assert "at least 60 seconds" in " ".join(result.output.split())
+
+    def test_create_help_describes_template_env(self, runner: CliRunner) -> None:
+        result = runner.invoke(cli, ["sandbox", "create", "--help"])
+        assert result.exit_code == 0
+        help_text = " ".join(result.output.split())
+        assert "--env" in help_text
+        assert "With --template, requires --extension bootstrap.execd.runtime-init=enable" in help_text
+        assert "without restarting the entrypoint" in help_text
+
     def test_create_help_lists_snapshot_resource_option(self, runner: CliRunner) -> None:
         result = runner.invoke(cli, ["sandbox", "create", "--help"])
         assert result.exit_code == 0
@@ -73,6 +88,12 @@ class TestTemplateAndSnapshotHelp:
         assert "oci://registry/repository" in result.output
         assert "no tag or digest" in " ".join(result.output.split())
 
+    def test_snapshot_create_help_lists_mode_option(self, runner: CliRunner) -> None:
+        result = runner.invoke(cli, ["snapshot", "create", "--help"])
+        assert result.exit_code == 0
+        assert "--mode" in result.output
+        assert "rootfsOnly" in result.output
+
     @pytest.mark.parametrize("group", ["template", "snapshot"])
     def test_group_help_lists_subcommands(self, runner: CliRunner, group: str) -> None:
         result = runner.invoke(cli, [group, "--help"])
@@ -85,8 +106,24 @@ class TestCommandHelp:
     def test_command_help(self, runner: CliRunner) -> None:
         result = runner.invoke(cli, ["command", "--help"])
         assert result.exit_code == 0
-        for subcmd in ("run", "status", "logs", "interrupt", "session"):
+        for subcmd in ("run", "status", "logs", "wait", "interrupt", "session"):
             assert subcmd in result.output
+
+    def test_command_wait_help(self, runner: CliRunner) -> None:
+        result = runner.invoke(cli, ["command", "wait", "--help"])
+        assert result.exit_code == 0
+        assert "SANDBOX_ID EXECUTION_ID" in result.output
+        assert "--cursor" in result.output
+        assert "--timeout" in result.output
+        assert "local" in result.output
+
+    @pytest.mark.parametrize("args", [["run"], ["session", "run"]])
+    def test_foreground_run_help_describes_exit_code(
+        self, runner: CliRunner, args: list[str]
+    ) -> None:
+        result = runner.invoke(cli, ["command", *args, "--help"])
+        assert result.exit_code == 0
+        assert "exit code, or 1 when there is none" in " ".join(result.output.split())
 
     def test_command_session_help(self, runner: CliRunner) -> None:
         result = runner.invoke(cli, ["command", "session", "--help"])
@@ -96,6 +133,13 @@ class TestCommandHelp:
 
 
 class TestFileHelp:
+    def test_cat_help_describes_line_range(self, runner: CliRunner) -> None:
+        result = runner.invoke(cli, ["file", "cat", "--help"])
+        assert result.exit_code == 0
+        assert "--offset" in result.output
+        assert "1-based" in result.output
+        assert "--limit" in result.output
+
     def test_file_help(self, runner: CliRunner) -> None:
         result = runner.invoke(cli, ["file", "--help"])
         assert result.exit_code == 0
@@ -109,6 +153,8 @@ class TestTerminalHelp:
         assert result.exit_code == 0
         assert "SANDBOX_ID" in result.output
         assert "--workdir" in result.output
+        assert "~." in result.output
+        assert "~~" in result.output
 
 
 class TestEgressHelp:

@@ -50,6 +50,28 @@ from opensandbox.transport.retry import (
 logger = logging.getLogger(__name__)
 
 
+def _wake_timeout(
+    response: httpx.Response, attempts: int, elapsed: timedelta
+) -> SandboxWakeTimeoutException:
+    # A retried response is already closed. Keep any buffered diagnostics
+    # without reading a streaming body on the retry path.
+    try:
+        body = response.content
+    except httpx.ResponseNotRead:
+        body = None
+    return SandboxWakeTimeoutException(
+        "sandbox wake timeout: restore did not complete "
+        "within the wake retry budget "
+        f"(attempts={attempts}, waited={elapsed.total_seconds():.3f}s); the "
+        "request was never forwarded and the resume continues server-side",
+        attempts=attempts,
+        waited=elapsed,
+        request_id=response.headers.get("X-Request-ID"),
+        response_body=body,
+        status_code=response.status_code,
+    )
+
+
 def _clamp_attempt_timeout(
     request: httpx.Request,
     policy: RetryPolicy,
@@ -146,6 +168,7 @@ class RetryAsyncTransport(httpx.AsyncBaseTransport):
         retries_used = 0
         wake_attempts_used = 0
         last_exc: BaseException | None = None
+        last_wake: httpx.Response | None = None
         body_replayable = is_body_replayable(request)
 
         baseline_timeout = _capture_baseline_timeout(request)
@@ -173,6 +196,17 @@ class RetryAsyncTransport(httpx.AsyncBaseTransport):
                 if last_exc is not None:
                     timeout_exc.__cause__ = last_exc
                 raise timeout_exc
+            # A fitting sleep can still overrun when the caller is rescheduled.
+            if (
+                wake_attempts_used
+                and policy.wake_overall_deadline is not None
+                and elapsed >= policy.wake_overall_deadline
+            ):
+                if last_wake is not None:
+                    raise _wake_timeout(last_wake, wake_attempts_used, elapsed)
+                if last_exc is not None:
+                    raise last_exc
+                raise httpx.ReadTimeout("wake deadline exceeded before next attempt")
             _clamp_attempt_timeout(request, policy, baseline_timeout, remaining)
 
             outcome: Outcome
@@ -232,6 +266,8 @@ class RetryAsyncTransport(httpx.AsyncBaseTransport):
                 and body_replayable
                 and is_wake_timeout_response(response)
             ):
+                last_exc = None
+                last_wake = response
                 wake_attempts_used += 1
                 # Cap before falling back: the same pathological-header
                 # ceiling as the general path; without it a marked 503
@@ -248,9 +284,8 @@ class RetryAsyncTransport(httpx.AsyncBaseTransport):
                     elapsed=elapsed,
                     retry_after=retry_after,
                 ):
-                    body: bytes | None = None
                     try:
-                        body = await response.aread()
+                        await response.aread()
                     except Exception:
                         logger.debug("failed to read wake-timeout body", exc_info=True)
                     finally:
@@ -263,19 +298,7 @@ class RetryAsyncTransport(httpx.AsyncBaseTransport):
                                 "failed to close wake-timeout response",
                                 exc_info=True,
                             )
-                    request_id = response.headers.get("X-Request-ID")
-                    raise SandboxWakeTimeoutException(
-                        "sandbox wake timeout: restore did not complete "
-                        f"within the wake retry budget "
-                        f"(attempts={wake_attempts_used}, "
-                        f"waited={elapsed.total_seconds():.3f}s); the "
-                        "request was never forwarded and the resume "
-                        "continues server-side",
-                        attempts=wake_attempts_used,
-                        waited=elapsed,
-                        request_id=request_id,
-                        response_body=body,
-                    )
+                    raise _wake_timeout(response, wake_attempts_used, elapsed)
                 # Clamp only against a general deadline tighter than the
                 # wake wait; the next loop iteration surfaces its
                 # exhaustion.
@@ -289,6 +312,7 @@ class RetryAsyncTransport(httpx.AsyncBaseTransport):
                     # one past every consumed cycle, general and wake
                     # alike, so interleaved paths never regress.
                     event=retries_used + wake_attempts_used,
+                    status_code=response.status_code,
                     sleep_for=retry_after,
                     request_id=response.headers.get("X-Request-ID"),
                 )
@@ -316,6 +340,7 @@ class RetryAsyncTransport(httpx.AsyncBaseTransport):
                 return response
 
             last_exc = exc
+            last_wake = None  # An ordinary failure may have reached the sandbox.
 
             # Compute backoff: honor Retry-After when present.
             retry_after = None
@@ -343,6 +368,18 @@ class RetryAsyncTransport(httpx.AsyncBaseTransport):
 
             # Emit event before sleeping. The retried response body is
             # released below so the connection returns to the pool.
+            # After a wake marker, ordinary retries share the remaining time.
+            # Keep the latest error: only the marked request was never forwarded.
+            if (
+                wake_attempts_used
+                and policy.wake_overall_deadline is not None
+                and elapsed + sleep_for >= policy.wake_overall_deadline
+            ):
+                if exc is not None:
+                    raise exc
+                assert response is not None
+                return response
+
             request_id = (
                 response.headers.get("X-Request-ID") if response is not None else None
             )
@@ -390,6 +427,7 @@ class RetryAsyncTransport(httpx.AsyncBaseTransport):
         *,
         request: httpx.Request,
         event: int,
+        status_code: int,
         sleep_for: timedelta,
         request_id: str | None,
     ) -> None:
@@ -399,7 +437,7 @@ class RetryAsyncTransport(httpx.AsyncBaseTransport):
             request.url,
             event + 1,
             RetryCause.WAKE_TIMEOUT.value,
-            503,
+            status_code,
             sleep_for.total_seconds(),
             request_id,
         )
@@ -412,7 +450,7 @@ class RetryAsyncTransport(httpx.AsyncBaseTransport):
                         method=request.method.upper(),
                         url=str(request.url),
                         cause=RetryCause.WAKE_TIMEOUT,
-                        status_code=503,
+                        status_code=status_code,
                         backoff=sleep_for,
                         request_id=request_id,
                         exception=None,

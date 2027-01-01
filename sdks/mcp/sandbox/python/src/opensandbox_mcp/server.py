@@ -15,7 +15,11 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
+import contextlib
 import functools
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import timedelta
 
@@ -60,10 +64,16 @@ class ServerState:
     connecting: dict[str, asyncio.Task[Sandbox | Exception]] = field(
         default_factory=dict
     )
+    kill_epochs: dict[str, int] = field(default_factory=dict)
+    # What advanced kill_epochs last, for the error an interrupted connect reports.
+    epoch_reasons: dict[str, str] = field(default_factory=dict)
 
     async def add(self, sandbox: Sandbox) -> None:
         async with self.lock:
+            old = self.sandboxes.get(sandbox.id)
             self.sandboxes[sandbox.id] = sandbox
+        if old is not None and old is not sandbox:
+            await old.close()
 
     async def get(self, sandbox_id: str) -> Sandbox | None:
         async with self.lock:
@@ -73,6 +83,15 @@ class ServerState:
         async with self.lock:
             return self.sandboxes.pop(sandbox_id, None)
 
+    async def aclose(self) -> None:
+        async with self.lock:
+            sandboxes = list(self.sandboxes.values())
+            self.sandboxes.clear()
+        for sandbox in sandboxes:
+            with contextlib.suppress(Exception):
+                await sandbox.close()
+        await self.connection_config.close_transport_if_owned()
+
 
 def _discard_connecting(
     state: ServerState, sandbox_id: str, task: asyncio.Task[Sandbox | Exception]
@@ -81,6 +100,11 @@ def _discard_connecting(
     # must not evict a newer connect).
     if state.connecting.get(sandbox_id) is task:
         state.connecting.pop(sandbox_id)
+
+
+def _connect_interrupted_error(state: ServerState, sandbox_id: str) -> ToolError:
+    reason = state.epoch_reasons.get(sandbox_id, "killed")
+    return ToolError(f"Sandbox {sandbox_id} was {reason} while connection was in progress")
 
 
 class StatusResponse(BaseModel):
@@ -103,6 +127,16 @@ class SandboxHealthResponse(BaseModel):
 class FileReadResponse(BaseModel):
     path: str = Field(description="File path.")
     content: str = Field(description="File content.")
+
+
+def _validate_text_encoding(encoding: str) -> None:
+    try:
+        codec = codecs.lookup(encoding)
+    except LookupError as exc:
+        raise ToolError(f"Unsupported text encoding: {encoding!r}") from exc
+    # CPython checks this flag in str.encode and bytes.decode to reject binary codecs.
+    if not getattr(codec, "_is_text_encoding", True):
+        raise ToolError(f"Unsupported text encoding: {encoding!r}")
 
 
 def _borrowed_config(state: ServerState) -> ConnectionConfig:
@@ -136,14 +170,16 @@ def register_tools(
             async def wrapper(*args, **kwargs):
                 try:
                     return await func(*args, **kwargs)
-                except SandboxException as exc:
+                except (SandboxException, ValueError, OverflowError) as exc:
                     raise ToolError(str(exc)) from exc
 
             return mcp.tool()(wrapper)
 
         return decorator
 
-    async def _connect_and_register(sandbox_id: str) -> Sandbox | Exception:
+    async def _connect_and_register(
+        sandbox_id: str, expected_epoch: int
+    ) -> Sandbox | Exception:
         # A failure is returned, not raised: once every caller is cancelled,
         # asyncio.shield (Python 3.14+) reports a failed task to the loop
         # exception handler, although nobody waits for it any more.
@@ -153,7 +189,19 @@ def register_tools(
             )
         except Exception as exc:
             return exc
-        await state.add(sandbox)
+        old: Sandbox | None = None
+        interrupted_while_connecting = False
+        async with state.lock:
+            if state.kill_epochs.get(sandbox_id, 0) != expected_epoch:
+                interrupted_while_connecting = True
+            else:
+                old = state.sandboxes.get(sandbox.id)
+                state.sandboxes[sandbox.id] = sandbox
+        if interrupted_while_connecting:
+            await sandbox.close()
+            return _connect_interrupted_error(state, sandbox_id)
+        if old is not None and old is not sandbox:
+            await old.close()
         return sandbox
 
     async def _get_or_connect_sandbox(
@@ -175,7 +223,10 @@ def register_tools(
                         "Sandbox not found in local registry. Call sandbox_connect or "
                         "set connect_if_missing=True with connection parameters."
                     )
-                task = asyncio.ensure_future(_connect_and_register(sandbox_id))
+                epoch = state.kill_epochs.get(sandbox_id, 0)
+                task = asyncio.ensure_future(
+                    _connect_and_register(sandbox_id, epoch)
+                )
                 state.connecting[sandbox_id] = task
                 task.add_done_callback(
                     lambda t: _discard_connecting(state, sandbox_id, t)
@@ -187,11 +238,64 @@ def register_tools(
             raise result
         return result
 
+    async def _validate_and_register(
+        sandbox: Sandbox, sandbox_id: str, expected_epoch: int
+    ) -> SandboxInfoResponse:
+        """Validate a handle obtained for sandbox_id, then register it.
+
+        Every await is followed by a look at the kill epoch: a sandbox_kill
+        or sandbox_pause that ran meanwhile must not end with the sandbox
+        registered again.
+        """
+        # Check 1 (before validation): a sandbox killed or paused while its
+        # handle was being obtained must not issue get_info() through the
+        # handle or touch the registry.
+        async with state.lock:
+            killed = state.kill_epochs.get(sandbox_id, 0) != expected_epoch
+        if killed:
+            with contextlib.suppress(Exception):
+                await sandbox.close()
+            raise _connect_interrupted_error(state, sandbox_id)
+        # Validate the new handle before it replaces, and closes, a previously
+        # registered one: a failed get_info() must leave the existing entry
+        # usable instead of emptying the registry.
+        try:
+            info = await sandbox.get_info()
+        except BaseException as exc:
+            with contextlib.suppress(Exception):
+                await sandbox.close()
+            # Check 2: a kill or pause can make get_info() itself fail; it
+            # still deserves the interrupted error rather than the API failure.
+            async with state.lock:
+                killed = state.kill_epochs.get(sandbox_id, 0) != expected_epoch
+            if killed:
+                raise _connect_interrupted_error(state, sandbox_id) from exc
+            raise
+        # Check 3: a kill or pause between validation and registration. One
+        # after registration is covered by sandbox_kill and sandbox_pause
+        # popping the entry.
+        old: Sandbox | None = None
+        async with state.lock:
+            killed = state.kill_epochs.get(sandbox_id, 0) != expected_epoch
+            if not killed:
+                old = state.sandboxes.get(sandbox.id)
+                state.sandboxes[sandbox.id] = sandbox
+        if killed:
+            with contextlib.suppress(Exception):
+                await sandbox.close()
+            raise _connect_interrupted_error(state, sandbox_id)
+        if old is not None and old is not sandbox:
+            with contextlib.suppress(Exception):
+                await old.close()
+        return SandboxInfoResponse(sandbox_id=sandbox.id, info=info)
+
     @tool()
     async def sandbox_create(
-        image: str,
+        image: str | None = None,
         ctx: Context[None, None] | None = None,
         *,
+        template_id: str | None = None,
+        snapshot_id: str | None = None,
         auth_username: str | None = None,
         auth_password: str | None = None,
         timeout_seconds: float = 600,
@@ -207,28 +311,34 @@ def register_tools(
     ) -> SandboxInfoResponse:
         """Create a sandbox and store it in the MCP server session.
 
-        This allocates a new sandbox instance using the OpenSandbox API and
-        tracks it locally so subsequent tool calls can reuse it.
+        Provide exactly one of image, template_id, or snapshot_id. The MCP
+        server tracks the new sandbox locally for subsequent tool calls.
 
         Parameters:
             image: Container image reference (e.g., "python:3.11").
             ctx: MCP context for progress reporting (optional).
-            auth_username: Registry username for private images.
-            auth_password: Registry password/token for private images.
+            template_id: Existing Fast Sandbox template ID in Succeeded state.
+            snapshot_id: Existing snapshot ID to restore.
+            auth_username: Registry username. Requires image and auth_password.
+            auth_password: Registry password/token. Requires image and auth_username.
             timeout_seconds: Sandbox lifetime in seconds (absolute TTL).
             ready_timeout_seconds: Max time to wait for readiness checks.
             health_check_polling_interval_ms: Interval between health checks in ms.
             skip_health_check: If True, return before readiness checks complete.
-            env: Environment variables for the sandbox.
+            env: Environment variables for image or snapshot creation. The
+                minimum supported Python SDK lacks template env overrides.
             metadata: Custom metadata for the sandbox (string map).
-            resource: Resource limits (cpu/memory/etc.) as string map.
+            resource: Resource limits (cpu/memory/etc.) as string map. Templates
+                define their own limits. For snapshot restores, provide limits if
+                the backend requires them. Omit resource or pass an empty map
+                to inherit the recorded limits on supported restores.
             network_policy: Optional egress network policy (NetworkPolicy model).
                 Example: NetworkPolicy(
                     default_action="deny",
                     egress=[{"action": "allow", "target": "pypi.org"}],
                 )
             extensions: Opaque extension parameters passed through to the server.
-            entrypoint: Entrypoint command list.
+            entrypoint: Entrypoint command list for image-based creation.
 
         Returns:
             SandboxInfoResponse with:
@@ -236,7 +346,7 @@ def register_tools(
                 info: Sandbox info payload from the SDK.
 
         Raises:
-            ValueError: If auth_username/auth_password are incomplete.
+            ToolError: If the source or its options are invalid.
             Exception: If sandbox creation fails.
 
         Example:
@@ -248,6 +358,32 @@ def register_tools(
         """
         if ctx:
             await ctx.report_progress(progress=0.1, total=1.0, message="Validating input")
+        if sum(source is not None for source in (image, template_id, snapshot_id)) != 1:
+            raise ToolError("Provide exactly one of image, template_id, or snapshot_id")
+        if image is not None and not image.strip():
+            raise ToolError("image cannot be blank")
+        if image is None:
+            if auth_username or auth_password:
+                raise ToolError("auth_username and auth_password require image")
+            if entrypoint:
+                raise ToolError("entrypoint requires image")
+        if template_id is not None:
+            template_id = template_id.strip()
+            if not template_id:
+                raise ToolError("template_id cannot be blank")
+            if resource:
+                raise ToolError("resource cannot be provided with template_id")
+            if env:
+                raise ToolError(
+                    "env cannot be provided with template_id in MCP because Python SDK "
+                    "1.3.1 lacks template env support. Use a Python SDK with template env "
+                    "support and enable runtime-init to set template environment variables."
+                )
+        elif snapshot_id is not None:
+            snapshot_id = snapshot_id.strip()
+            if not snapshot_id:
+                raise ToolError("snapshot_id cannot be blank")
+            resource = resource or None
         image_auth = None
         if auth_username or auth_password:
             if not auth_username or not auth_password:
@@ -258,35 +394,64 @@ def register_tools(
                 username=auth_username,
                 password=auth_password,
             )
-        image_spec = SandboxImageSpec(image=image, auth=image_auth)
+        image_spec = (
+            SandboxImageSpec(image=image, auth=image_auth) if image is not None else None
+        )
         if ctx:
             await ctx.report_progress(
                 progress=0.3, total=1.0, message="Creating sandbox"
             )
-        sandbox = await Sandbox.create(
-            image_spec,
-            timeout=timedelta(seconds=timeout_seconds),
-            ready_timeout=timedelta(seconds=ready_timeout_seconds),
-            env=env,
-            metadata=metadata,
-            resource=resource,
-            network_policy=network_policy,
-            extensions=extensions,
-            entrypoint=entrypoint,
-            health_check_polling_interval=timedelta(
-                milliseconds=health_check_polling_interval_ms
-            ),
-            skip_health_check=skip_health_check,
-            connection_config=_borrowed_config(state),
-        )
-        await state.add(sandbox)
-        if ctx:
-            await ctx.report_progress(
-                progress=0.8, total=1.0, message="Fetching sandbox info"
+        timeout = timedelta(seconds=timeout_seconds)
+        ready_timeout = timedelta(seconds=ready_timeout_seconds)
+        polling_interval = timedelta(milliseconds=health_check_polling_interval_ms)
+        connection_config = _borrowed_config(state)
+        if template_id is not None:
+            sandbox = await Sandbox.create_from_template(
+                template_id,
+                timeout=timeout,
+                ready_timeout=ready_timeout,
+                metadata=metadata,
+                network_policy=network_policy,
+                extensions=extensions,
+                health_check_polling_interval=polling_interval,
+                skip_health_check=skip_health_check,
+                connection_config=connection_config,
             )
-        info = await sandbox.get_info()
-        if ctx:
-            await ctx.report_progress(progress=1.0, total=1.0, message="Done")
+        else:
+            sandbox = await Sandbox.create(
+                image_spec,
+                snapshot_id=snapshot_id,
+                inherit_snapshot_resources=snapshot_id is not None and resource is None,
+                timeout=timeout,
+                ready_timeout=ready_timeout,
+                env=env,
+                metadata=metadata,
+                resource=resource,
+                network_policy=network_policy,
+                extensions=extensions,
+                entrypoint=entrypoint if image is not None else None,
+                health_check_polling_interval=polling_interval,
+                skip_health_check=skip_health_check,
+                connection_config=connection_config,
+            )
+        await state.add(sandbox)
+        try:
+            if ctx:
+                await ctx.report_progress(
+                    progress=0.8, total=1.0, message="Fetching sandbox info"
+                )
+            info = await sandbox.get_info()
+            if ctx:
+                await ctx.report_progress(progress=1.0, total=1.0, message="Done")
+        except BaseException:
+            removed = await state.remove(sandbox.id)
+            target = removed or sandbox
+            try:
+                await target.kill()
+            finally:
+                with contextlib.suppress(Exception):
+                    await target.close()
+            raise
         return SandboxInfoResponse(sandbox_id=sandbox.id, info=info)
 
     @tool()
@@ -316,6 +481,8 @@ def register_tools(
         Example:
             result = await sandbox_connect(sandbox_id="sbx_123")
         """
+        async with state.lock:
+            expected_epoch = state.kill_epochs.get(sandbox_id, 0)
         sandbox = await Sandbox.connect(
             sandbox_id,
             connection_config=_borrowed_config(state),
@@ -325,9 +492,79 @@ def register_tools(
             ),
             skip_health_check=skip_health_check,
         )
-        await state.add(sandbox)
-        info = await sandbox.get_info()
-        return SandboxInfoResponse(sandbox_id=sandbox.id, info=info)
+        return await _validate_and_register(sandbox, sandbox_id, expected_epoch)
+
+    @tool()
+    async def sandbox_pause(
+        sandbox_id: str,
+    ) -> StatusResponse:
+        """Pause a running sandbox and forget its local handle.
+
+        The sandbox keeps its state but stops running; call sandbox_resume to
+        use it again. Whether a sandbox can be paused is left to the server.
+
+        Parameters:
+            sandbox_id: Target sandbox identifier.
+
+        Returns:
+            {"status": "paused"} when successful.
+
+        Example:
+            result = await sandbox_pause(sandbox_id="sbx_123")
+        """
+        sandbox = await state.get(sandbox_id)
+        if sandbox is None:
+            manager = await SandboxManager.create(
+                connection_config=_borrowed_config(state)
+            )
+            try:
+                await manager.pause_sandbox(sandbox_id)
+            finally:
+                await manager.close()
+        else:
+            await sandbox.pause()
+        # A paused sandbox has no reachable endpoint, so its handle is not
+        # kept. Advancing the epoch also fences out connections that started
+        # before the pause: left alone, one would register a handle to the
+        # endpoint that just went away.
+        async with state.lock:
+            state.kill_epochs[sandbox_id] = state.kill_epochs.get(sandbox_id, 0) + 1
+            state.epoch_reasons[sandbox_id] = "paused"
+            state.connecting.pop(sandbox_id, None)
+            paused = state.sandboxes.pop(sandbox_id, None)
+        if paused is not None:
+            with contextlib.suppress(Exception):
+                await paused.close()
+        return StatusResponse(status="paused")
+
+    @tool()
+    async def sandbox_resume(
+        sandbox_id: str,
+    ) -> SandboxInfoResponse:
+        """Resume a paused sandbox and register it in this session.
+
+        Waits until the sandbox is ready, so its sandbox_id can be used with
+        the other tools right away. A sandbox already registered under the
+        same ID is replaced.
+
+        Parameters:
+            sandbox_id: Paused sandbox identifier.
+
+        Returns:
+            SandboxInfoResponse with:
+                sandbox_id: The sandbox identifier.
+                info: Sandbox info payload from the SDK.
+
+        Example:
+            result = await sandbox_resume(sandbox_id="sbx_123")
+        """
+        async with state.lock:
+            expected_epoch = state.kill_epochs.get(sandbox_id, 0)
+        sandbox = await Sandbox.resume(
+            sandbox_id,
+            connection_config=_borrowed_config(state),
+        )
+        return await _validate_and_register(sandbox, sandbox_id, expected_epoch)
 
     @tool()
     async def sandbox_kill(
@@ -341,7 +578,11 @@ def register_tools(
         Returns:
             {"status": "killed"} when successful.
         """
-        sandbox = await state.remove(sandbox_id)
+        async with state.lock:
+            state.kill_epochs[sandbox_id] = state.kill_epochs.get(sandbox_id, 0) + 1
+            state.epoch_reasons[sandbox_id] = "killed"
+            state.connecting.pop(sandbox_id, None)
+            sandbox = state.sandboxes.pop(sandbox_id, None)
         if sandbox is None:
             manager = await SandboxManager.create(
                 connection_config=_borrowed_config(state)
@@ -496,6 +737,7 @@ def register_tools(
         *,
         background: bool = False,
         working_directory: str | None = None,
+        timeout_seconds: float | None = None,
         connect_if_missing: bool = False,
     ) -> Execution:
         """Run a command inside a sandbox.
@@ -504,6 +746,8 @@ def register_tools(
             command: Shell command to execute (supports pipes/redirects).
             background: If True, run asynchronously and return immediately.
             working_directory: Working directory for the command.
+            timeout_seconds: Maximum run time in seconds (at least 0.001); the
+                server terminates the command when it is reached. Omit for no limit.
             connect_if_missing: Connect if sandbox not in local registry.
 
         Returns:
@@ -513,6 +757,9 @@ def register_tools(
         Example:
             result = await command_run("sbx_123", "ls -la", working_directory="/")
         """
+        # execd counts the timeout in whole milliseconds and treats 0 as no limit.
+        if timeout_seconds is not None and not timeout_seconds >= 0.001:
+            raise ToolError("timeout_seconds must be at least 0.001")
         sandbox = await _get_or_connect_sandbox(
             sandbox_id,
             connect_if_missing=connect_if_missing,
@@ -520,6 +767,11 @@ def register_tools(
         opts = RunCommandOpts(
             background=background,
             working_directory=working_directory,
+            timeout=(
+                timedelta(seconds=timeout_seconds)
+                if timeout_seconds is not None
+                else None
+            ),
         )
         execution = await sandbox.commands.run(command, opts=opts)
         return execution
@@ -641,19 +893,28 @@ def register_tools(
             path: File path to read.
             encoding: Text encoding.
             range_header: Optional byte range header (e.g., "bytes=0-1023").
+                Bytes that do not decode, such as a character cut at the edge
+                of the range, are returned as U+FFFD.
             connect_if_missing: Connect if sandbox not in local registry.
 
         Returns:
             {"path": "...", "content": "..."}.
 
         """
+        _validate_text_encoding(encoding)
         sandbox = await _get_or_connect_sandbox(
             sandbox_id,
             connect_if_missing=connect_if_missing,
         )
-        content = await sandbox.files.read_file(
-            path, encoding=encoding, range_header=range_header
-        )
+        if range_header is None:
+            content = await sandbox.files.read_file(path, encoding=encoding)
+        else:
+            data = await sandbox.files.read_bytes(path, range_header=range_header)
+            try:
+                content = data.decode(encoding)
+            except UnicodeDecodeError:
+                # A byte range can start or end inside a multi-byte character.
+                content = data.decode(encoding, errors="replace")
         return FileReadResponse(path=path, content=content)
 
     @tool()
@@ -683,6 +944,7 @@ def register_tools(
         Returns:
             {"status": "written"} when successful.
         """
+        _validate_text_encoding(encoding)
         sandbox = await _get_or_connect_sandbox(
             sandbox_id,
             connect_if_missing=connect_if_missing,
@@ -843,11 +1105,7 @@ def register_tools(
             sandbox_id,
             connect_if_missing=connect_if_missing,
         )
-        replace_entries = [
-            ContentReplaceEntry(**entry.model_dump(exclude_none=True))
-            for entry in entries
-        ]
-        return await sandbox.files.replace_contents_detailed(replace_entries)
+        return await sandbox.files.replace_contents_detailed(entries)
 
     @tool()
     async def sandbox_get_endpoint(
@@ -878,6 +1136,16 @@ def register_tools(
 
 def create_server(connection_config: ConnectionConfig | None = None) -> MCPServer:
     """Create the MCP server instance for OpenSandbox."""
+    states: list[ServerState] = []
+
+    @asynccontextmanager
+    async def _lifespan(_server: MCPServer) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            for s in states:
+                await s.aclose()
+
     mcp = MCPServer(
         "OpenSandbox Sandbox",
         instructions=(
@@ -890,6 +1158,7 @@ def create_server(connection_config: ConnectionConfig | None = None) -> MCPServe
             "new output with command_get_logs, passing back the returned cursor; "
             "once the status reports running=false, read the logs one last time."
         ),
+        lifespan=_lifespan,
     )
-    register_tools(mcp, connection_config=connection_config)
+    states.append(register_tools(mcp, connection_config=connection_config))
     return mcp

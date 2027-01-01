@@ -74,6 +74,8 @@ import re
 import socket
 import sys
 import time
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any, Awaitable, NoReturn
 from urllib.parse import quote, quote_plus, unquote
@@ -90,6 +92,12 @@ CREDENTIAL_PROXY_SOCKET_ENV = "OPENSANDBOX_CREDENTIAL_PROXY_SOCKET"
 DEFAULT_CREDENTIAL_PROXY_SOCKET = "/run/opensandbox/credential-proxy/active.sock"
 ACTIVE_VAULT_PATH = "/credential-vault/_active"
 ACTIVE_VAULT_SUBJECT_HEADER = "X-OpenSandbox-Subject"
+ACTIVE_VAULT_TIMEOUT_MS_ENV = "OPENSANDBOX_EGRESS_ACTIVE_VAULT_TIMEOUT_MS"
+DEFAULT_ACTIVE_VAULT_TIMEOUT_MS = 2000
+ACTIVE_VAULT_TIMEOUT_MS_BOUNDS = (50, 30000)
+_ACTIVE_VAULT_MAX_HEADER_BYTES = 64 * 1024
+_ACTIVE_VAULT_OFFLOAD_PARSE_BYTES = 16 * 1024
+_ACTIVE_VAULT_MAX_IDLE_CONNS = 16
 CREDENTIAL_RESOLVE_PATH = "/credential-vault/_resolve"
 # Mirrors the Go resolver timeout env (seconds, 1..120, default 2); the fixed
 # margin lets the egress deliver its own timeout classification first.
@@ -139,6 +147,8 @@ FLOW_SUBJECT_KEY = "opensandbox_credential_subject"
 FLOW_SUBJECT_REQUEST_KEY = "opensandbox_subject_request"
 FLOW_REQUEST_HANDLE_KEY = "opensandbox_credential_request_handle"
 FLOW_H2_AUTHORITY_KEY = "opensandbox_credential_h2_authority"
+FLOW_H2_END_STREAM_KEY = "opensandbox_credential_h2_end_stream"
+REQUEST_H2_END_STREAM_ATTR = "_opensandbox_h2_end_stream"
 FLOW_BODY_RESOLVE_KEY = "opensandbox_credential_body_resolve"
 HEADER_SUBSTITUTION_DENYLIST = {
     "host",
@@ -368,7 +378,14 @@ def _live_admission_requested() -> bool:
 
 def configure(updated: set) -> None:
     """Fence insecure TLS and native pre-TLS bypasses in the live runtime."""
-    if not {"ssl_insecure", "ignore_hosts", "allow_hosts"}.intersection(updated):
+    if not {
+        "ssl_insecure",
+        "ignore_hosts",
+        "allow_hosts",
+        "tcp_hosts",
+        "udp_hosts",
+        "connection_strategy",
+    }.intersection(updated):
         return
     if (_live_runtime is None and not _live_admission_requested()
             and _subject_admission_runtime() is None):
@@ -385,12 +402,30 @@ def _validate_live_options() -> None:
 def done() -> None:
     """Fence the receiver and remove only its owned socket during addon exit."""
     global _revision_receiver, _revision_server, _live_runtime, _live_vault_cache
+    global _vault_cache, _active_vault_flights_state, _active_vault_executor, _resolve_executor
     server = _revision_server
     runtime = _live_runtime
+    flights_state = _active_vault_flights_state
+    executor = _active_vault_executor
+    resolve_executor = _resolve_executor
     _revision_receiver = None
     _revision_server = None
     _live_runtime = None
     _live_vault_cache = None
+    _vault_cache = None
+    _vault_cache_by_ip.clear()
+    _active_vault_flights_state = None
+    _active_vault_executor = None
+    _resolve_executor = None
+    if flights_state is not None:
+        with suppress(Exception):
+            flights_state[1].cancel_all()
+    if executor is not None:
+        with suppress(Exception):
+            executor.shutdown(wait=False, cancel_futures=True)
+    if resolve_executor is not None:
+        with suppress(Exception):
+            resolve_executor.shutdown(wait=False, cancel_futures=True)
     if runtime is not None:
         try:
             runtime.close()
@@ -418,6 +453,9 @@ class UnixSocketHTTPConnection(http_client.HTTPConnection):
             sock.close()
             raise
         self.sock = sock
+
+
+_DEFAULT_UNIX_SOCKET_HTTP_CONNECTION = UnixSocketHTTPConnection
 
 
 # OpenSSL X509_V_ERR_* values; never classify a raw TLS error string.
@@ -504,13 +542,29 @@ def tls_clienthello(data: ClientHelloData) -> None:
     if not patterns:
         return
 
+    for compiled in _compiled_ignore_hosts(tuple(patterns)):
+        if compiled.search(sni):
+            data.ignore_connection = True
+            return
+
+
+_ignore_hosts_cache: tuple[tuple[str, ...], tuple[re.Pattern[str], ...]] | None = None
+
+
+def _compiled_ignore_hosts(patterns: tuple[str, ...]) -> tuple[re.Pattern[str], ...]:
+    global _ignore_hosts_cache
+    cached = _ignore_hosts_cache
+    if cached is not None and cached[0] == patterns:
+        return cached[1]
+    compiled: list[re.Pattern[str]] = []
     for pattern in patterns:
         try:
-            if re.search(pattern, sni):
-                data.ignore_connection = True
-                return
+            compiled.append(re.compile(pattern))
         except re.error:
             pass
+    result = tuple(compiled)
+    _ignore_hosts_cache = (patterns, result)
+    return result
 
 
 def _install_upstream_failure_h2(data: Any) -> None:
@@ -718,7 +772,20 @@ def _tls_clienthello_live(live: Any, data: ClientHelloData, *, subject: bool = F
         _terminate_denied_handshake(live, data, subject=subject)
         return
     if not subject:
-        live.track(result.token, data.context.client)
+        if not live.track(result.token, data.context.client):
+            live.release_untracked(result.token)
+            _terminate_denied_handshake(live, data, subject=False)
+
+
+def _active_vault_timeout_seconds() -> float:
+    return (
+        _env_int_range(
+            ACTIVE_VAULT_TIMEOUT_MS_ENV,
+            DEFAULT_ACTIVE_VAULT_TIMEOUT_MS,
+            ACTIVE_VAULT_TIMEOUT_MS_BOUNDS,
+        )
+        / 1000.0
+    )
 
 
 def _load_active_vault(client_ip: str | None = None) -> ActiveVault | None:
@@ -758,10 +825,10 @@ def _load_active_vault_for_ip(client_ip: str | None) -> ActiveVault | None:
     return vault
 
 
-def _fetch_active_vault(
-    client_ip: str | None = None,
-    cached: ActiveVault | None = None,
-) -> ActiveVault | None:
+def _active_vault_request_params(
+    client_ip: str | None,
+    cached: ActiveVault | None,
+) -> tuple[str, str, str | None]:
     socket_path = (
         os.environ.get(CREDENTIAL_PROXY_SOCKET_ENV, "").strip()
         or DEFAULT_CREDENTIAL_PROXY_SOCKET
@@ -771,50 +838,566 @@ def _fetch_active_vault(
         # fast-sandbox profile: one shared socket, dispatch inside — the handler
         # resolves clientIp -> subject -> that subject's vault snapshot
         path = f"{ACTIVE_VAULT_PATH}?clientIp={quote(client_ip)}"
-    connection = UnixSocketHTTPConnection(socket_path, timeout=0.25)
+    if_none_match: str | None = None
+    if cached is not None:
+        if not cached.etag:
+            raise ActiveVaultLookupError("cached active vault has no ETag")
+        if "\r" in cached.etag or "\n" in cached.etag:
+            raise ActiveVaultLookupError("cached active vault has an invalid ETag")
+        if_none_match = cached.etag
+    return socket_path, path, if_none_match
+
+
+def _parse_active_vault_response(
+    status: int,
+    etag_header: str | None,
+    subject_header: str | None,
+    body: bytes,
+    cached: ActiveVault | None,
+) -> ActiveVault | None:
+    if status == 304:
+        if cached is None:
+            raise ActiveVaultLookupError(
+                "active vault returned 304 without a cached snapshot"
+            )
+        if etag_header != cached.etag:
+            raise ActiveVaultLookupError("active vault 304 response has an invalid ETag")
+        subject = _sanitize_log_token(subject_header)
+        if subject:
+            cached.subject = subject
+        return cached
+    if status == 404:
+        return None
+    if status != 200:
+        raise ActiveVaultLookupError(f"active vault lookup returned HTTP {status}")
+    payload = json.loads(body.decode("utf-8"))
+    vault = _parse_active_vault(payload)
+    etag = _validate_active_vault_etag(etag_header)
+    if cached is not None and etag == cached.etag:
+        raise ActiveVaultLookupError(
+            "active vault tag did not advance after a conditional lookup"
+        )
+    vault.etag = etag
+    vault.subject = _sanitize_log_token(subject_header)
+    return vault
+
+
+def _fetch_active_vault(
+    client_ip: str | None = None,
+    cached: ActiveVault | None = None,
+) -> ActiveVault | None:
+    socket_path, path, if_none_match = _active_vault_request_params(client_ip, cached)
+    connection = UnixSocketHTTPConnection(
+        socket_path, timeout=_active_vault_timeout_seconds()
+    )
     try:
         headers = {}
-        if cached is not None:
-            if not cached.etag:
-                raise ActiveVaultLookupError("cached active vault has no ETag")
-            headers["If-None-Match"] = cached.etag
+        if if_none_match is not None:
+            headers["If-None-Match"] = if_none_match
         connection.request("GET", path, headers=headers)
         response = connection.getresponse()
         body = response.read()
-        if response.status == 304:
-            if cached is None:
-                raise ActiveVaultLookupError(
-                    "active vault returned 304 without a cached snapshot"
-                )
-            if response.getheader("ETag") != cached.etag:
-                raise ActiveVaultLookupError("active vault 304 response has an invalid ETag")
-            subject = _sanitize_log_token(response.getheader(ACTIVE_VAULT_SUBJECT_HEADER))
-            if subject:
-                cached.subject = subject
-            return cached
-        if response.status == 404:
-            return None
-        if response.status != 200:
-            raise ActiveVaultLookupError(
-                f"active vault lookup returned HTTP {response.status}"
-            )
-        payload = json.loads(body.decode("utf-8"))
-        vault = _parse_active_vault(payload)
-        etag = _validate_active_vault_etag(response.getheader("ETag"))
-        if cached is not None and etag == cached.etag:
-            raise ActiveVaultLookupError(
-                "active vault tag did not advance after a conditional lookup"
-            )
-        vault.etag = etag
-        vault.subject = _sanitize_log_token(response.getheader(ACTIVE_VAULT_SUBJECT_HEADER))
-        return vault
+        return _parse_active_vault_response(
+            response.status,
+            response.getheader("ETag"),
+            response.getheader(ACTIVE_VAULT_SUBJECT_HEADER),
+            body,
+            cached,
+        )
     except ActiveVaultLookupError:
         raise
+    except (TimeoutError, asyncio.TimeoutError) as exc:
+        raise ActiveVaultLookupError("active vault lookup failed: timed out") from exc
     except Exception as exc:
         raise ActiveVaultLookupError(f"active vault lookup failed: {exc}") from exc
     finally:
         with suppress(Exception):
             connection.close()
+
+
+_DEFAULT_FETCH_ACTIVE_VAULT = _fetch_active_vault
+
+
+class _AsyncUnixHTTPPool:
+    """Bounded HTTP/1.1 keep-alive pool over Unix domain sockets.
+
+    Each in-flight caller checks out exclusive ownership of one connection so
+    concurrent fast-sandbox per-IP flights never interleave bytes on a socket.
+    On timeout or cancellation the active writer is closed immediately.
+    """
+
+    def __init__(self) -> None:
+        self._idle: dict[str, deque[tuple[asyncio.StreamReader, asyncio.StreamWriter]]] = {}
+        self._closed = False
+
+    def _close_writer(self, writer: asyncio.StreamWriter | None) -> None:
+        if writer is not None:
+            with suppress(Exception):
+                writer.close()
+
+    def _pop_idle(
+        self, socket_path: str
+    ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter] | None:
+        bucket = self._idle.get(socket_path)
+        while bucket:
+            reader, writer = bucket.pop()
+            if not writer.is_closing() and not reader.at_eof():
+                if not bucket:
+                    self._idle.pop(socket_path, None)
+                return reader, writer
+            self._close_writer(writer)
+        self._idle.pop(socket_path, None)
+        return None
+
+    def _release_idle(
+        self,
+        socket_path: str,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        if self._closed or writer.is_closing() or reader.at_eof():
+            self._close_writer(writer)
+            return
+        bucket = self._idle.get(socket_path)
+        if bucket is None:
+            bucket = deque()
+            self._idle[socket_path] = bucket
+        while len(bucket) >= _ACTIVE_VAULT_MAX_IDLE_CONNS:
+            _, oldest = bucket.popleft()
+            self._close_writer(oldest)
+        bucket.append((reader, writer))
+
+    def close_all(self) -> None:
+        self._closed = True
+        for bucket in self._idle.values():
+            while bucket:
+                _, writer = bucket.popleft()
+                self._close_writer(writer)
+        self._idle.clear()
+
+    async def get(
+        self,
+        socket_path: str,
+        path: str,
+        if_none_match: str | None,
+    ) -> tuple[int, dict[str, str], bytes]:
+        lines = [
+            f"GET {path} HTTP/1.1",
+            "Host: credential-proxy",
+            "Connection: keep-alive",
+        ]
+        if if_none_match is not None:
+            lines.append(f"If-None-Match: {if_none_match}")
+        request_bytes = ("\r\n".join(lines) + "\r\n\r\n").encode("ascii")
+
+        for attempt in range(2):
+            pooled = self._pop_idle(socket_path) if attempt == 0 else None
+            reused = pooled is not None
+            if pooled is not None:
+                reader, writer = pooled
+            else:
+                reader, writer = await asyncio.open_unix_connection(
+                    socket_path, limit=_ACTIVE_VAULT_MAX_HEADER_BYTES
+                )
+            received_headers = False
+            try:
+                writer.write(request_bytes)
+                await writer.drain()
+                raw_head = await reader.readuntil(b"\r\n\r\n")
+                received_headers = True
+                version, status, headers = self._parse_head(raw_head[:-4])
+                body, body_reusable = await self._read_body(reader, status, headers)
+            except (
+                EOFError,
+                asyncio.IncompleteReadError,
+                ConnectionResetError,
+                BrokenPipeError,
+            ):
+                self._close_writer(writer)
+                if reused and not received_headers:
+                    continue
+                raise
+            except BaseException:
+                self._close_writer(writer)
+                raise
+
+            if body_reusable and self._connection_reusable(version, headers):
+                self._release_idle(socket_path, reader, writer)
+            else:
+                self._close_writer(writer)
+            return status, headers, body
+
+        raise ActiveVaultLookupError("active vault lookup failed: connection closed")
+
+    @staticmethod
+    def _parse_head(raw_head: bytes) -> tuple[str, int, dict[str, str]]:
+        lines = raw_head.split(b"\r\n")
+        if not lines:
+            raise ActiveVaultLookupError("active vault response is empty")
+        status_parts = lines[0].decode("latin-1").split(" ", 2)
+        if len(status_parts) < 2 or not status_parts[0].startswith("HTTP/"):
+            raise ActiveVaultLookupError("active vault response has an invalid status line")
+        try:
+            status = int(status_parts[1])
+        except ValueError as exc:
+            raise ActiveVaultLookupError(
+                "active vault response has an invalid status code"
+            ) from exc
+        if status < 100 or status > 999:
+            raise ActiveVaultLookupError("active vault response has an invalid status code")
+
+        headers: dict[str, str] = {}
+        for raw_line in lines[1:]:
+            if b":" not in raw_line:
+                raise ActiveVaultLookupError("active vault response has a malformed header")
+            raw_name, raw_value = raw_line.split(b":", 1)
+            name = raw_name.decode("latin-1").strip().lower()
+            value = raw_value.decode("latin-1").strip()
+            if name in ("connection", "transfer-encoding") and name in headers:
+                headers[name] = f"{headers[name]}, {value}"
+            elif name == "content-length" and name in headers:
+                if headers[name] != value:
+                    raise ActiveVaultLookupError(
+                        "active vault response has conflicting Content-Length headers"
+                    )
+            else:
+                headers[name] = value
+        return status_parts[0].upper(), status, headers
+
+    @staticmethod
+    async def _read_body(
+        reader: asyncio.StreamReader, status: int, headers: dict[str, str]
+    ) -> tuple[bytes, bool]:
+        if status in (204, 304):
+            return b"", True
+        if 100 <= status < 200:
+            # Never pool a socket after an unexpected interim response whose
+            # follow-up final response may still sit unread on the stream.
+            return b"", False
+        transfer_encoding = headers.get("transfer-encoding", "").lower()
+        if "chunked" in transfer_encoding:
+            chunks: list[bytes] = []
+            while True:
+                size_line = await reader.readuntil(b"\r\n")
+                size_token = size_line[:-2].split(b";", 1)[0].strip()
+                try:
+                    size = int(size_token, 16)
+                except ValueError as exc:
+                    raise ActiveVaultLookupError(
+                        "active vault response has an invalid chunk size"
+                    ) from exc
+                if size < 0:
+                    raise ActiveVaultLookupError(
+                        "active vault response has an invalid chunk size"
+                    )
+                if size == 0:
+                    while True:
+                        trailer = await reader.readuntil(b"\r\n")
+                        if trailer == b"\r\n":
+                            break
+                    break
+                data = await reader.readexactly(size)
+                crlf = await reader.readexactly(2)
+                if crlf != b"\r\n":
+                    raise ActiveVaultLookupError(
+                        "active vault response has an invalid chunk terminator"
+                    )
+                chunks.append(data)
+            return b"".join(chunks), True
+        if "content-length" in headers:
+            try:
+                length = int(headers["content-length"])
+            except ValueError as exc:
+                raise ActiveVaultLookupError(
+                    "active vault response has an invalid Content-Length"
+                ) from exc
+            if length < 0:
+                raise ActiveVaultLookupError(
+                    "active vault response has an invalid Content-Length"
+                )
+            if length == 0:
+                return b"", True
+            return await reader.readexactly(length), True
+
+        return await reader.read(-1), False
+
+    @staticmethod
+    def _connection_reusable(version: str, headers: dict[str, str]) -> bool:
+        tokens = {
+            token.strip().lower()
+            for token in headers.get("connection", "").split(",")
+            if token.strip()
+        }
+        if "close" in tokens:
+            return False
+        if version == "HTTP/1.0":
+            return "keep-alive" in tokens
+        return version == "HTTP/1.1"
+
+
+# Dedicated lazy pool used for large 200 OK snapshot parsing (off-loop) and
+# synchronous monkey-patch test fallbacks; 304/404 and small snapshots stay
+# entirely on the native asyncio UDS path without creating worker threads.
+_active_vault_executor: ThreadPoolExecutor | None = None
+_active_vault_flights_state: (
+    tuple[asyncio.AbstractEventLoop, _ActiveVaultFlights] | None
+) = None
+
+
+def _get_active_vault_executor() -> ThreadPoolExecutor:
+    global _active_vault_executor
+    if _active_vault_executor is None:
+        _active_vault_executor = ThreadPoolExecutor(
+            max_workers=8, thread_name_prefix="active-vault"
+        )
+    return _active_vault_executor
+
+
+class _ActiveVaultFlights:
+    """Two-slot per-key single-flight on the proxy event loop.
+
+    Runs at most one UDS lookup per key (`in_flight`), keeping cache mutations
+    serialized on the event loop, while coalescing bursts into one `next_pending`
+    batch started after `in_flight` finishes to preserve revocation linearizability.
+    """
+
+    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+        self._loop = loop
+        # key -> [in_flight, next_pending, task]; batch is [future, waiters].
+        self._slots: dict[tuple[bool, str | None], list[Any]] = {}
+        self._pool = _AsyncUnixHTTPPool()
+
+    async def _fetch_native(
+        self, client_ip: str | None, cached: ActiveVault | None
+    ) -> ActiveVault | None:
+        socket_path, path, if_none_match = _active_vault_request_params(
+            client_ip, cached
+        )
+        try:
+            status, headers, body = await self._pool.get(
+                socket_path, path, if_none_match
+            )
+            etag_header = headers.get("etag")
+            subject_header = headers.get(ACTIVE_VAULT_SUBJECT_HEADER.lower())
+            if status == 200 and len(body) >= _ACTIVE_VAULT_OFFLOAD_PARSE_BYTES:
+                # Offload large full-snapshot JSON decoding and validation so
+                # unrelated flows and asyncio timeout timers stay responsive.
+                parse_fut = self._loop.run_in_executor(
+                    _get_active_vault_executor(),
+                    _parse_active_vault_response,
+                    status,
+                    etag_header,
+                    subject_header,
+                    body,
+                    cached,
+                )
+                parse_fut.add_done_callback(
+                    lambda f: None if f.cancelled() else f.exception()
+                )
+                return await parse_fut
+            return _parse_active_vault_response(
+                status,
+                etag_header,
+                subject_header,
+                body,
+                cached,
+            )
+        except ActiveVaultLookupError:
+            raise
+        except (TimeoutError, asyncio.TimeoutError) as exc:
+            raise ActiveVaultLookupError("active vault lookup failed: timed out") from exc
+        except Exception as exc:
+            raise ActiveVaultLookupError(f"active vault lookup failed: {exc}") from exc
+
+    async def load(self, fast_sandbox: bool, client_ip: str | None) -> ActiveVault | None:
+        key = (fast_sandbox, client_ip if fast_sandbox else None)
+        timeout = _active_vault_timeout_seconds()
+        slot = self._slots.get(key)
+        if slot is None:
+            if fast_sandbox and len(self._slots) >= _VAULT_CACHE_MAX_IPS:
+                raise ActiveVaultLookupError("active vault lookup capacity exceeded")
+            batch = [self._loop.create_future(), 1]
+            slot = [batch, None, None]
+            self._slots[key] = slot
+            slot[2] = self._loop.create_task(self._run_slot(key, slot, timeout))
+            is_leader = True
+        else:
+            batch = slot[1]
+            if batch is None:
+                batch = [self._loop.create_future(), 0]
+                slot[1] = batch
+            batch[1] += 1
+            is_leader = False
+
+        try:
+            wait = asyncio.shield(batch[0])
+            # Followers wait behind slot[0] before their own slot[1] flight starts,
+            # so give them separate budgets for queue wait and flight execution.
+            ok, outcome = await (
+                wait if is_leader else asyncio.wait_for(wait, timeout=timeout * 2)
+            )
+        except (TimeoutError, asyncio.TimeoutError) as exc:
+            raise ActiveVaultLookupError("active vault lookup failed: timed out") from exc
+        finally:
+            batch[1] = max(0, batch[1] - 1)
+
+        if not ok:
+            raise outcome
+        return outcome
+
+    async def _run_slot(
+        self, key: tuple[bool, str | None], slot: list[Any], timeout: float
+    ) -> None:
+        global _vault_cache
+        fast_sandbox, client_ip = key
+        try:
+            while True:
+                batch = slot[0]
+                if batch[1] > 0:
+                    cached = _vault_cache_by_ip.get(client_ip) if fast_sandbox else _vault_cache
+                    use_native = (
+                        _fetch_active_vault is _DEFAULT_FETCH_ACTIVE_VAULT
+                        and UnixSocketHTTPConnection is _DEFAULT_UNIX_SOCKET_HTTP_CONNECTION
+                    )
+                    exec_fut: asyncio.Future[ActiveVault | None] | None = None
+                    if not use_native:
+                        exec_fut = self._loop.run_in_executor(
+                            _get_active_vault_executor(),
+                            _fetch_active_vault,
+                            client_ip,
+                            cached,
+                        )
+                        # Retrieve any late worker exception if shutdown cancels _run_slot.
+                        exec_fut.add_done_callback(
+                            lambda f: None if f.cancelled() else f.exception()
+                        )
+                    try:
+                        if use_native:
+                            vault = await asyncio.wait_for(
+                                self._fetch_native(client_ip, cached),
+                                timeout=timeout,
+                            )
+                        else:
+                            assert exec_fut is not None
+                            vault = await asyncio.wait_for(
+                                asyncio.shield(exec_fut),
+                                timeout=timeout,
+                            )
+                    except (TimeoutError, asyncio.TimeoutError):
+                        if self._slots.get(key) is not slot:
+                            return
+                        if fast_sandbox:
+                            _vault_cache_by_ip.pop(client_ip, None)
+                        else:
+                            _vault_cache = None
+                        if not batch[0].done():
+                            batch[0].set_result(
+                                (
+                                    False,
+                                    ActiveVaultLookupError(
+                                        "active vault lookup failed: timed out"
+                                    ),
+                                )
+                            )
+                        if exec_fut is not None:
+                            # Keep the slot occupied until the blocking worker exits so
+                            # an immediate retry cannot overlap with the in-flight I/O.
+                            with suppress(Exception):
+                                await exec_fut
+                            if self._slots.get(key) is not slot:
+                                return
+                    except Exception as exc:  # noqa: BLE001
+                        if self._slots.get(key) is not slot:
+                            return
+                        err = (
+                            exc
+                            if isinstance(exc, ActiveVaultLookupError)
+                            else ActiveVaultLookupError(f"active vault lookup failed: {exc}")
+                        )
+                        if fast_sandbox:
+                            _vault_cache_by_ip.pop(client_ip, None)
+                        else:
+                            _vault_cache = None
+                        if not batch[0].done():
+                            batch[0].set_result((False, err))
+                    else:
+                        if self._slots.get(key) is not slot:
+                            return
+                        if fast_sandbox:
+                            if vault is None:
+                                _vault_cache_by_ip.pop(client_ip, None)
+                            else:
+                                if (
+                                    client_ip not in _vault_cache_by_ip
+                                    and len(_vault_cache_by_ip) >= _VAULT_CACHE_MAX_IPS
+                                ):
+                                    _vault_cache_by_ip.clear()
+                                _vault_cache_by_ip[client_ip] = vault
+                        else:
+                            _vault_cache = vault
+                        if not batch[0].done():
+                            batch[0].set_result((True, vault))
+                elif not batch[0].done():
+                    batch[0].set_result(
+                        (False, ActiveVaultLookupError("active vault lookup cancelled"))
+                    )
+
+                nxt = slot[1]
+                slot[1] = None
+                if nxt is None or nxt[1] <= 0:
+                    if nxt is not None and not nxt[0].done():
+                        nxt[0].set_result(
+                            (False, ActiveVaultLookupError("active vault lookup cancelled"))
+                        )
+                    slot[0] = None
+                    break
+                slot[0] = nxt
+                timeout = _active_vault_timeout_seconds()
+        finally:
+            for pending in (slot[0], slot[1]):
+                if pending is not None and not pending[0].done():
+                    pending[0].set_result(
+                        (False, ActiveVaultLookupError("active vault lookup cancelled"))
+                    )
+            if self._slots.get(key) is slot:
+                self._slots.pop(key, None)
+
+    def cancel_all(self) -> None:
+        self._pool.close_all()
+        for slot in list(self._slots.values()):
+            # Resolve pending futures here too: cancelling an unstarted task
+            # never enters _run_slot's finally block.
+            for pending in (slot[0], slot[1]):
+                if pending is not None and not pending[0].done():
+                    pending[0].set_result(
+                        (False, ActiveVaultLookupError("active vault lookup cancelled"))
+                    )
+            if slot[2] is not None and not slot[2].done():
+                slot[2].cancel()
+        self._slots.clear()
+
+
+def _active_vault_flights() -> _ActiveVaultFlights:
+    global _active_vault_flights_state
+    loop = asyncio.get_running_loop()
+    state = _active_vault_flights_state
+    if state is None or state[0] is not loop:
+        state = (loop, _ActiveVaultFlights(loop))
+        _active_vault_flights_state = state
+    return state[1]
+
+
+async def _load_active_vault_async(client_ip: str | None = None) -> ActiveVault | None:
+    if _load_active_vault is not _DEFAULT_LOAD_ACTIVE_VAULT:
+        return _load_active_vault(client_ip)
+    if _fast_sandbox_mode_enabled:
+        if not client_ip:
+            raise ActiveVaultLookupError("fast-sandbox vault lookup requires a client IP")
+        return await _active_vault_flights().load(True, client_ip)
+    return await _active_vault_flights().load(False, None)
+
+
+_DEFAULT_LOAD_ACTIVE_VAULT = _load_active_vault
 
 
 def _parse_active_vault(payload: Any) -> ActiveVault:
@@ -839,6 +1422,7 @@ def _parse_active_vault(payload: Any) -> ActiveVault:
         raise ActiveVaultLookupError("active vault redactions must be non-empty strings")
 
     redaction_set = set(redactions)
+    verified_substitution_values: set[str] = set()
     normalized_bindings: list[dict[str, Any]] = []
     for index, binding in enumerate(bindings):
         unexpected_fields = set(binding) - _ACTIVE_VAULT_BINDING_FIELDS
@@ -984,14 +1568,16 @@ def _parse_active_vault(payload: Any) -> ActiveVault:
                     f"active vault binding {index} substitution {substitution_index} "
                     "contains an unsupported surface"
                 )
-            missing_redactions = (
-                _active_snapshot_substitution_redaction_variants(value) - redaction_set
-            )
-            if missing_redactions:
-                raise ActiveVaultLookupError(
-                    f"active vault binding {index} substitution {substitution_index} "
-                    "value representations are missing from redactions"
+            if value not in verified_substitution_values:
+                missing_redactions = (
+                    _active_snapshot_substitution_redaction_variants(value) - redaction_set
                 )
+                if missing_redactions:
+                    raise ActiveVaultLookupError(
+                        f"active vault binding {index} substitution {substitution_index} "
+                        "value representations are missing from redactions"
+                    )
+                verified_substitution_values.add(value)
             if placeholder not in redaction_set:
                 raise ActiveVaultLookupError(
                     f"active vault binding {index} substitution {substitution_index} "
@@ -1175,6 +1761,21 @@ def _resolve_budget_seconds() -> float:
 # Concurrency aligned with the Go endpoint's semaphore; keyed by loop
 # because tests and script reloads swap event loops.
 _resolve_limiter_state: tuple[asyncio.AbstractEventLoop, asyncio.Semaphore] | None = None
+_resolve_executor: ThreadPoolExecutor | None = None
+
+
+def _get_resolve_executor() -> ThreadPoolExecutor:
+    global _resolve_executor
+    if _resolve_executor is None:
+        workers = _env_int_range(
+            CREDENTIAL_RESOLVER_MAX_CONCURRENCY_ENV,
+            DEFAULT_CREDENTIAL_RESOLVER_CONCURRENCY,
+            CREDENTIAL_RESOLVER_CONCURRENCY_BOUNDS,
+        )
+        _resolve_executor = ThreadPoolExecutor(
+            max_workers=workers, thread_name_prefix="exchange-resolve"
+        )
+    return _resolve_executor
 
 
 def _resolve_limiter() -> asyncio.Semaphore:
@@ -1553,23 +2154,37 @@ def _binding_matches(flow: http.HTTPFlow, binding: dict[str, Any]) -> tuple[bool
     return best_precedence > 0, best_precedence
 
 
+def _h2_request_end_stream(flow: http.HTTPFlow) -> bool:
+    """True when the H2 adapter confirmed END_STREAM on the HEADERS frame."""
+    if flow.metadata.get(FLOW_H2_END_STREAM_KEY) is True:
+        return True
+    if getattr(flow.request, REQUEST_H2_END_STREAM_ATTR, False) is True:
+        flow.metadata[FLOW_H2_END_STREAM_KEY] = True
+        return True
+    return False
+
+
 def _request_may_be_streamed(flow: http.HTTPFlow) -> bool:
     """True if mitmproxy may enable request-body streaming for this flow.
 
     Streaming is enabled whenever the body is expected to exceed
     ``stream_large_bodies`` (1 MiB), either up front (known Content-Length)
     or mid-upload once buffered bytes cross the threshold (chunked or
-    HTTP/2 bodies without Content-Length). A local response cannot be served
-    for such flows (mitmproxy 11.0.2 raises ``NotImplementedError``), so
-    they must be killed instead.
+    HTTP/2 bodies without Content-Length). HTTP/2 requests whose HEADERS
+    frame already carried ``END_STREAM`` have no DATA frames and can never
+    transition into request streaming. A local response cannot be served
+    for streamable flows (mitmproxy 11.0.2 raises ``NotImplementedError``),
+    so they must be killed instead.
     """
     if getattr(flow.request, "stream", False):
+        return True
+    if "transfer-encoding" in flow.request.headers:
         return True
     if "content-length" in flow.request.headers:
         return False
     if (flow.request.http_version or "").upper().startswith("HTTP/2"):
-        return True
-    return "transfer-encoding" in flow.request.headers
+        return not _h2_request_end_stream(flow)
+    return False
 
 
 def _reject_request(
@@ -1775,37 +2390,41 @@ def _encoded_substitution_value(value: str, surface: str, content_type: str = ""
 def _replace_literals_once(text: str, replacements: list[tuple[str, str]]) -> tuple[str, list[int]]:
     # Apply replacements against the original text so inserted credential values
     # are never scanned again for later placeholders.
-    if not replacements:
+    if not replacements or not text:
         return text, []
 
-    parts: list[str] = []
+    present = [
+        (index, placeholder, replacement)
+        for index, (placeholder, replacement) in enumerate(replacements)
+        if placeholder and placeholder in text
+    ]
+    if not present:
+        return text, []
+
+    # Longest placeholder wins at each position; earlier index wins ties.
+    present.sort(key=lambda item: (-len(item[1]), item[0]))
+    by_placeholder: dict[str, tuple[int, str]] = {}
+    ordered_patterns: list[str] = []
+    for index, placeholder, replacement in present:
+        if placeholder not in by_placeholder:
+            by_placeholder[placeholder] = (index, replacement)
+            ordered_patterns.append(re.escape(placeholder))
+
     applied: list[int] = []
     applied_set: set[int] = set()
-    i = 0
-    while i < len(text):
-        selected_index = -1
-        selected_placeholder = ""
-        selected_replacement = ""
-        for index, (placeholder, replacement) in enumerate(replacements):
-            if len(placeholder) <= len(selected_placeholder):
-                continue
-            if text.startswith(placeholder, i):
-                selected_index = index
-                selected_placeholder = placeholder
-                selected_replacement = replacement
-        if selected_index >= 0:
-            parts.append(selected_replacement)
-            if selected_index not in applied_set:
-                applied.append(selected_index)
-                applied_set.add(selected_index)
-            i += len(selected_placeholder)
-            continue
-        parts.append(text[i])
-        i += 1
+    pattern = re.compile("|".join(ordered_patterns))
 
+    def _sub(match: re.Match[str]) -> str:
+        idx, repl = by_placeholder[match.group(0)]
+        if idx not in applied_set:
+            applied.append(idx)
+            applied_set.add(idx)
+        return repl
+
+    updated = pattern.sub(_sub, text)
     if not applied:
         return text, []
-    return "".join(parts), applied
+    return updated, applied
 
 
 def _substitution_replacements(
@@ -2151,6 +2770,8 @@ def _requestheaders_live_h2(live: Any, flow: http.HTTPFlow) -> Awaitable[None] |
         ctx.log.warn(f"credential proxy: rejected invalid H2 request authority{_flow_identity_suffix(flow)}")
         return
     flow.metadata[FLOW_H2_AUTHORITY_KEY] = authority
+    if getattr(identity, "request_end_stream", False) is True:
+        flow.metadata[FLOW_H2_END_STREAM_KEY] = True
     try:
         vault = _live_snapshot_vault(admission.snapshot)
     except ActiveVaultLookupError:
@@ -2207,11 +2828,10 @@ def _observe_tls_shadow(
             ctx.log.warn("credential proxy: tls-shadow observer_error")
 
 
-def _requestheaders_pull(flow: http.HTTPFlow) -> Awaitable[None] | None:
-    """Pull-mode processing; returns an awaitable only when an exchange
-    binding defers its resolve I/O to the caller."""
+async def _requestheaders_pull(flow: http.HTTPFlow) -> None:
+    """Pull-mode processing using non-blocking active-vault validation."""
     try:
-        vault = _load_active_vault(_flow_client_ip(flow))
+        vault = await _load_active_vault_async(_flow_client_ip(flow))
     except ActiveVaultLookupError as exc:
         _observe_tls_shadow(flow, None, lookup_failed=True)
         _emit_credential_log(
@@ -2222,13 +2842,15 @@ def _requestheaders_pull(flow: http.HTTPFlow) -> Awaitable[None] | None:
             b"credential proxy unavailable\n",
             status_code=503,
         )
-        return None
+        return
     _observe_tls_shadow(flow, vault)
     if vault is None:
-        return None
+        return
     if vault.subject:
         flow.metadata[FLOW_SUBJECT_KEY] = vault.subject
-    return _apply_vault_binding(flow, vault)
+    deferred = _apply_vault_binding(flow, vault)
+    if deferred is not None:
+        await deferred
 
 
 async def requestheaders(flow: http.HTTPFlow) -> None:
@@ -2242,8 +2864,8 @@ async def requestheaders(flow: http.HTTPFlow) -> None:
     snapshot (see :func:`_requestheaders_live`) instead of the pull cache.
 
     The hook is async because mitmproxy awaits it before the request
-    continues: exchange bindings defer resolve I/O to the single await
-    below; static bindings stay inline and never suspend.
+    continues: pull-mode active-vault lookups and exchange resolves run
+    without blocking the proxy event loop.
     """
     subject = _subject_admission_runtime()
     if subject is not None:
@@ -2466,8 +3088,33 @@ def _apply_vault_binding(
     if exchange_indices:
         return _apply_exchange_bindings(flow, vault, bindings, exchange_indices, live)
 
+    # Live admission binds the request authority to the SNI before binding
+    # selection; the resolve endpoint does the same for exchange bindings.
+    if live is None and _reject_static_binding_sni_mismatch(flow):
+        return None
     _commit_bindings(flow, vault, bindings, {})
     return None
+
+
+def _reject_static_binding_sni_mismatch(flow: http.HTTPFlow) -> bool:
+    """Pull-mode gate for static bindings. Bindings match the Host header,
+    which the workload chooses; only the SNI is the name mitmproxy verifies
+    the upstream certificate against, so an HTTPS credential is released only
+    when both name the same host. Plaintext HTTP has no peer identity to
+    check. Returns True when rejected."""
+    if (flow.request.scheme or "").lower() != "https":
+        return False
+    sni = _connection_sni(flow)
+    if sni is not None and sni == _request_host(flow):
+        return False
+    _reject_request(flow, b"request host does not match the TLS SNI\n")
+    _binding_log(
+        flow, "warn", "sni_mismatch",
+        "credential proxy: rejected request whose host does not match the TLS SNI: "
+        f"{flow.request.method} {_request_host(flow)}{_request_path(flow)} "
+        f"sni={sni or '-'}",
+    )
+    return True
 
 
 def _apply_exchange_bindings(
@@ -2524,7 +3171,7 @@ def _digest_body_length(flow: http.HTTPFlow) -> int | None:
         if name.lower() == "content-length"
     ]
     if not lengths:
-        return 0  # HTTP/1 without length or transfer coding has no body.
+        return 0  # HTTP/1 without length/chunking or HTTP/2 with END_STREAM on HEADERS.
     if len(lengths) != 1 or re.fullmatch(r"[0-9]{1,19}", lengths[0]) is None:
         return None
     length = int(lengths[0])
@@ -2699,14 +3346,20 @@ async def _resolve_exchange_bindings(
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise CredentialResolveError("deadline")
+            loop = asyncio.get_running_loop()
+            exec_fut = loop.run_in_executor(
+                _get_resolve_executor(),
+                _resolve_exchange_http,
+                socket_path,
+                remaining,
+                path,
+                req_payload,
+            )
+            exec_fut.add_done_callback(
+                lambda f: None if f.cancelled() else f.exception()
+            )
             return await asyncio.wait_for(
-                asyncio.to_thread(
-                    _resolve_exchange_http,
-                    socket_path,
-                    remaining,
-                    path,
-                    req_payload,
-                ),
+                asyncio.shield(exec_fut),
                 timeout=remaining,
             )
 
@@ -2732,11 +3385,11 @@ async def _resolve_exchange_bindings(
             decision["revision"] != vault.revision
             for decision in decisions_by_idx.values()
         ):
-            # A vault mutation occurred between _load_active_vault and Go's
+            # A vault mutation occurred between _load_active_vault_async and Go's
             # group capture; verify the rendered sibling static bindings are
             # still identical in the latest active snapshot (unrelated mutations
             # remain allowed).
-            fresh_vault = await asyncio.to_thread(_load_active_vault, client_ip)
+            fresh_vault = await _load_active_vault_async(client_ip)
             if (
                 fresh_vault is None
                 or (vault.subject and fresh_vault.subject != vault.subject)
@@ -3033,14 +3686,22 @@ def _redact_response_headers(flow: http.HTTPFlow) -> None:
     redactions = flow.metadata.get(FLOW_REDACTIONS_KEY, [])
     if not redactions or flow.response is None:
         return
+    ordered = _prepare_redactions(redactions)
+    if not ordered:
+        return
     for name, value in list(flow.response.headers.items()):
-        redacted = _redact_text(value, redactions)
+        redacted = _redact_text(value, ordered)
         if redacted != value:
             flow.response.headers[name] = redacted
 
 
-def _redact_text(text: str, values: list[str]) -> str:
+def _prepare_redactions(values: Iterable[str]) -> tuple[str, ...]:
+    return tuple(sorted({value for value in values if value}, key=len, reverse=True))
+
+
+def _redact_text(text: str, values: Iterable[str]) -> str:
+    ordered = values if type(values) is tuple else _prepare_redactions(values)
     out = text
-    for value in sorted({value for value in values if value}, key=len, reverse=True):
+    for value in ordered:
         out = out.replace(value, "[REDACTED]")
     return out

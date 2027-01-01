@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"net/http/httptrace"
@@ -46,13 +47,14 @@ const streamResponseHeaderTimeout = 30 * time.Second
 
 // Client is the base HTTP client shared by LifecycleClient and EgressClient.
 type Client struct {
-	baseURL    string
-	apiKey     string
-	authHeader string
-	httpClient *http.Client
-	timeout    *time.Duration // stored separately, applied after all options
-	headers    map[string]string
-	retry      *RetryConfig
+	baseURL                  string
+	apiKey                   string
+	authHeader               string
+	protectedRedirectHeaders []string
+	httpClient               *http.Client
+	timeout                  *time.Duration // stored separately, applied after all options
+	headers                  map[string]string
+	retry                    *RetryConfig
 
 	// streamClient is a dedicated HTTP client for SSE streaming, created lazily.
 	// It disables connection pooling/keep-alive and has no overall request
@@ -70,12 +72,13 @@ type Client struct {
 func (c *Client) cloneWithBaseURL(baseURL string) *Client {
 	// Streaming state contains sync.Once and must never be copied from a live client.
 	cloned := &Client{
-		baseURL:    baseURL,
-		apiKey:     c.apiKey,
-		authHeader: c.authHeader,
-		httpClient: c.httpClient,
-		timeout:    c.timeout,
-		retry:      c.retry,
+		baseURL:                  baseURL,
+		apiKey:                   c.apiKey,
+		authHeader:               c.authHeader,
+		protectedRedirectHeaders: append([]string(nil), c.protectedRedirectHeaders...),
+		httpClient:               c.httpClient,
+		timeout:                  c.timeout,
+		retry:                    c.retry,
 	}
 	if c.headers != nil {
 		cloned.headers = make(map[string]string, len(c.headers))
@@ -206,6 +209,27 @@ func hasHeaderName(headers http.Header, name string) bool {
 	return ok
 }
 
+// ErrUnexpectedEventStream is returned when a call that expects a JSON response
+// gets an event stream instead, for example from an execd too old to support
+// the request. The stream is closed without being read.
+var ErrUnexpectedEventStream = errors.New("opensandbox: expected a JSON response, got an event stream")
+
+// isEventStream reports whether a response is a server-sent event stream.
+func isEventStream(headers http.Header) bool {
+	mediaType, _, err := mime.ParseMediaType(headers.Get("Content-Type"))
+	return err == nil && mediaType == "text/event-stream"
+}
+
+func withProtectedRedirectHeaders(names ...string) Option {
+	return func(cl *Client) {
+		for _, name := range names {
+			if name != "" {
+				cl.protectedRedirectHeaders = append(cl.protectedRedirectHeaders, name)
+			}
+		}
+	}
+}
+
 // WithAuthHeader overrides the default auth header name. Use this when the
 // server expects a different header (e.g. "X-API-Key" instead of
 // "OPEN-SANDBOX-API-KEY").
@@ -244,7 +268,8 @@ func NewClient(baseURL, apiKey, authHeader string, opts ...Option) *Client {
 	if c.httpClient.Transport == nil {
 		c.httpClient.Transport = DefaultTransport()
 	}
-	c.httpClient.CheckRedirect = protectedHeaderRedirectPolicy(c.httpClient.CheckRedirect, authHeader, c.authHeader)
+	extraProtected := append([]string{authHeader, c.authHeader}, c.protectedRedirectHeaders...)
+	c.httpClient.CheckRedirect = protectedHeaderRedirectPolicy(c.httpClient.CheckRedirect, extraProtected...)
 	// Apply deferred timeout after all options so it works regardless of
 	// WithHTTPClient ordering and guards against a nil httpClient.
 	if c.timeout != nil {
@@ -289,6 +314,18 @@ func protectedHeaderRedirectPolicy(policy func(*http.Request, []*http.Request) e
 		} else if len(via) >= 10 {
 			// Match net/http's default policy when no custom policy was supplied.
 			return errors.New("stopped after 10 redirects")
+		}
+		if len(via) > 0 {
+			previous := via[len(via)-1]
+			// net/http changes every non-GET/HEAD method to GET on 301/302/303.
+			// Reject that downgrade: callers must not see a failed write as a
+			// successful redirected read. 307/308 preserve method and body.
+			if previous.Method != http.MethodGet && previous.Method != http.MethodHead && req.Method == http.MethodGet {
+				if req.Response != nil {
+					return fmt.Errorf("opensandbox: refusing %d redirect that would change %s to GET", req.Response.StatusCode, previous.Method)
+				}
+				return fmt.Errorf("opensandbox: refusing redirect that would change %s to GET", previous.Method)
+			}
 		}
 		if redirectOrigin(req.URL) != origin {
 			// net/http copies the initial request's headers on every hop. Check
@@ -450,6 +487,14 @@ func (c *Client) doRequestOnce(ctx context.Context, method, path string, body an
 		return handleError(resp)
 	}
 
+	// A JSON call answered with an event stream reached a server that does not
+	// support it, such as an execd that predates isolated background runs and
+	// runs the code in the foreground. Reading on would wait for the stream to
+	// end; closing it instead also cancels that foreground run.
+	if result != nil && isEventStream(resp.Header) {
+		return fmt.Errorf("%w: %s %s returned status %d", ErrUnexpectedEventStream, method, path, resp.StatusCode)
+	}
+
 	if capture != nil {
 		capture(resp.Header)
 	}
@@ -537,7 +582,10 @@ func (c *Client) doStreamRequest(ctx context.Context, method, path string, body 
 // gateway-owned OSEP-0024 wake marker for the wake retry contract.
 func handleError(resp *http.Response) error {
 	retryAfter, retryAfterPresent := parseRetryAfterValue(resp.Header.Get("Retry-After"))
-	wakeExpired := resp.StatusCode == http.StatusServiceUnavailable &&
+	// Accept 429 alongside 503 when the gateway-owned wake marker is present so
+	// deployments behind L7 gateways that intercept 503 can still wake-retry.
+	wakeExpired := (resp.StatusCode == http.StatusServiceUnavailable ||
+		resp.StatusCode == http.StatusTooManyRequests) &&
 		resp.Header.Get(wakeMarkerHeader) == wakeMarkerExpired
 	// The marker only proves that the final hop never forwarded the request.
 	// When the client followed a redirect first, an earlier hop already

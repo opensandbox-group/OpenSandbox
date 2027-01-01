@@ -19,6 +19,10 @@ package com.alibaba.opensandbox.sandbox.infrastructure.adapters.service
 import com.alibaba.opensandbox.sandbox.HttpClientProvider
 import com.alibaba.opensandbox.sandbox.config.ConnectionConfig
 import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxApiException
+import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxError
+import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxException
+import com.alibaba.opensandbox.sandbox.domain.models.execd.filesystem.ContentReplaceEntry
+import com.alibaba.opensandbox.sandbox.domain.models.execd.filesystem.WriteEntry
 import com.alibaba.opensandbox.sandbox.domain.models.execd.isolated.CreateIsolatedSessionRequest
 import com.alibaba.opensandbox.sandbox.domain.models.execd.isolated.IsolatedOverlaySpec
 import com.alibaba.opensandbox.sandbox.domain.models.execd.isolated.IsolatedRunOpts
@@ -645,6 +649,32 @@ class IsolatedSessionsAdapterTest {
     }
 
     @Test
+    fun `detailed file replacement surfaces server failure`() {
+        mockWebServer.enqueue(MockResponse().setBody("""{"status":"active"}"""))
+        val session = adapter.attach("00000000-0000-4000-8000-000000000001")
+        val entry = ContentReplaceEntry.builder().path("/tmp/example").oldContent("before").newContent("after").build()
+        mockWebServer.enqueue(MockResponse().setResponseCode(503).setBody("temporarily unavailable"))
+
+        val failure = assertThrows(SandboxApiException::class.java) { session.files.replaceContentsDetailed(listOf(entry)) }
+
+        assertEquals(503, failure.statusCode)
+    }
+
+    @Test
+    fun `file write fails on a redirect that drops the body`() {
+        mockWebServer.enqueue(MockResponse().setBody("""{"status":"active"}"""))
+        val session = adapter.attach("00000000-0000-4000-8000-000000000001")
+        mockWebServer.enqueue(MockResponse().setResponseCode(302).setHeader("Location", "/elsewhere"))
+        mockWebServer.enqueue(MockResponse().setResponseCode(200))
+        val entry = WriteEntry.builder().path("/tmp/a.txt").data("hello").build()
+
+        val failure = assertThrows(SandboxApiException::class.java) { session.files.write(listOf(entry)) }
+
+        assertEquals(302, failure.statusCode)
+        assertEquals(2, mockWebServer.requestCount, "the redirect target must not be contacted")
+    }
+
+    @Test
     fun `run should skip malformed events and keep valid results`() {
         mockWebServer.enqueue(MockResponse().setBody("""{"status":"active"}"""))
         mockWebServer.enqueue(
@@ -1049,5 +1079,31 @@ class IsolatedSessionsAdapterTest {
         assertEquals("second line\n", page2.text)
         assertEquals(23L, page2.cursor)
         assertEquals("11", mockWebServer.takeRequest().requestUrl?.queryParameter("cursor"))
+    }
+
+    @Test
+    fun `run rejects stream ending without terminal event`() {
+        val cutOffBodies =
+            listOf(
+                "",
+                """data: {"type":"init","text":"iso-cut","timestamp":1}""" + "\n\n",
+                """data: {"type":"init","text":"iso-cut","timestamp":1}""" +
+                    "\n\n" +
+                    """data: {"type":"stdout","text":"partial\n","timestamp":2}""" +
+                    "\n\n",
+            )
+
+        mockWebServer.enqueue(MockResponse().setBody("""{"status":"active"}"""))
+        val session = adapter.attach("sess-incomplete")
+        mockWebServer.takeRequest()
+
+        for (body in cutOffBodies) {
+            mockWebServer.enqueue(MockResponse().setResponseCode(200).setBody(body))
+            val ex =
+                assertThrows(SandboxException::class.java) {
+                    session.run(IsolatedRunRequest(code = "echo partial"))
+                }
+            assertEquals(SandboxError.COMMAND_STREAM_INCOMPLETE, ex.error.code)
+        }
     }
 }

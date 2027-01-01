@@ -13,7 +13,34 @@
 // limitations under the License.
 
 import { decodeProtectedHeader, errors as joseErrors, importJWK, jwtVerify, type JWK } from "jose";
-import { LRUCache } from "lru-cache";
+
+class BoundedLruMap<K, V> {
+  private readonly map = new Map<K, V>();
+
+  constructor(private readonly max: number) {}
+
+  get(key: K): V | undefined {
+    if (!this.map.has(key)) return undefined;
+    const value = this.map.get(key)!;
+    this.map.delete(key);
+    this.map.set(key, value);
+    return value;
+  }
+
+  set(key: K, value: V): void {
+    if (this.map.has(key)) {
+      this.map.delete(key);
+    } else if (this.map.size >= this.max) {
+      const oldest = this.map.keys().next();
+      if (!oldest.done) this.map.delete(oldest.value);
+    }
+    this.map.set(key, value);
+  }
+
+  delete(key: K): void {
+    this.map.delete(key);
+  }
+}
 
 export const CREDENTIAL_HEADER = "OpenSandbox-Egress-Credential";
 export const DEFAULT_ISSUER = "opensandbox";
@@ -256,21 +283,32 @@ export function precheckCredentialHeader(
   return { alg, parsedKid };
 }
 
-/** Verify one OpenSandbox-Egress-Credential ES512 JWT via `jose`. */
-export async function verifyCredential(credential: string, options: VerifyCredentialOptions): Promise<string> {
-  const norm = normalizeConfig(options.config);
-  const { alg, parsedKid } = precheckCredentialHeader(credential, options.documentSubject, norm);
-  const jwk = options.jwk;
+type ImportedVerifyKey = Awaited<ReturnType<typeof importJWK>>;
+
+async function verifyCredentialWithPrecheck(
+  credential: string,
+  precheck: { alg: string; parsedKid: ParsedKid },
+  jwk: Record<string, unknown> | null,
+  importedKey: ImportedVerifyKey | undefined,
+  documentSubject: string,
+  norm: NormalizedVerifierConfig,
+  now: number,
+): Promise<string> {
+  const { alg, parsedKid } = precheck;
   if (!jwk) throw new VerifyError("unknown_kid", `kid ${JSON.stringify(parsedKid.raw)} absent from JWKS`);
   if ("d" in jwk || jwk.kty !== "EC" || jwk.crv !== "P-521" || jwk.use !== "sig" || jwk.alg !== alg || jwk.kid !== parsedKid.raw) {
     throw new VerifyError("unknown_kid", "JWK does not match public EC/P-521/sig and header alg/kid");
   }
 
-  let key: Awaited<ReturnType<typeof importJWK>>;
-  try {
-    key = await importJWK(jwk as unknown as JWK, alg);
-  } catch (cause) {
-    throw new VerifyError("unknown_kid", "JWK is not a valid EC P-521 public key", { cause });
+  let key: ImportedVerifyKey;
+  if (importedKey !== undefined) {
+    key = importedKey;
+  } else {
+    try {
+      key = await importJWK(jwk as unknown as JWK, alg);
+    } catch (cause) {
+      throw new VerifyError("unknown_kid", "JWK is not a valid EC P-521 public key", { cause });
+    }
   }
 
   let claims: Record<string, unknown>;
@@ -283,7 +321,7 @@ export async function verifyCredential(credential: string, options: VerifyCreden
       algorithms: [...norm.allowedAlgs],
       issuer: norm.expectedIssuer,
       audience: norm.expectedAudience,
-      currentDate: new Date(options.now * 1000),
+      currentDate: new Date(now * 1000),
       clockTolerance: LEEWAY_SECONDS + 1,
     });
     claims = verified.payload as Record<string, unknown>;
@@ -310,14 +348,29 @@ export async function verifyCredential(credential: string, options: VerifyCreden
   if (exp - iat <= 0 || exp - iat > TTL_MAX_SECONDS) {
     throw new VerifyError("window", `exp-iat must be in (0, ${TTL_MAX_SECONDS}]`);
   }
-  if (options.now > exp + LEEWAY_SECONDS) throw new VerifyError("expired", "credential expired");
-  if (iat > options.now + LEEWAY_SECONDS) throw new VerifyError("iat_future", "iat is too far in the future");
+  if (now > exp + LEEWAY_SECONDS) throw new VerifyError("expired", "credential expired");
+  if (iat > now + LEEWAY_SECONDS) throw new VerifyError("iat_future", "iat is too far in the future");
   if (typeof jti !== "string" || !jti) throw new VerifyError("jti_missing", "jti claim must be a non-empty string");
-  if (typeof sub !== "string" || !sub || sub !== options.documentSubject) {
+  if (typeof sub !== "string" || !sub || sub !== documentSubject) {
     throw new VerifyError("subject_mismatch", "JWT sub does not equal the resolve document subject");
   }
   assertKidScope(parsedKid, sub, norm.allowedPools);
   return sub;
+}
+
+/** Verify one OpenSandbox-Egress-Credential ES512 JWT via `jose`. */
+export async function verifyCredential(credential: string, options: VerifyCredentialOptions): Promise<string> {
+  const norm = normalizeConfig(options.config);
+  const precheck = precheckCredentialHeader(credential, options.documentSubject, norm);
+  return await verifyCredentialWithPrecheck(
+    credential,
+    precheck,
+    options.jwk ?? null,
+    undefined,
+    options.documentSubject,
+    norm,
+    options.now,
+  );
 }
 
 export interface JWKSTransportResponse {
@@ -345,7 +398,7 @@ export interface JWKSClientOptions {
   readonly maxConcurrentFetches?: number;
 }
 
-/** Bounded-caching RFC 7517 JWKS client backed by `lru-cache` + `jose`. */
+/** Bounded-caching RFC 7517 JWKS client backed by `jose`. */
 export class JWKSClient {
   private readonly config: NormalizedVerifierConfig;
   private readonly transport: JWKSTransport;
@@ -354,14 +407,15 @@ export class JWKSClient {
   private readonly maxConcurrent: number;
   private readonly maxCacheAgeSeconds: number;
   private readonly negativeTtlSeconds: number;
-  private readonly keys: LRUCache<string, { jwk: Record<string, unknown>; fetchedAt: number }>;
-  private readonly misses: LRUCache<string, number>;
-  private readonly inflight = new Map<string, Promise<Record<string, unknown> | null>>();
+  private readonly keys: BoundedLruMap<string, { jwk: Record<string, unknown>; importedKey: ImportedVerifyKey; fetchedAt: number }>;
+  private readonly misses: BoundedLruMap<string, number>;
+  private readonly inflight = new Map<string, Promise<{ jwk: Record<string, unknown>; importedKey: ImportedVerifyKey } | null>>();
   private readonly waiters: (() => void)[] = [];
   private activeFetches = 0;
   private totalFetches = 0;
   private dispatcher: { close(): Promise<void> } | undefined;
   private dispatcherPromise: Promise<{ close(): Promise<void> } | undefined> | null = null;
+  private closedGeneration = 0;
 
   constructor(options: JWKSClientOptions) {
     if (!options.config.jwksBase.startsWith("https://")) {
@@ -384,8 +438,14 @@ export class JWKSClient {
 
     this.maxCacheAgeSeconds = options.maxCacheAgeSeconds ?? DEFAULT_MAX_CACHE_AGE_SECONDS;
     this.negativeTtlSeconds = options.negativeTtlSeconds ?? DEFAULT_NEGATIVE_TTL_SECONDS;
-    this.keys = new LRUCache({ max: cacheCap });
-    this.misses = new LRUCache({ max: cacheCap });
+    if (!Number.isFinite(this.maxCacheAgeSeconds) || this.maxCacheAgeSeconds < 0) {
+      throw new Error("maxCacheAgeSeconds must be >= 0");
+    }
+    if (!Number.isFinite(this.negativeTtlSeconds) || this.negativeTtlSeconds < 0) {
+      throw new Error("negativeTtlSeconds must be >= 0");
+    }
+    this.keys = new BoundedLruMap(cacheCap);
+    this.misses = new BoundedLruMap(cacheCap);
 
     this.transport = options.transport ?? ((url, opts) => this.defaultFetch(url, opts, options.caCert, options.caCertFile));
   }
@@ -395,27 +455,37 @@ export class JWKSClient {
   }
 
   async close(): Promise<void> {
+    this.closedGeneration += 1;
+    const pending = this.dispatcherPromise;
     const active = this.dispatcher;
     this.dispatcher = undefined;
     this.dispatcherPromise = null;
-    if (active) await active.close();
+    if (active) {
+      await active.close();
+    } else if (pending) {
+      const pendingAgent = await pending.catch(() => undefined);
+      if (pendingAgent) await pendingAgent.close();
+    }
   }
 
   async verify(credential: string, options: { readonly documentSubject: string; readonly now?: number }): Promise<string> {
-    const { parsedKid } = precheckCredentialHeader(credential, options.documentSubject, this.config);
-    let jwk: Record<string, unknown> | null;
+    const precheck = precheckCredentialHeader(credential, options.documentSubject, this.config);
+    let resolved: { jwk: Record<string, unknown>; importedKey: ImportedVerifyKey } | null;
     try {
-      jwk = await this.keyForKid(parsedKid.raw);
+      resolved = await this.keyForKid(precheck.parsedKid.raw);
     } catch (cause) {
       if (cause instanceof VerifyError) throw cause;
       throw new VerifyError("unknown_kid", cause instanceof Error ? cause.message : String(cause), { cause });
     }
-    return await verifyCredential(credential, {
-      jwk,
-      documentSubject: options.documentSubject,
-      config: this.config,
-      now: options.now ?? Math.floor(this.nowFn()),
-    });
+    return await verifyCredentialWithPrecheck(
+      credential,
+      precheck,
+      resolved?.jwk ?? null,
+      resolved?.jwk.alg === precheck.alg ? resolved.importedKey : undefined,
+      options.documentSubject,
+      this.config,
+      options.now ?? Math.floor(this.nowFn()),
+    );
   }
 
   private async defaultFetch(
@@ -440,30 +510,42 @@ export class JWKSClient {
 
   private async ensureDispatcher(caCert?: CACertInput, caCertFile?: string): Promise<{ close(): Promise<void> } | undefined> {
     if (caCert === undefined && caCertFile === undefined) return undefined;
+    const gen = this.closedGeneration;
     this.dispatcherPromise ??= (async () => {
-      const ca: (string | Uint8Array)[] = [];
-      if (caCert !== undefined) {
-        if (Array.isArray(caCert)) ca.push(...(caCert as readonly (string | Uint8Array)[]));
-        else ca.push(caCert as string | Uint8Array);
+      try {
+        const ca: (string | Uint8Array)[] = [];
+        if (caCert !== undefined) {
+          if (Array.isArray(caCert)) ca.push(...(caCert as readonly (string | Uint8Array)[]));
+          else ca.push(caCert as string | Uint8Array);
+        }
+        if (caCertFile !== undefined) {
+          const fsModule = "node:fs/promises";
+          const fs = (await import(/* @vite-ignore */ fsModule)) as { readFile(p: string, enc: "utf8"): Promise<string> };
+          ca.push(await fs.readFile(caCertFile, "utf8"));
+        }
+        const undiciModule = "undici";
+        const undici = await import(/* @vite-ignore */ undiciModule);
+        const agent = new undici.Agent({ connect: { ca, rejectUnauthorized: true } });
+        if (gen !== this.closedGeneration) {
+          await agent.close().catch(() => undefined);
+          return undefined;
+        }
+        this.dispatcher = agent;
+        return agent;
+      } catch (err) {
+        this.dispatcherPromise = null;
+        throw err;
       }
-      if (caCertFile !== undefined) {
-        const fsModule = "node:fs/promises";
-        const fs = (await import(/* @vite-ignore */ fsModule)) as { readFile(p: string, enc: "utf8"): Promise<string> };
-        ca.push(await fs.readFile(caCertFile, "utf8"));
-      }
-      const undici = await import("undici");
-      this.dispatcher = new undici.Agent({ connect: { ca, rejectUnauthorized: true } });
-      return this.dispatcher;
     })();
     return await this.dispatcherPromise;
   }
 
-  private async keyForKid(kid: string): Promise<Record<string, unknown> | null> {
+  private async keyForKid(kid: string): Promise<{ jwk: Record<string, unknown>; importedKey: ImportedVerifyKey } | null> {
     if (!isValidKid(kid)) throw new VerifyError("kid_grammar", "kid does not match the platform identifier grammar");
     const now = this.nowFn();
     const cached = this.keys.get(kid);
     if (cached) {
-      if (now - cached.fetchedAt <= this.maxCacheAgeSeconds) return cached.jwk;
+      if (now - cached.fetchedAt <= this.maxCacheAgeSeconds) return { jwk: cached.jwk, importedKey: cached.importedKey };
       this.keys.delete(kid);
     }
     const missedAt = this.misses.get(kid);
@@ -515,7 +597,7 @@ export class JWKSClient {
     else this.activeFetches -= 1;
   }
 
-  private async fetchKey(kid: string): Promise<Record<string, unknown> | null> {
+  private async fetchKey(kid: string): Promise<{ jwk: Record<string, unknown>; importedKey: ImportedVerifyKey } | null> {
     if (!(await this.acquireSlot())) throw new JWKSFetchError("JWKS fetch concurrency budget exhausted");
     let response: JWKSTransportResponse;
     try {
@@ -532,10 +614,10 @@ export class JWKSClient {
     const now = this.nowFn();
     this.totalFetches += 1;
     if (response.status === 200) {
-      const jwk = await this.parseJwks(response.body, kid);
-      this.keys.set(kid, { jwk, fetchedAt: now });
+      const parsed = await this.parseJwks(response.body, kid);
+      this.keys.set(kid, { jwk: parsed.jwk, importedKey: parsed.importedKey, fetchedAt: now });
       this.misses.delete(kid);
-      return jwk;
+      return parsed;
     }
     if (response.status === 404) {
       this.misses.set(kid, now);
@@ -545,7 +627,7 @@ export class JWKSClient {
     throw new JWKSFetchError(`JWKS fetch returned HTTP ${response.status}`);
   }
 
-  private async parseJwks(body: Uint8Array, kid: string): Promise<Record<string, unknown>> {
+  private async parseJwks(body: Uint8Array, kid: string): Promise<{ jwk: Record<string, unknown>; importedKey: ImportedVerifyKey }> {
     let payload: unknown;
     try {
       payload = JSON.parse(new TextDecoder().decode(body));
@@ -562,12 +644,13 @@ export class JWKSClient {
     if ("d" in entry || entry.kty !== "EC" || entry.crv !== "P-521") {
       throw new JWKSFetchError("JWKS entry is not a public EC P-521 JWK");
     }
+    let importedKey: ImportedVerifyKey;
     try {
-      await importJWK(entry as unknown as JWK, typeof entry.alg === "string" ? entry.alg : "ES512");
+      importedKey = await importJWK(entry as unknown as JWK, typeof entry.alg === "string" ? entry.alg : "ES512");
     } catch (cause) {
       throw new JWKSFetchError("JWKS entry is not a valid EC P-521 JWK", { cause });
     }
-    return entry;
+    return { jwk: entry, importedKey };
   }
 }
 

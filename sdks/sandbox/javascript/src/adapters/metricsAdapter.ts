@@ -46,6 +46,15 @@ function normalizeMetrics(m: ApiMetricsOk): SandboxMetrics {
   if (m.workload_cpu_throttled_usec != null) {
     metrics.workloadCpuThrottledUsec = Number(m.workload_cpu_throttled_usec);
   }
+  if (m.cpu_some_pressure_avg10 != null) {
+    metrics.cpuSomePressureAvg10 = Number(m.cpu_some_pressure_avg10);
+  }
+  if (m.mem_full_pressure_avg10 != null) {
+    metrics.memFullPressureAvg10 = Number(m.mem_full_pressure_avg10);
+  }
+  if (m.io_full_pressure_avg10 != null) {
+    metrics.ioFullPressureAvg10 = Number(m.io_full_pressure_avg10);
+  }
   return metrics;
 }
 

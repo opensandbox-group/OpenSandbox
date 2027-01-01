@@ -21,6 +21,10 @@ Components:
     sidecar (socket /run/fast-sandbox/overlaybd/ublkd.sock), agent
     FAST_SANDBOX_OCI_ENABLED
 {{- end }}
+{{- if eq (include "fast-sandbox.volumeStoreEnabled" .) "true" }}
+    + shared-filesystem volumeStore: {{ .Values.runtime.volumeStore.mountPath }}
+    (driver={{ .Values.runtime.volumeStore.driver }}, delivery={{ include "fast-sandbox.volumeStoreDeliveryMode" . }})
+{{- end }}
 {{- end }}
 
 Next steps:
@@ -42,6 +46,15 @@ Next steps:
      Secret (kubernetes.io/dockerconfigjson) + fast-sandbox-registry
      ConfigMap in the pool's namespace, and point SandboxTemplate
      output.publish at a registry the nodes trust.
+{{- end }}
+{{- if eq (include "fast-sandbox.volumeStoreEnabled" .) "true" }}
+  - Shared-filesystem volumeStore is enabled on the nodes: wait for
+    fast-sandbox.io/volume-store-ready=true on target nodes, and configure
+    volume-enabled SandboxPools with that nodeSelector, a matching mount at
+    {{ include "fast-sandbox.volumeStoreHostMountPath" . }} ({{ if eq (include "fast-sandbox.volumeStoreDeliveryMode" .) "csi-pvc" }}static RWX PVC {{ .Values.runtime.volumeStore.existingClaim }} in {{ .Values.resourceNamespace }}{{ else }}dedicated parent directory hostPath with HostToContainer{{ end }}),
+    and FAST_SANDBOX_VOLUME_MOUNT_PATH={{ include "fast-sandbox.volumeStoreMountPath" . }}
+    plus FAST_SANDBOX_VOLUME_{DRIVER,DELIVERY_MODE} env vars on the fastlet
+    container (see manifests/examples/sandboxpool-fast-sandbox-volumes.yaml).
 {{- end }}
 {{- if and .Values.routeKeys.create (not .Values.routeKeys.existingSecret) .Values.routeKeys.developmentOnly }}
 

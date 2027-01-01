@@ -16,6 +16,7 @@
 
 package com.alibaba.opensandbox.sandbox.transport
 
+import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxError
 import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxWakeTimeoutException
 import okhttp3.Interceptor
 import okhttp3.Response
@@ -35,9 +36,10 @@ import javax.net.ssl.SSLHandshakeException
 /**
  * OkHttp application interceptor enforcing a [RetryPolicy].
  *
- * Installed on the SDK's non-streaming clients only. SSE clients are deliberately
- * excluded because they hold the response body open and their request bodies are
- * not safely replayable for a non-idempotent status opt-in.
+ * Non-streaming clients install the full policy; SSE clients install
+ * [RetryPolicy.forStreaming] so generic retries and total deadlines stay
+ * disabled while OSEP-0024 wake-timeout responses (`503` with
+ * `OpenSandbox-Wake: expired`) are retried during stream establishment.
  *
  * OkHttp `RequestBody` is re-readable by default (`isOneShot() == false`), so
  * replay is safe. Streaming bodies with unknown content length
@@ -141,33 +143,43 @@ class RetryInterceptor
                 // `OpenSandbox-Wake: expired` marker proves the request was parked
                 // and never forwarded, so the original request is resent for any
                 // method after waiting per `Retry-After` — budget permitting. A
-                // non-replayable body falls back to the bare-503 rules below.
+                // non-replayable body falls back to the bare-503 rules below. After
+                // a redirect the marker only covers the last hop: the original
+                // request may already have run, so it is not resent.
                 if (
                     policy.wakeRetryEnabled &&
                     !cancelled &&
                     exception == null &&
                     response != null &&
                     isWakeTimeoutResponse(response.code, response.header(WAKE_MARKER_HEADER)) &&
+                    response.priorResponse == null &&
                     bodyReplayable
                 ) {
                     wakeAttemptsUsed += 1
                     val retryAfter = resolveWakeRetryAfter(response.header("Retry-After"))
                     val elapsedNow = Duration.ofNanos(System.nanoTime() - start)
                     if (!shouldRetryWake(wakeAttemptsUsed, policy, elapsedNow, retryAfter)) {
+                        val requestId = response.header("X-Request-ID")
                         val rawBody =
-                            try {
-                                response.body?.string()
-                            } catch (_: IOException) {
-                                null
+                            response.use {
+                                try {
+                                    it.body?.string()
+                                } catch (_: IOException) {
+                                    null
+                                }
                             }
+                        val wakeMessage =
+                            "sandbox wake timeout: restore did not finish within the wake retry budget; " +
+                                "the request was never forwarded and is safe to retry"
                         throw SandboxWakeTimeoutException(
-                            message =
-                                "sandbox wake timeout: restore did not finish within the wake retry budget; " +
-                                    "the request was never forwarded and is safe to retry",
+                            message = wakeMessage,
+                            cause = null,
                             attempts = wakeAttemptsUsed,
                             waited = elapsedNow,
-                            requestId = response.header("X-Request-ID"),
+                            error = SandboxError(SandboxError.WAKE_TIMEOUT, wakeMessage),
+                            requestId = requestId,
                             responseBody = rawBody,
+                            statusCode = response.code,
                         )
                     }
                     // Clamp the wake sleep to the remaining generic
@@ -199,11 +211,12 @@ class RetryInterceptor
                             exception = null,
                         )
                     logger.warn(
-                        "wake retrying {} {}: attempt={} cause={} status=503 backoff={}ms request_id={}",
+                        "wake retrying {} {}: attempt={} cause={} status={} backoff={}ms request_id={}",
                         wakeEvent.method,
                         wakeEvent.url,
                         wakeEvent.attempt,
                         wakeEvent.cause.value,
+                        wakeEvent.statusCode,
                         wakeEvent.backoff.toMillis(),
                         wakeEvent.requestId,
                     )
@@ -262,6 +275,7 @@ class RetryInterceptor
                 // Do not sleep when the call has been cancelled: this avoids a
                 // pointless wait when the caller already requested termination.
                 if (chain.call().isCanceled()) {
+                    response?.close()
                     lastException?.let { throw it }
                     throw IOException("call cancelled")
                 }

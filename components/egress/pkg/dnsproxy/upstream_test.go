@@ -16,6 +16,7 @@ package dnsproxy
 
 import (
 	"net"
+	"net/netip"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -24,7 +25,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
-	"github.com/alibaba/opensandbox/egress/pkg/nftables"
+	"github.com/alibaba/opensandbox/egress/pkg/firewall/nftables"
 )
 
 func TestUpstreamProbeIntervalFromEnv(t *testing.T) {
@@ -109,11 +110,13 @@ func TestParseEnvDNSUpstreams(t *testing.T) {
 	require.Error(t, err)
 }
 
-func TestAllowIPsFromUpstreamAddrs(t *testing.T) {
-	ips := AllowIPsFromUpstreamAddrs([]string{"8.8.8.8:53", "1.1.1.1:53", "resolver.example.com:53"})
-	require.Len(t, ips, 2)
-	require.Equal(t, "8.8.8.8", ips[0].String())
-	require.Equal(t, "1.1.1.1", ips[1].String())
+func TestResolversFromUpstreamAddrs(t *testing.T) {
+	got := ResolversFromUpstreamAddrs([]string{"8.8.8.8:53", "10.0.0.2:5353", "[2001:db8::1]:53", "resolver.example.com:53"})
+	require.Equal(t, []netip.AddrPort{
+		netip.MustParseAddrPort("8.8.8.8:53"),
+		netip.MustParseAddrPort("10.0.0.2:5353"),
+		netip.MustParseAddrPort("[2001:db8::1]:53"),
+	}, got)
 }
 
 func TestShouldFailoverAfterResponse(t *testing.T) {

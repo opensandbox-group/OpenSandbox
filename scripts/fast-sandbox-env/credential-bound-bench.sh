@@ -326,6 +326,7 @@ bench_pool_apply() { # <manifest> <memory-limit> <capacity|"">
 	wait_for "bench: pool condition InfraReady=True" 120 pool_condition_true InfraReady
 	wait_for "bench: egress actions endpoint answering" 60 egress_status_ready
 	wait_for "bench: egress MITM addon up with the pinned CA fingerprint" 120 egress_mitm_ca_pinned
+	wait_for "bench: egress vault encryption active on every pool pod (OSEP-0040)" 60 egress_vault_sealed_ready
 	wait_for "bench: live egress memory limit $2${3:+, per-subject budget $3}" 30 bench_live_egress_is "$2" "$3"
 }
 

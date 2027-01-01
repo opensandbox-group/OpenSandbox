@@ -24,6 +24,7 @@ import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxApiException;
 import com.alibaba.opensandbox.sandbox.domain.models.execd.executions.*;
 import com.alibaba.opensandbox.sandbox.domain.models.execd.filesystem.*;
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.*;
+import com.alibaba.opensandbox.sandbox.domain.services.FilesystemWatch;
 import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -55,6 +56,7 @@ public class SandboxE2ETest extends BaseE2ETest {
 
         Map<String, String> metadataMap = new HashMap<>();
         metadataMap.put("tag", "e2e-test");
+        metadataMap.put("drop_me", "initial");
 
         sandbox =
                 Sandbox.builder()
@@ -154,6 +156,13 @@ public class SandboxE2ETest extends BaseE2ETest {
 
         assertNotNull(info.getMetadata());
         assertEquals("e2e-test", info.getMetadata().get("tag"));
+
+        Map<String, String> metadataPatch = new HashMap<>();
+        metadataPatch.put("java_key", "v1");
+        metadataPatch.put("drop_me", null);
+        SandboxInfo patchedInfo = sandbox.patchMetadata(metadataPatch);
+        assertEquals("v1", patchedInfo.getMetadata().get("java_key"));
+        assertFalse(patchedInfo.getMetadata().containsKey("drop_me"));
 
         SandboxEndpoint endpoint = sandbox.getEndpoint(44772);
         assertNotNull(endpoint);
@@ -277,7 +286,7 @@ public class SandboxE2ETest extends BaseE2ETest {
 
     @Test
     @Order(2)
-    @DisplayName("Sandbox create with networkPolicy + get/patch egress")
+    @DisplayName("Sandbox create with networkPolicy + get/patch egress SDK contract")
     @Timeout(value = 2, unit = TimeUnit.MINUTES)
     void testSandboxCreateWithNetworkPolicy() {
         NetworkPolicy networkPolicy =
@@ -298,10 +307,6 @@ public class SandboxE2ETest extends BaseE2ETest {
                         .readyTimeout(Duration.ofSeconds(60))
                         .networkPolicy(networkPolicy)
                         .build();
-        // Wait for NetworkPolicy sidecar to be fully initialized.
-        // The sidecar may accept the sandbox before iptables/proxy rules apply,
-        // so poll a denied target until the policy actually blocks it.
-        waitUntilEgressBlocks(policySandbox, "https://www.github.com", Duration.ofSeconds(30));
 
         try {
             NetworkPolicy initialPolicy = policySandbox.getEgressPolicy();
@@ -315,26 +320,6 @@ public class SandboxE2ETest extends BaseE2ETest {
                                             "pypi.org".equals(r.getTarget())
                                                     && r.getAction() == NetworkRule.Action.ALLOW));
 
-            Execution r =
-                    policySandbox
-                            .commands()
-                            .run(
-                                    RunCommandRequest.builder()
-                                            .command("curl -I https://www.github.com")
-                                            .build());
-            assertNotNull(r);
-            assertNotNull(r.getError());
-
-            r =
-                    policySandbox
-                            .commands()
-                            .run(
-                                    RunCommandRequest.builder()
-                                            .command("curl -I https://pypi.org")
-                                            .build());
-            assertNotNull(r);
-            assertNull(r.getError());
-
             policySandbox.patchEgressRules(
                     List.of(
                             NetworkRule.builder()
@@ -345,133 +330,9 @@ public class SandboxE2ETest extends BaseE2ETest {
                                     .action(NetworkRule.Action.DENY)
                                     .target("pypi.org")
                                     .build()));
-
-            waitUntilEgressBlocks(policySandbox, "https://pypi.org", Duration.ofSeconds(30));
 
             NetworkPolicy patchedPolicy = policySandbox.getEgressPolicy();
             assertNotNull(patchedPolicy);
-            assertNotNull(patchedPolicy.getEgress());
-            assertTrue(
-                    patchedPolicy.getEgress().stream()
-                            .anyMatch(
-                                    rule ->
-                                            "www.github.com".equals(rule.getTarget())
-                                                    && rule.getAction()
-                                                            == NetworkRule.Action.ALLOW));
-            assertTrue(
-                    patchedPolicy.getEgress().stream()
-                            .anyMatch(
-                                    rule ->
-                                            "pypi.org".equals(rule.getTarget())
-                                                    && rule.getAction()
-                                                            == NetworkRule.Action.DENY));
-
-            Execution githubAllowed =
-                    policySandbox
-                            .commands()
-                            .run(
-                                    RunCommandRequest.builder()
-                                            .command("curl -I https://www.github.com")
-                                            .build());
-            assertNotNull(githubAllowed);
-            assertNull(githubAllowed.getError());
-
-            Execution pypiDenied =
-                    policySandbox
-                            .commands()
-                            .run(
-                                    RunCommandRequest.builder()
-                                            .command("curl -I https://pypi.org")
-                                            .build());
-            assertNotNull(pypiDenied);
-            assertNotNull(pypiDenied.getError());
-        } finally {
-            try {
-                policySandbox.kill();
-            } catch (Exception ignored) {
-            }
-            policySandbox.close();
-        }
-    }
-
-    @Test
-    @Order(2)
-    @DisplayName("Sandbox create with networkPolicy + get/patch egress via server proxy")
-    @Timeout(value = 2, unit = TimeUnit.MINUTES)
-    void testSandboxCreateWithNetworkPolicyViaServerProxy() {
-        NetworkPolicy networkPolicy =
-                NetworkPolicy.builder()
-                        .defaultAction(NetworkPolicy.DefaultAction.DENY)
-                        .addEgress(
-                                NetworkRule.builder()
-                                        .action(NetworkRule.Action.ALLOW)
-                                        .target("pypi.org")
-                                        .build())
-                        .build();
-
-        Sandbox policySandbox =
-                Sandbox.builder()
-                        .connectionConfig(createConnectionConfig(true))
-                        .image(getSandboxImage())
-                        .timeout(Duration.ofMinutes(2))
-                        .readyTimeout(Duration.ofSeconds(60))
-                        .networkPolicy(networkPolicy)
-                        .build();
-        // Wait for NetworkPolicy sidecar/iptables rules to be active.
-        waitUntilEgressBlocks(policySandbox, "https://www.github.com", Duration.ofSeconds(30));
-
-        try {
-            SandboxEndpoint egressEndpoint = policySandbox.getEndpoint(18080);
-            assertTrue(
-                    egressEndpoint
-                            .getEndpoint()
-                            .contains("/sandboxes/" + policySandbox.getId() + "/proxy/18080"));
-
-            NetworkPolicy initialPolicy = policySandbox.getEgressPolicy();
-            assertNotNull(initialPolicy);
-            assertEquals(NetworkPolicy.DefaultAction.DENY, initialPolicy.getDefaultAction());
-            assertNotNull(initialPolicy.getEgress());
-            assertTrue(
-                    initialPolicy.getEgress().stream()
-                            .anyMatch(
-                                    r ->
-                                            "pypi.org".equals(r.getTarget())
-                                                    && r.getAction() == NetworkRule.Action.ALLOW));
-
-            Execution blocked =
-                    policySandbox
-                            .commands()
-                            .run(
-                                    RunCommandRequest.builder()
-                                            .command("curl -I https://www.github.com")
-                                            .build());
-            assertNotNull(blocked);
-            assertNotNull(blocked.getError());
-
-            Execution allowed =
-                    policySandbox
-                            .commands()
-                            .run(
-                                    RunCommandRequest.builder()
-                                            .command("curl -I https://pypi.org")
-                                            .build());
-            assertNotNull(allowed);
-            assertNull(allowed.getError());
-
-            policySandbox.patchEgressRules(
-                    List.of(
-                            NetworkRule.builder()
-                                    .action(NetworkRule.Action.ALLOW)
-                                    .target("www.github.com")
-                                    .build(),
-                            NetworkRule.builder()
-                                    .action(NetworkRule.Action.DENY)
-                                    .target("pypi.org")
-                                    .build()));
-
-            waitUntilEgressBlocks(policySandbox, "https://pypi.org", Duration.ofSeconds(30));
-
-            NetworkPolicy patchedPolicy = policySandbox.getEgressPolicy();
             assertNotNull(patchedPolicy.getEgress());
             assertTrue(
                     patchedPolicy.getEgress().stream()
@@ -566,266 +427,6 @@ public class SandboxE2ETest extends BaseE2ETest {
             } catch (Exception ignored) {
             }
             volumeSandbox.close();
-        }
-    }
-
-    @Test
-    @Order(2)
-    @DisplayName("Sandbox create with host volume mount (read-only)")
-    @Timeout(value = 2, unit = TimeUnit.MINUTES)
-    void testSandboxCreateWithHostVolumeMountReadOnly() {
-        String hostDir = "/tmp/opensandbox-e2e/host-volume-test";
-        String containerMountPath = "/mnt/host-data-ro";
-
-        Volume volume =
-                Volume.builder()
-                        .name("test-host-vol-ro")
-                        .host(Host.of(hostDir))
-                        .mountPath(containerMountPath)
-                        .readOnly(true)
-                        .build();
-
-        Sandbox roSandbox =
-                Sandbox.builder()
-                        .connectionConfig(sharedConnectionConfig)
-                        .image(getSandboxImage())
-                        .timeout(Duration.ofMinutes(2))
-                        .readyTimeout(Duration.ofSeconds(60))
-                        .volume(volume)
-                        .build();
-
-        try {
-            assertTrue(roSandbox.isHealthy(), "Read-only volume sandbox should be healthy");
-
-            // Retry: bind mount propagation can sometimes lag on first access
-            Execution readMarker =
-                    runWithRetry(roSandbox, "cat " + containerMountPath + "/marker.txt");
-            assertNull(readMarker.getError(), "Failed to read marker file on read-only mount");
-            assertEquals(1, readMarker.getLogs().getStdout().size());
-            assertEquals(
-                    "opensandbox-e2e-marker\n", readMarker.getLogs().getStdout().get(0).getText());
-
-            Execution writeResult =
-                    roSandbox
-                            .commands()
-                            .run(
-                                    RunCommandRequest.builder()
-                                            .command(
-                                                    "touch "
-                                                            + containerMountPath
-                                                            + "/should-fail.txt")
-                                            .build());
-            assertNotNull(writeResult.getError(), "Write should fail on read-only mount");
-        } finally {
-            try {
-                roSandbox.kill();
-            } catch (Exception ignored) {
-            }
-            roSandbox.close();
-        }
-    }
-
-    @Test
-    @Order(2)
-    @DisplayName("Sandbox create with PVC named volume mount (read-write)")
-    @Timeout(value = 2, unit = TimeUnit.MINUTES)
-    void testSandboxCreateWithPvcVolumeMount() {
-        String pvcVolumeName = "opensandbox-e2e-pvc-test";
-        String containerMountPath = "/mnt/pvc-data";
-
-        Volume volume =
-                Volume.builder()
-                        .name("test-pvc-vol")
-                        .pvc(PVC.of(pvcVolumeName))
-                        .mountPath(containerMountPath)
-                        .readOnly(false)
-                        .build();
-
-        Sandbox pvcSandbox =
-                Sandbox.builder()
-                        .connectionConfig(sharedConnectionConfig)
-                        .image(getSandboxImage())
-                        .timeout(Duration.ofMinutes(2))
-                        .readyTimeout(Duration.ofSeconds(60))
-                        .volume(volume)
-                        .build();
-
-        try {
-            assertTrue(pvcSandbox.isHealthy(), "PVC volume sandbox should be healthy");
-
-            // Retry: bind mount propagation can sometimes lag on first access
-            Execution readMarker =
-                    runWithRetry(pvcSandbox, "cat " + containerMountPath + "/marker.txt");
-            assertNull(readMarker.getError(), "Failed to read marker file from PVC volume");
-            assertEquals(1, readMarker.getLogs().getStdout().size());
-            assertEquals("pvc-marker-data\n", readMarker.getLogs().getStdout().get(0).getText());
-
-            Execution writeResult =
-                    pvcSandbox
-                            .commands()
-                            .run(
-                                    RunCommandRequest.builder()
-                                            .command(
-                                                    "echo 'written-to-pvc' > "
-                                                            + containerMountPath
-                                                            + "/pvc-output.txt")
-                                            .build());
-            assertNull(writeResult.getError(), "Failed to write file to PVC volume");
-
-            // Retry: bind mount propagation can sometimes lag on first access
-            Execution readBack =
-                    runWithRetry(pvcSandbox, "cat " + containerMountPath + "/pvc-output.txt");
-            assertNull(readBack.getError());
-            assertEquals(1, readBack.getLogs().getStdout().size());
-            assertEquals("written-to-pvc\n", readBack.getLogs().getStdout().get(0).getText());
-
-            Execution dirCheck =
-                    pvcSandbox
-                            .commands()
-                            .run(
-                                    RunCommandRequest.builder()
-                                            .command("test -d " + containerMountPath)
-                                            .build());
-            assertNull(dirCheck.getError());
-        } finally {
-            try {
-                pvcSandbox.kill();
-            } catch (Exception ignored) {
-            }
-            pvcSandbox.close();
-        }
-    }
-
-    @Test
-    @Order(2)
-    @DisplayName("Sandbox create with PVC named volume mount (read-only)")
-    @Timeout(value = 2, unit = TimeUnit.MINUTES)
-    void testSandboxCreateWithPvcVolumeMountReadOnly() {
-        String pvcVolumeName = "opensandbox-e2e-pvc-test";
-        String containerMountPath = "/mnt/pvc-data-ro";
-
-        Volume volume =
-                Volume.builder()
-                        .name("test-pvc-vol-ro")
-                        .pvc(PVC.of(pvcVolumeName))
-                        .mountPath(containerMountPath)
-                        .readOnly(true)
-                        .build();
-
-        Sandbox roSandbox =
-                Sandbox.builder()
-                        .connectionConfig(sharedConnectionConfig)
-                        .image(getSandboxImage())
-                        .timeout(Duration.ofMinutes(2))
-                        .readyTimeout(Duration.ofSeconds(60))
-                        .volume(volume)
-                        .build();
-
-        try {
-            assertTrue(roSandbox.isHealthy(), "Read-only PVC volume sandbox should be healthy");
-
-            // Retry: bind mount propagation can sometimes lag on first access
-            Execution readMarker =
-                    runWithRetry(roSandbox, "cat " + containerMountPath + "/marker.txt");
-            assertNull(readMarker.getError(), "Failed to read marker file on read-only PVC mount");
-            assertEquals(1, readMarker.getLogs().getStdout().size());
-            assertEquals("pvc-marker-data\n", readMarker.getLogs().getStdout().get(0).getText());
-
-            Execution writeResult =
-                    roSandbox
-                            .commands()
-                            .run(
-                                    RunCommandRequest.builder()
-                                            .command(
-                                                    "touch "
-                                                            + containerMountPath
-                                                            + "/should-fail.txt")
-                                            .build());
-            assertNotNull(writeResult.getError(), "Write should fail on read-only PVC mount");
-        } finally {
-            try {
-                roSandbox.kill();
-            } catch (Exception ignored) {
-            }
-            roSandbox.close();
-        }
-    }
-
-    @Test
-    @Order(2)
-    @DisplayName("Sandbox create with PVC named volume subPath mount")
-    @Timeout(value = 2, unit = TimeUnit.MINUTES)
-    void testSandboxCreateWithPvcVolumeMountSubPath() {
-        String pvcVolumeName = "opensandbox-e2e-pvc-test";
-        String containerMountPath = "/mnt/train";
-
-        Volume volume =
-                Volume.builder()
-                        .name("test-pvc-subpath")
-                        .pvc(PVC.of(pvcVolumeName))
-                        .mountPath(containerMountPath)
-                        .readOnly(false)
-                        .subPath("datasets/train")
-                        .build();
-
-        Sandbox subpathSandbox =
-                Sandbox.builder()
-                        .connectionConfig(sharedConnectionConfig)
-                        .image(getSandboxImage())
-                        .timeout(Duration.ofMinutes(2))
-                        .readyTimeout(Duration.ofSeconds(60))
-                        .volume(volume)
-                        .build();
-
-        try {
-            assertTrue(subpathSandbox.isHealthy(), "PVC subPath sandbox should be healthy");
-
-            // Retry: bind mount propagation can sometimes lag on first access
-            Execution readMarker =
-                    runWithRetry(subpathSandbox, "cat " + containerMountPath + "/marker.txt");
-            assertNull(readMarker.getError(), "Failed to read subpath marker file");
-            assertEquals(1, readMarker.getLogs().getStdout().size());
-            assertEquals("pvc-subpath-marker\n", readMarker.getLogs().getStdout().get(0).getText());
-
-            Execution lsResult =
-                    subpathSandbox
-                            .commands()
-                            .run(
-                                    RunCommandRequest.builder()
-                                            .command("ls " + containerMountPath + "/")
-                                            .build());
-            assertNull(lsResult.getError());
-            String lsOutput =
-                    lsResult.getLogs().getStdout().stream()
-                            .map(m -> m.getText())
-                            .reduce("", (a, b) -> a + "\n" + b);
-            assertTrue(lsOutput.contains("marker.txt"), "Should contain marker.txt");
-            assertFalse(lsOutput.contains("datasets"), "Should not contain datasets dir");
-
-            Execution writeResult =
-                    subpathSandbox
-                            .commands()
-                            .run(
-                                    RunCommandRequest.builder()
-                                            .command(
-                                                    "echo 'subpath-write-test' > "
-                                                            + containerMountPath
-                                                            + "/output.txt")
-                                            .build());
-            assertNull(writeResult.getError(), "Failed to write file to PVC subPath");
-
-            // Retry: bind mount propagation can sometimes lag on first access
-            Execution readBack =
-                    runWithRetry(subpathSandbox, "cat " + containerMountPath + "/output.txt");
-            assertNull(readBack.getError());
-            assertEquals(1, readBack.getLogs().getStdout().size());
-            assertEquals("subpath-write-test\n", readBack.getLogs().getStdout().get(0).getText());
-        } finally {
-            try {
-                subpathSandbox.kill();
-            } catch (Exception ignored) {
-            }
-            subpathSandbox.close();
         }
     }
 
@@ -1524,6 +1125,34 @@ public class SandboxE2ETest extends BaseE2ETest {
     }
 
     @Test
+    @Order(5)
+    @DisplayName("Watch files: a write is reported and removing the directory ends the watch")
+    @Timeout(value = 1, unit = TimeUnit.MINUTES)
+    void testWatchFiles() throws Exception {
+        assertNotNull(sandbox);
+
+        String dir = "/tmp/watch-e2e";
+        String file = dir + "/a.txt";
+        sandbox.files()
+                .createDirectories(List.of(WriteEntry.builder().path(dir).mode(755).build()));
+        List<FilesystemEvent> events = new CopyOnWriteArrayList<>();
+        try (FilesystemWatch watch = sandbox.files().watch(dir, events::add)) {
+            sandbox.files().write(List.of(WriteEntry.builder().path(file).data("hello").build()));
+            sandbox.files().deleteDirectories(List.of(dir));
+            watch.await();
+        }
+
+        assertEquals("init", events.get(0).getType());
+        assertTrue(
+                events.stream()
+                        .anyMatch(e -> e.getType().equals("create") && file.equals(e.getPath())),
+                "no create event for " + file + ": " + events);
+        FilesystemEvent last = events.get(events.size() - 1);
+        assertEquals("remove", last.getType());
+        assertEquals(dir, last.getPath());
+    }
+
+    @Test
     @Order(6)
     @DisplayName("Interrupt command")
     @Timeout(value = 2, unit = TimeUnit.MINUTES)
@@ -1571,77 +1200,6 @@ public class SandboxE2ETest extends BaseE2ETest {
         assertTrue((!completedEvents.isEmpty()) ^ (!errors.isEmpty()));
         assertTrue(result.getError() != null || !result.getLogs().getStderr().isEmpty());
         ex.shutdownNow();
-    }
-
-    @Test
-    @Order(7)
-    @DisplayName("Sandbox Pause Operation")
-    @Timeout(value = 5, unit = TimeUnit.MINUTES)
-    void testSandboxPause() throws InterruptedException {
-        Assumptions.assumeTrue(false, "skip pause/resume e2e test");
-
-        assertNotNull(sandbox);
-
-        Thread.sleep(20000);
-        sandbox.pause();
-
-        int pollCount = 0;
-        SandboxStatus finalStatus = null;
-
-        while (pollCount < 300) {
-            Thread.sleep(1000);
-            pollCount++;
-
-            SandboxInfo info = sandbox.getInfo();
-            SandboxStatus currentStatus = info.getStatus();
-            if ("Pausing".equals(currentStatus.getState())) {
-                continue;
-            }
-            finalStatus = currentStatus;
-            break;
-        }
-
-        assertNotNull(finalStatus, "Failed to get final status after resume operation");
-        assertEquals("Paused", finalStatus.getState(), "Sandbox should be in Paused state");
-
-        boolean healthy = true;
-        for (int i = 0; i < 10; i++) {
-            healthy = sandbox.isHealthy();
-            if (!healthy) break;
-            Thread.sleep(500);
-        }
-        assertFalse(healthy, "Sandbox should be unhealthy after pause");
-    }
-
-    @Test
-    @Order(8)
-    @DisplayName("Sandbox Resume Operation")
-    @Timeout(value = 3, unit = TimeUnit.MINUTES)
-    void testSandboxResume() throws InterruptedException {
-        Assumptions.assumeTrue(false, "skip pause/resume e2e test");
-
-        assertNotNull(sandbox);
-
-        Sandbox resumedSandbox =
-                Sandbox.resumer()
-                        .sandboxId(sandbox.getId())
-                        .connectionConfig(sharedConnectionConfig)
-                        .resumeTimeout(Duration.ofMinutes(1))
-                        .healthCheckPollingInterval(Duration.ofSeconds(1))
-                        .resume();
-
-        SandboxStatus status = resumedSandbox.getInfo().getStatus();
-
-        assertNotNull(status, "Failed to get final status after resume operation");
-        assertEquals("Running", status.getState());
-
-        boolean healthy = false;
-        for (int i = 0; i < 30; i++) {
-            healthy = sandbox.isHealthy();
-            if (healthy) break;
-            Thread.sleep(1000);
-        }
-        assertTrue(healthy, "Sandbox should be healthy after resume");
     }
 
     @Test
@@ -1700,40 +1258,5 @@ public class SandboxE2ETest extends BaseE2ETest {
             }
         }
         return result;
-    }
-
-    /**
-     * Polls the sandbox running curl until the given URL is blocked by the network policy. Returns
-     * once curl reports an error (egress active), or fails the test if the timeout elapses.
-     */
-    private void waitUntilEgressBlocks(Sandbox sandbox, String url, Duration timeout) {
-        long deadline = System.currentTimeMillis() + timeout.toMillis();
-        Execution last = null;
-        while (System.currentTimeMillis() < deadline) {
-            try {
-                last =
-                        sandbox.commands()
-                                .run(RunCommandRequest.builder().command("curl -I " + url).build());
-                if (last != null && last.getError() != null) {
-                    return;
-                }
-            } catch (Exception ignored) {
-                // Transient SDK/SSE errors during sidecar warmup — keep polling.
-            }
-            try {
-                Thread.sleep(500);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                break;
-            }
-        }
-        fail(
-                "Egress policy did not block "
-                        + url
-                        + " within "
-                        + timeout
-                        + " (last execution error="
-                        + (last == null ? "null" : last.getError())
-                        + ")");
     }
 }

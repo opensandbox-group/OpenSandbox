@@ -20,6 +20,7 @@ import com.alibaba.opensandbox.codeinterpreter.domain.services.Codes
 import com.alibaba.opensandbox.codeinterpreter.infrastructure.factory.AdapterFactory
 import com.alibaba.opensandbox.sandbox.Sandbox
 import com.alibaba.opensandbox.sandbox.domain.exceptions.InvalidArgumentException
+import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxApiException
 import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxException
 import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxInternalException
 import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxReadyTimeoutException
@@ -107,6 +108,7 @@ class CodeInterpreter internal constructor(
      * Checks whether the code execution service (execd) is responsive.
      *
      * @return `true` if the code execution service is responsive
+     * @throws SandboxApiException if execd rejects the credentials with HTTP 401 or 403
      */
     fun ping(): Boolean = codeService.ping()
 
@@ -125,20 +127,25 @@ class CodeInterpreter internal constructor(
      */
     fun isHealthy(): Boolean =
         try {
-            ping() && isRuntimeServing()
+            probeHealth()
         } catch (e: Exception) {
             logger.debug("Health check failed for code interpreter {}: {}", id, e.message)
             false
         }
+
+    private fun probeHealth(): Boolean = ping() && isRuntimeServing()
 
     private fun isRuntimeServing(): Boolean =
         try {
             // Only a confirmed exit code 0 counts; a dropped stream is unknown.
             sandbox.commands().run(RUNTIME_CHECK_COMMAND).let { it.error == null && it.exitCode == 0 }
         } catch (e: Exception) {
+            if (e.isAuthRejection()) throw e
             logger.debug("Runtime process check failed for code interpreter {}: {}", id, e.message)
             false
         }
+
+    private fun Throwable.isAuthRejection(): Boolean = this is SandboxApiException && (statusCode == 401 || statusCode == 403)
 
     /**
      * Waits for the code interpreter to pass the strict health check with polling.
@@ -146,6 +153,7 @@ class CodeInterpreter internal constructor(
      * @param timeout Maximum time to wait for the health check to pass
      * @param pollingInterval Time between health check attempts
      * @throws InvalidArgumentException if pollingInterval is negative or zero
+     * @throws SandboxApiException if the built-in health probe receives an HTTP 401 or 403 response
      * @throws SandboxReadyTimeoutException if the health check doesn't pass within timeout
      */
     fun checkReady(
@@ -164,7 +172,15 @@ class CodeInterpreter internal constructor(
 
         while (System.nanoTime() < deadline) {
             attempt++
-            if (isHealthy()) {
+            val healthy =
+                try {
+                    probeHealth()
+                } catch (e: Exception) {
+                    if (e.isAuthRejection()) throw e
+                    logger.debug("Health check failed for code interpreter {}: {}", id, e.message)
+                    false
+                }
+            if (healthy) {
                 logger.info("Code interpreter {} passed health check after {} attempts", id, attempt)
                 return
             }
@@ -246,6 +262,7 @@ class CodeInterpreter internal constructor(
          * @param readyTimeout Max time to wait for the readiness check
          * @param healthCheckPollingInterval Polling interval for the readiness check
          * @return CodeInterpreter instance wrapping the sandbox
+         * @throws SandboxApiException if the built-in health probe receives HTTP 401 or 403
          * @throws SandboxException if creation fails
          * @throws SandboxInternalException if internal service initialization fails
          */
@@ -342,7 +359,8 @@ class CodeInterpreter internal constructor(
          *
          * @param skipHealthCheck Whether to skip the readiness check
          */
-        fun skipHealthCheck(skipHealthCheck: Boolean): Builder {
+        @JvmOverloads
+        fun skipHealthCheck(skipHealthCheck: Boolean = true): Builder {
             this.skipHealthCheck = skipHealthCheck
             return this
         }
@@ -380,6 +398,7 @@ class CodeInterpreter internal constructor(
          *
          * @return CodeInterpreter instance wrapping the specified sandbox
          * @throws InvalidArgumentException if no sandbox was specified via fromSandbox()
+         * @throws SandboxApiException if the built-in health probe receives HTTP 401 or 403
          * @throws com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxReadyTimeoutException
          * if the code execution service health check times out
          */

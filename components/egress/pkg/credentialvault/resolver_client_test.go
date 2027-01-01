@@ -29,6 +29,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -556,6 +557,160 @@ func TestResolverClientInterfaceContract(t *testing.T) {
 	require.True(t, slices.Equal(canonicalResolverRedactions(decision.Redactions), decision.Redactions))
 	require.Contains(t, decision.Redactions, "sig")
 	require.Contains(t, decision.Redactions, "tok")
+}
+
+func TestHTTPSResolverReusesKeepAliveConnections(t *testing.T) {
+	var (
+		newConns  atomic.Int64
+		failNext  atomic.Bool
+		credsMu   sync.Mutex
+		seenCreds []string
+		release   = make(chan struct{})
+		gate      atomic.Bool
+		arrived   atomic.Int64
+	)
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		credsMu.Lock()
+		seenCreds = append(seenCreds, r.Header.Get(EgressCredentialHeader))
+		credsMu.Unlock()
+		if gate.Load() {
+			arrived.Add(1)
+			<-release
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if failNext.Swap(false) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":"transient"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"headers":{"x-a":"1"}}`))
+	}))
+	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			newConns.Add(1)
+		}
+	}
+	server.StartTLS()
+	defer server.Close()
+	tlsConfig := server.Client().Transport.(*http.Transport).TLSClientConfig
+
+	const concurrency = 6
+	client, err := NewResolverClient(ResolverClientOptions{
+		Endpoint:           server.URL,
+		Timeout:            5 * time.Second,
+		MaxConcurrency:     concurrency,
+		TLSClientConfig:    tlsConfig,
+		CredentialProvider: testPoolCredentialProvider(t),
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { closeIdleResolverClient(client) })
+
+	// Sequential calls across distinct subjects and a transient 503 reuse one TLS session.
+	inA := resolverTestInput()
+	inA.Subject = "sbx-keepalive-a"
+	inB := resolverTestInput()
+	inB.Subject = "sbx-keepalive-b"
+
+	_, err = client.Resolve(context.Background(), inA)
+	require.NoError(t, err)
+	failNext.Store(true)
+	_, err = client.Resolve(context.Background(), inA)
+	requireKind(t, err, ResolverRejected)
+	_, err = client.Resolve(context.Background(), inB)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), newConns.Load(), "sequential HTTPS resolves must reuse one keep-alive TLS connection")
+
+	credsMu.Lock()
+	require.Len(t, seenCreds, 3)
+	require.NotEqual(t, seenCreds[0], seenCreds[2], "distinct subjects must still send distinct caller credentials over a pooled connection")
+	credsMu.Unlock()
+
+	// Concurrent burst > DefaultMaxIdleConnsPerHost (2) retains all warm connections for the next burst.
+	gate.Store(true)
+	var wg sync.WaitGroup
+	for i := 0; i < concurrency; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, resolveErr := client.Resolve(context.Background(), inA)
+			require.NoError(t, resolveErr)
+		}()
+	}
+	require.Eventually(t, func() bool {
+		return arrived.Load() == concurrency
+	}, 3*time.Second, 5*time.Millisecond)
+	gate.Store(false)
+	close(release)
+	wg.Wait()
+
+	afterFirstBurst := newConns.Load()
+	require.Equal(t, int64(concurrency), afterFirstBurst)
+
+	release = make(chan struct{})
+	arrived.Store(0)
+	gate.Store(true)
+	for i := 0; i < concurrency; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, resolveErr := client.Resolve(context.Background(), inB)
+			require.NoError(t, resolveErr)
+		}()
+	}
+	require.Eventually(t, func() bool {
+		return arrived.Load() == concurrency
+	}, 3*time.Second, 5*time.Millisecond)
+	gate.Store(false)
+	close(release)
+	wg.Wait()
+
+	require.Equal(t, afterFirstBurst, newConns.Load(), "second concurrent burst must reuse pooled TLS connections without dialing")
+}
+
+func TestUDSResolverKeepsShortLivedConnections(t *testing.T) {
+	dir, err := os.MkdirTemp("", "osbr")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	socketPath := filepath.Join(dir, "r.sock")
+
+	listener, err := net.Listen("unix", socketPath)
+	require.NoError(t, err)
+	var newConns atomic.Int64
+	server := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"headers":{"x-a":"1"}}`))
+		}),
+		ConnState: func(_ net.Conn, state http.ConnState) {
+			if state == http.StateNew {
+				newConns.Add(1)
+			}
+		},
+	}
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		_ = server.Serve(listener)
+	}()
+	t.Cleanup(func() {
+		_ = server.Close()
+		<-serveDone
+	})
+
+	client, err := NewResolverClient(ResolverClientOptions{
+		Endpoint:       "uds://" + socketPath,
+		Timeout:        time.Second,
+		MaxConcurrency: 2,
+	})
+	require.NoError(t, err)
+
+	for i := 0; i < 3; i++ {
+		_, err = client.Resolve(context.Background(), resolverTestInput())
+		require.NoError(t, err)
+	}
+	require.Equal(t, int64(3), newConns.Load(), "Unix domain socket resolves must stay short-lived")
 }
 
 func manyHeaderEntries(count int) string {

@@ -14,7 +14,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Mapping, Optional
 
 from fastapi import HTTPException, status
 from kubernetes.client import (
@@ -43,6 +43,8 @@ from opensandbox_server.services.k8s.security_context import (
 
 # Default entrypoint auto-filled by the SDK when user does not provide one.
 DEFAULT_ENTRYPOINT = ["tail", "-f", "/dev/null"]
+# Wraps the user entrypoint in the sandbox container (and pool task) command.
+BOOTSTRAP_PATH = "/opt/opensandbox/bootstrap.sh"
 
 _GPU_RESOURCE_LIMIT_KEY = "gpu"
 # Canonical extended-resource name advertised by the NVIDIA device plugin.
@@ -171,7 +173,7 @@ def _build_execd_init_container(
 def _build_main_container(
     image_spec: ImageSpec,
     entrypoint: list[str],
-    env: Dict[str, str],
+    env: Mapping[str, Optional[str]],
     resource_limits: Dict[str, str],
     *,
     has_network_policy: bool = False,
@@ -232,7 +234,7 @@ def _build_main_container(
         name="sandbox",
         image=image_spec.uri,
         image_pull_policy=image_pull_policy,
-        command=["/opt/opensandbox/bootstrap.sh"] + entrypoint,
+        command=[BOOTSTRAP_PATH] + entrypoint,
         env=env_vars if env_vars else None,
         resources=resources,
         volume_mounts=volume_mounts,

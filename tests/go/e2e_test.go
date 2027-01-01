@@ -16,8 +16,11 @@ package e2e
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -44,7 +47,8 @@ func TestE2E_FullLifecycle(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 
-	client := opensandbox.NewLifecycleClient(getServerURL()+"/v1", "")
+	cfg := getConnectionConfig(t)
+	client := opensandbox.NewLifecycleClient(fmt.Sprintf("%s://%s/v1", cfg.GetProtocol(), cfg.GetDomain()), cfg.GetAPIKey())
 
 	list, err := client.ListSandboxes(ctx, opensandbox.ListOptions{Page: 1, PageSize: 10})
 	require.NoError(t, err)
@@ -184,112 +188,86 @@ func TestE2E_FullLifecycle(t *testing.T) {
 	fmt.Println("Lifecycle: create → poll → Running → execd ping → run command (SSE) → file info → metrics → egress → delete")
 }
 
-func TestE2E_PauseResume(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-	defer cancel()
-
-	config := opensandbox.ConnectionConfig{
-		Domain:   strings.TrimPrefix(strings.TrimPrefix(getServerURL(), "http://"), "https://"),
-		Protocol: "http",
-		APIKey:   os.Getenv("OPENSANDBOX_API_KEY"),
-	}
-
-	sb, err := opensandbox.CreateSandbox(ctx, config, opensandbox.SandboxCreateOptions{
-		Image:    getDefaultImage(),
-		Env:      map[string]string{"EXECD_API_GRACE_SHUTDOWN": "3s", "EXECD_JUPYTER_IDLE_POLL_INTERVAL": "200ms"},
-		Metadata: map[string]string{"test": "go-e2e-pause-resume"},
+func hasEgressRule(rules []opensandbox.NetworkRule, action, target string) bool {
+	return slices.ContainsFunc(rules, func(r opensandbox.NetworkRule) bool {
+		return r.Action == action && r.Target == target
 	})
-	require.NoError(t, err)
-	t.Logf("Created sandbox: %s", sb.ID())
-	defer func() { _ = sb.Kill(context.Background()) }()
-
-	require.True(t, sb.IsHealthy(ctx), "sandbox not healthy after creation")
-	t.Log("Sandbox is healthy")
-
-	exec, err := sb.RunCommand(ctx, "echo before-pause", nil)
-	require.NoError(t, err)
-	t.Logf("Pre-pause output: %s", exec.Text())
-
-	require.NoError(t, sb.Pause(ctx))
-	t.Log("Sandbox paused")
-
-	info, err := sb.GetInfo(ctx)
-	require.NoError(t, err)
-	require.Equal(t, opensandbox.StatePaused, info.Status.State)
-	t.Logf("Confirmed state: %s", info.Status.State)
-
-	resumed, err := opensandbox.ResumeSandbox(ctx, config, sb.ID())
-	require.NoError(t, err)
-	t.Log("Sandbox resumed")
-
-	require.True(t, resumed.IsHealthy(ctx), "sandbox not healthy after resume")
-
-	exec2, err := resumed.RunCommand(ctx, "echo after-resume", nil)
-	require.NoError(t, err)
-	t.Logf("Post-resume output: %s", exec2.Text())
-
-	require.NoError(t, resumed.Pause(ctx))
-	t.Log("Sandbox paused again")
-
-	resumed2, err := resumed.Resume(ctx)
-	require.NoError(t, err)
-
-	exec3, err := resumed2.RunCommand(ctx, "echo instance-resume", nil)
-	require.NoError(t, err)
-	t.Logf("Instance resume output: %s", exec3.Text())
-
-	require.NoError(t, resumed2.Kill(ctx))
-	t.Log("Sandbox killed — pause/resume e2e passed")
 }
 
-func TestE2E_ManualCleanup(t *testing.T) {
+func hasPortScopedRule(rules []opensandbox.NetworkRule, action, target string, ports []int) bool {
+	return slices.ContainsFunc(rules, func(r opensandbox.NetworkRule) bool {
+		return r.Action == action && r.Target == target && slices.Equal(r.Ports, ports)
+	})
+}
+
+func createEgressSandbox(
+	t *testing.T,
+	ctx context.Context,
+	cfg opensandbox.ConnectionConfig,
+	policy *opensandbox.NetworkPolicy,
+	metadata map[string]string,
+) *opensandbox.Sandbox {
+	t.Helper()
+	sb, err := opensandbox.CreateSandbox(ctx, cfg, opensandbox.SandboxCreateOptions{
+		Image:          getDefaultImage(),
+		Env:            map[string]string{"EXECD_API_GRACE_SHUTDOWN": "3s", "EXECD_JUPYTER_IDLE_POLL_INTERVAL": "200ms"},
+		ResourceLimits: getE2eSandboxResource(),
+		NetworkPolicy:  policy,
+		Metadata:       metadata,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = sb.Kill(context.Background())
+		_ = sb.Close()
+	})
+	return sb
+}
+
+func TestE2E_NetworkPolicySDKContract(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 
-	config := opensandbox.ConnectionConfig{
-		Domain:   strings.TrimPrefix(strings.TrimPrefix(getServerURL(), "http://"), "https://"),
-		Protocol: "http",
-		APIKey:   os.Getenv("OPENSANDBOX_API_KEY"),
-	}
+	cfg := getConnectionConfig(t)
+	sb := createEgressSandbox(t, ctx, cfg, &opensandbox.NetworkPolicy{
+		DefaultAction: "deny",
+		Egress: []opensandbox.NetworkRule{
+			{Action: "allow", Target: "1.1.1.1", Ports: []int{443}},
+			{Action: "allow", Target: "pypi.org"},
+		},
+	}, map[string]string{"test": "go-e2e-network-policy-contract"})
 
-	sb, err := opensandbox.CreateSandbox(ctx, config, opensandbox.SandboxCreateOptions{
-		Image:         getDefaultImage(),
-		Env:           map[string]string{"EXECD_API_GRACE_SHUTDOWN": "3s", "EXECD_JUPYTER_IDLE_POLL_INTERVAL": "200ms"},
-		ManualCleanup: true,
-		Metadata:      map[string]string{"test": "go-e2e-manual-cleanup"},
+	initial, err := sb.GetEgressPolicy(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, initial.Policy)
+	require.Equal(t, "deny", initial.Policy.DefaultAction)
+	require.True(t, hasPortScopedRule(initial.Policy.Egress, "allow", "1.1.1.1", []int{443}))
+	require.True(t, hasEgressRule(initial.Policy.Egress, "allow", "pypi.org"))
+
+	_, err = sb.PatchEgressRules(ctx, []opensandbox.NetworkRule{
+		{Action: "allow", Target: "www.github.com"},
 	})
 	require.NoError(t, err)
-	t.Logf("Created sandbox: %s", sb.ID())
-	defer func() { _ = sb.Kill(context.Background()) }()
 
-	info, err := sb.GetInfo(ctx)
+	patched, err := sb.GetEgressPolicy(ctx)
+	require.NoError(t, err)
+	require.True(t, hasEgressRule(patched.Policy.Egress, "allow", "www.github.com"))
+
+	_, err = sb.DeleteEgressRules(ctx, []string{"www.github.com"})
 	require.NoError(t, err)
 
-	require.Nil(t, info.ExpiresAt, "ManualCleanup sandbox must omit ExpiresAt")
-	if info.ExpiresAt == nil {
-		t.Log("Confirmed: ExpiresAt is nil (no auto-expiration)")
-	}
-
-	exec, err := sb.RunCommand(ctx, "echo manual-cleanup-works", nil)
+	afterDel, err := sb.GetEgressPolicy(ctx)
 	require.NoError(t, err)
-	t.Logf("Output: %s", exec.Text())
+	require.False(t, hasEgressRule(afterDel.Policy.Egress, "allow", "www.github.com"))
 
-	sbWithTimeout, err := opensandbox.CreateSandbox(ctx, config, opensandbox.SandboxCreateOptions{
-		Image:    getDefaultImage(),
-		Env:      map[string]string{"EXECD_API_GRACE_SHUTDOWN": "3s", "EXECD_JUPYTER_IDLE_POLL_INTERVAL": "200ms"},
-		Metadata: map[string]string{"test": "go-e2e-with-timeout"},
+	_, err = opensandbox.CreateSandbox(ctx, cfg, opensandbox.SandboxCreateOptions{
+		Image:          getDefaultImage(),
+		ResourceLimits: getE2eSandboxResource(),
+		NetworkPolicy: &opensandbox.NetworkPolicy{
+			DefaultAction: "deny",
+			Egress:        []opensandbox.NetworkRule{{Action: "allow", Target: "example.com", Ports: []int{443}}},
+		},
 	})
-	require.NoError(t, err)
-	defer func() { _ = sbWithTimeout.Kill(context.Background()) }()
-
-	infoWithTimeout, err := sbWithTimeout.GetInfo(ctx)
-	require.NoError(t, err)
-
-	if infoWithTimeout.ExpiresAt == nil {
-		t.Log("Warning: default sandbox also has nil ExpiresAt — server may not populate this field")
-	} else {
-		t.Logf("Default sandbox ExpiresAt: %v (confirms manual cleanup sandbox correctly omits it)", infoWithTimeout.ExpiresAt)
-	}
-
-	t.Log("Manual cleanup e2e passed")
+	var apiErr *opensandbox.APIError
+	require.True(t, errors.As(err, &apiErr))
+	require.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
 }

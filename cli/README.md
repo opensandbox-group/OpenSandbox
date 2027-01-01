@@ -13,6 +13,8 @@
 
 It uses the OpenSandbox Python SDK under the hood and is intended to be the shortest path from a terminal to a working sandbox workflow.
 
+For Fast Sandbox, `osb sandbox resume <sandbox-id> --timeout 1h` sets a new lifetime. Use `--resume-timeout` separately to limit the readiness wait.
+
 ## Install
 
 Choose one:
@@ -118,6 +120,8 @@ Basic:
 osb sandbox create --image python:3.12
 ```
 
+Set `--timeout` or `defaults.timeout` to at least 60 seconds (for example, `1m`) for automatic expiration. Use `none` for manual cleanup where supported.
+
 Private image:
 
 ```bash
@@ -158,13 +162,19 @@ Create with Credential Vault proxy enabled:
 osb sandbox create --image python:3.12 --network-policy-file network-policy.json --credential-proxy -o json
 ```
 
+Create with secured endpoint access (gateway mode; supported for on-demand Kubernetes and Fast Sandbox; not supported for Docker or `extensions.poolRef`):
+
+```bash
+osb sandbox create --image python:3.12 --secure-access -o json
+```
+
 Create from a template (golden image):
 
 ```bash
 osb sandbox create --template <template-id> --timeout 30m -o json
 ```
 
-Template mode fixes the workload shape on the server: `--image`, `--env`, `--resource`, `--entrypoint`, `--volumes-file`, and `--credential-proxy` cannot be combined with `--template`. Only `--timeout` (required), `--metadata`, `--extension`, and `--network-policy-file` may accompany it. Only templates in the `Succeeded` phase can be used. See [Manage templates](#manage-templates).
+Template mode fixes the workload shape on the server: `--image`, `--resource`, `--entrypoint`, and `--credential-proxy` cannot be combined with `--template`. Only `--timeout` (required), `--env`, `--metadata`, `--extension`, `--network-policy-file`, `--secure-access`, and `--volumes-file` (experimental `Volume.pvc` on volume-enabled Firecracker pools) may accompany it. `--env KEY=VALUE` sets runtime environment overrides for new commands and sessions; it does not restart the template entrypoint. Only templates in the `Succeeded` phase can be used. See [Manage templates](#manage-templates).
 
 Create from a snapshot:
 
@@ -178,7 +188,7 @@ To inherit the snapshot's resource limits on a backend that supports it:
 osb sandbox create --snapshot-id <snapshot-id> --inherit-snapshot-resources -o json
 ```
 
-`--image`, `--template`, and `--snapshot-id` are mutually exclusive.
+`--image`, `--template`, and `--snapshot-id` are mutually exclusive. To use `defaults.image`, omit all three options. The CLI rejects empty or whitespace-only template and snapshot IDs.
 
 Create from a request file (`-f`, like `kubectl apply -f`):
 
@@ -201,9 +211,10 @@ osb sandbox create -f sandbox-request.json -o json
 }
 ```
 
-- Exactly one of `image` (string or `{ "uri": ..., "auth": { "username": ..., "password": ... } }`), `templateId`, or `snapshotId` is required; `timeout` is integer seconds, or `null` for manual cleanup.
+- Exactly one of `image` (string or `{ "uri": ..., "auth": { "username": ..., "password": ... } }`), `templateId`, or `snapshotId` is required (unless `extensions.poolRef` selects a pool).
+- Set `timeout` to an integer of at least 60 seconds or `null` for manual cleanup. If omitted, the CLI uses `defaults.timeout` when configured.
 - Supported fields: `image`, `templateId`, `snapshotId`, `platform`, `timeout`, `resourceLimits`, `resourceRequests`, `env`, `metadata`, `extensions`, `entrypoint`, `networkPolicy`, `credentialProxy`, `secureAccess`, `volumes`, `lifecycle`.
-- `-f` cannot be combined with request-building flags; `--skip-health-check`, `--ready-timeout`, and `-o` still apply. In template mode the file may only set `timeout`, `metadata`, `extensions`, and `networkPolicy` alongside `templateId` (a finite `timeout` is required).
+- `-f` cannot be combined with request-building flags; `--skip-health-check`, `--ready-timeout`, and `-o` still apply. In template mode the file may only set `timeout`, `env`, `metadata`, `extensions`, `networkPolicy`, and `lifecycle.idlePolicy` alongside `templateId` (a finite `timeout` is required). Non-empty `env` requires `extensions["bootstrap.execd.runtime-init"] = "enable"` and has the same runtime override semantics as `--env`; an empty object is accepted without the extension.
 
 ### Manage templates
 
@@ -237,10 +248,11 @@ OCI targets must name a repository without a tag or digest. Use `overlaybd` (the
 
 ### Manage snapshots
 
-Snapshots capture a sandbox's state and can back new sandboxes.
+Snapshots capture a sandbox's state and can back new sandboxes. `--mode` defaults to `full`; `--mode rootfsOnly` keeps only the writable filesystem (fast-sandbox only), so restoring it cold-boots and re-runs the entrypoint.
 
 ```bash
 osb snapshot create <sandbox-id> --name golden -o json
+osb snapshot create <sandbox-id> --mode rootfsOnly -o json
 osb snapshot get <snapshot-id> -o json
 osb snapshot list --sandbox-id <sandbox-id> -o json
 osb snapshot delete <snapshot-id> -o json
@@ -254,8 +266,11 @@ osb sandbox list -o json
 osb sandbox list --state running --state paused
 osb sandbox get <sandbox-id> -o json
 osb sandbox metrics <sandbox-id>
+osb sandbox metrics <sandbox-id> -o raw
 osb sandbox metrics <sandbox-id> --watch -o raw
 ```
+
+With `-o raw`, a snapshot and each `--watch` sample print the same one-line CPU/memory summary. Use `-o json` for every metrics field.
 
 ### Pause a sandbox
 
@@ -280,15 +295,18 @@ Foreground streaming:
 osb command run <sandbox-id> -o raw -- sh -lc 'echo ready'
 ```
 
+Foreground `command run` and `command session run` exit with the remote command's exit code. They exit 1 when there is no usable code, for example when the command could not start, was stopped by `--timeout`, or its output stream ended early. A command killed by a signal exits 1, or 128 plus the signal number (137 for `SIGKILL`) when a shell in the sandbox reports it, as `command session run` usually does. In scripts, treat any non-zero code as a failure instead of checking for exactly 1, which earlier releases returned for every failure.
+
 Tracked background execution:
 
 ```bash
 osb command run <sandbox-id> --background -o json -- sh -c "sleep 10; echo done"
 osb command status <sandbox-id> <execution-id> -o json
 osb command logs <sandbox-id> <execution-id> -o json
+osb command wait <sandbox-id> <execution-id> --timeout 5m -o raw
 ```
 
-Background start errors or a stream ending before startup confirmation make the CLI exit non-zero without success metadata. After a successful start, use `command status` and `command logs` to check the process's eventual result.
+Background start errors or a stream ending before startup confirmation make the CLI exit non-zero without success metadata. After a successful start, use `command status` and `command logs` for one-time checks, or `command wait` to follow the combined output and return the remote exit code. Pass the last saved byte offset with `--cursor` to resume reading. A local wait timeout (exit 124) or Ctrl+C (exit 130) leaves the remote command alone.
 
 By default each payload word after `--` is quoted as a single shell token and the tokens are joined into one shell command line that the sandbox's shell runs. Shell syntax such as pipelines or redirection must therefore ride inside an explicit word (`-- sh -c 'echo hi > /tmp/x'`); an unquoted `$VAR` is expanded by your own terminal before the CLI sees it, while a quoted one reaches the sandbox shell literally. Add `--argv` to pass the arguments to the executable as a literal argv list (no shell) when values such as `$HOME`, quotes, embedded spaces, or empty strings must reach the process unchanged. `--argv` needs a sandbox image whose execd accepts argv requests:
 
@@ -310,6 +328,12 @@ osb command session delete <sandbox-id> <session-id> -o json
 
 `osb terminal` attaches your current terminal to a real PTY inside the sandbox (colors, `stty`, and resize all behave like a local shell). Exit the remote shell (or press Ctrl-D) to leave; the remote exit code becomes the command's exit code.
 
+To disconnect locally even if the sandbox freezes, press Enter then type `~.` (or type `~.` immediately after connecting). The CLI exits with status 0 and prints the retained PTY session ID. At the start of a line, type `~~` to send a literal `~`.
+
+If the sandbox stops responding, the CLI restores your local terminal and reports the retained PTY session ID.
+
+The CLI queues up to 1,024 input chunks while writes are stalled. A chunk can be a single keystroke or part of a paste. If another chunk arrives while the queue is full, the CLI disconnects with `Terminal input buffer full.`, exits with status 1, and prints the retained session ID and cleanup instructions. Unsent input is lost.
+
 ```bash
 osb terminal <sandbox-id>
 osb terminal <sandbox-id> -w /workspace
@@ -318,6 +342,8 @@ osb terminal <sandbox-id> -w /workspace
 Requires an interactive TTY, and is supported on Unix, macOS, and Linux. If the connection drops while the shell is still running, the session is kept server-side and its id is printed so it can be inspected or removed via the execd API; a clean exit tears the session down.
 
 ### Work with files
+
+To read lines 101 through 120 of a log, use `osb file cat <sandbox-id> /workspace/app.log --offset 101 --limit 20 -o raw`. The sandbox selects the lines before sending them. Omit `--offset` to start at line 1 or `--limit` to read to the end.
 
 ```bash
 osb file upload <sandbox-id> ./local.txt /workspace/local.txt -o json
@@ -343,6 +369,8 @@ Patch specific rules:
 ```bash
 osb egress patch <sandbox-id> --rule allow=pypi.org --rule deny=internal.example.com -o json
 ```
+
+Use `--rules-file rules.json` instead of `--rule` for IP/CIDR port scopes or port-only rules. See the [CLI guide](../docs/cli/index.md) for the JSON format.
 
 If you are debugging connectivity, verify behavior with an actual command:
 
@@ -423,6 +451,7 @@ The main command groups are:
 - `osb terminal`: interactive PTY terminal into a sandbox
 - `osb file`: file and directory operations
 - `osb egress`: runtime egress policy
+- `osb credential-vault`: sandbox-local Credential Vault
 - `osb diagnostics`: stable diagnostics logs and events
 - `osb config`: local CLI configuration
 - `osb skills`: bundled skills for AI tools
@@ -435,6 +464,7 @@ osb template --help
 osb snapshot --help
 osb command --help
 osb file --help
+osb credential-vault --help
 osb skills --help
 ```
 
@@ -484,6 +514,7 @@ Bundled skills:
 - `command-execution`
 - `file-operations`
 - `network-egress`
+- `credential-vault`
 - `sandbox-troubleshooting`
 
 Supported targets:
@@ -491,7 +522,7 @@ Supported targets:
 | Target | Install location |
 | --- | --- |
 | `claude` | `./.claude/skills/<name>/SKILL.md` or `~/.claude/skills/<name>/SKILL.md` |
-| `cursor` | `./.cursor/rules/` or `~/.cursor/rules/` |
+| `cursor` | `./.cursor/rules/<name>.mdc` or `~/.cursor/rules/<name>.mdc` |
 | `codex` | `./.codex/skills/<name>/SKILL.md` or `~/.codex/skills/<name>/SKILL.md` |
 | `copilot` | `./.github/copilot-instructions.md` or `~/.copilot/copilot-instructions.md` |
 | `windsurf` | `./.windsurfrules` or `~/.windsurfrules` |
@@ -506,6 +537,7 @@ osb skills show sandbox-lifecycle
 osb skills install sandbox-lifecycle --target codex --scope project
 osb skills install --all-builtins --target codex --scope global
 osb skills uninstall sandbox-troubleshooting --target claude --scope global
+osb skills uninstall --all-builtins --target codex --scope global
 ```
 
 For scripts or agents, use structured output:
@@ -513,6 +545,8 @@ For scripts or agents, use structured output:
 ```bash
 osb skills install sandbox-lifecycle --target codex --scope project -o json
 ```
+
+If a file without the osb marker already exists at a per-skill location, `install` keeps it, reports it as `unmanaged`, and exits with status 1 (`uninstall` likewise keeps it and reports it as `unmanaged`, exiting with status 0). Skills installed by an older CLI release that did not write the marker are reported the same way; inspect and back up any reported `unmanaged` files first, then run `osb skills install <skill> ... --force` only for older built-in files you have confirmed are safe to replace.
 
 ## Configuration Model
 

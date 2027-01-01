@@ -26,6 +26,7 @@ public interface IExecdHealth
     /// </summary>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>True if the service is healthy, false otherwise.</returns>
+    /// <exception cref="SandboxApiException">Thrown when execd rejects the credentials with HTTP 401 or 403.</exception>
     /// <exception cref="SandboxException">Thrown when the execd service request fails.</exception>
     Task<bool> PingAsync(CancellationToken cancellationToken = default);
 }

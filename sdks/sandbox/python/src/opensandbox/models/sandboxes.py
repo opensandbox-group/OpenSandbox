@@ -57,7 +57,9 @@ class SandboxImageAuth(BaseModel):
     """
 
     username: str = Field(description="Registry username")
-    password: str = Field(description="Registry password or access token")
+    password: str = Field(
+        description="Registry password or access token", repr=False
+    )
 
     @field_validator("username")
     @classmethod
@@ -666,6 +668,18 @@ class CredentialMutationSet(BaseModel):
     replace: list[Credential | dict[str, object]] | None = None
     delete: list[str] | None = None
 
+    @field_validator("add", "replace", mode="after")
+    @classmethod
+    def _coerce_credentials(
+        cls, v: list[Credential | dict[str, object]] | None
+    ) -> list[Credential | dict[str, object]] | None:
+        if v is None:
+            return None
+        return [
+            item if isinstance(item, Credential) else Credential.model_validate(item)
+            for item in v
+        ]
+
 
 class CredentialBindingMutationSet(BaseModel):
     """Atomic binding mutation set for Credential Vault patch."""
@@ -673,6 +687,20 @@ class CredentialBindingMutationSet(BaseModel):
     add: list[CredentialBinding | dict[str, object]] | None = None
     replace: list[CredentialBinding | dict[str, object]] | None = None
     delete: list[str] | None = None
+
+    @field_validator("add", "replace", mode="after")
+    @classmethod
+    def _coerce_bindings(
+        cls, v: list[CredentialBinding | dict[str, object]] | None
+    ) -> list[CredentialBinding | dict[str, object]] | None:
+        if v is None:
+            return None
+        return [
+            item
+            if isinstance(item, CredentialBinding)
+            else CredentialBinding.model_validate(item)
+            for item in v
+        ]
 
 
 class CredentialVaultPatchRequest(BaseModel):
@@ -683,6 +711,24 @@ class CredentialVaultPatchRequest(BaseModel):
     bindings: CredentialBindingMutationSet | dict[str, object] | None = None
 
     model_config = ConfigDict(populate_by_name=True)
+
+    @field_validator("credentials", mode="after")
+    @classmethod
+    def _coerce_credential_mutations(
+        cls, v: CredentialMutationSet | dict[str, object] | None
+    ) -> CredentialMutationSet | None:
+        if v is None or isinstance(v, CredentialMutationSet):
+            return v
+        return CredentialMutationSet.model_validate(v)
+
+    @field_validator("bindings", mode="after")
+    @classmethod
+    def _coerce_binding_mutations(
+        cls, v: CredentialBindingMutationSet | dict[str, object] | None
+    ) -> CredentialBindingMutationSet | None:
+        if v is None or isinstance(v, CredentialBindingMutationSet):
+            return v
+        return CredentialBindingMutationSet.model_validate(v)
 
 
 
@@ -800,6 +846,7 @@ class OSSFS(BaseModel):
         default=None,
         alias="accessKeySecret",
         description="OSS access key secret for inline credentials mode.",
+        repr=False,
     )
     model_config = ConfigDict(populate_by_name=True)
 
@@ -1074,6 +1121,10 @@ class SandboxRenewResponse(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
 
+def _is_api_key_header(name: str) -> bool:
+    return name.lower() == "open-sandbox-api-key"
+
+
 class SandboxEndpoint(BaseModel):
     """
     Connection endpoint information for a sandbox.
@@ -1103,14 +1154,30 @@ class SandboxEndpoint(BaseModel):
         The API key is attached only when the client declared server-proxy
         mode (``ConnectionConfig.use_server_proxy``): such requests pass the
         server's auth gate. In direct mode execd performs no auth and the
-        key must never travel into the untrusted sandbox.
+        key must never travel into the untrusted sandbox, so a key supplied
+        through ``headers`` or by the endpoint is removed as well. In
+        server-proxy mode such a key is kept ahead of the configured one.
         """
         headers = {
             "User-Agent": connection_config.user_agent,
             **connection_config.headers,
             **self.headers,
         }
-        if connection_config.use_server_proxy:
+        # Header names are case-insensitive but dict keys are not, so the key
+        # may be present under more than one spelling.
+        endpoint_key = next(
+            (name for name in self.headers if _is_api_key_header(name)), None
+        )
+        supplied = [name for name in headers if _is_api_key_header(name)]
+        if not connection_config.use_server_proxy:
+            for name in supplied:
+                del headers[name]
+        elif endpoint_key is not None:
+            # An endpoint-scoped key replaces a connection-level one.
+            for name in supplied:
+                if name != endpoint_key:
+                    del headers[name]
+        elif not supplied:
             api_key = connection_config.get_api_key()
             if api_key:
                 headers["OPEN-SANDBOX-API-KEY"] = api_key
@@ -1265,6 +1332,15 @@ class SandboxMetrics(BaseModel):
     workload_cpu_throttled_usec: int | None = Field(
         default=None, description="Workload throttled time in microseconds since the allocation baseline"
     )
+    cpu_some_pressure_avg10: float | None = Field(
+        default=None, description="Sandbox CPU some pressure avg10 percentage"
+    )
+    mem_full_pressure_avg10: float | None = Field(
+        default=None, description="Sandbox memory full pressure avg10 percentage"
+    )
+    io_full_pressure_avg10: float | None = Field(
+        default=None, description="Sandbox I/O full pressure avg10 percentage"
+    )
 
     model_config = ConfigDict(populate_by_name=True)
 
@@ -1281,6 +1357,7 @@ class SandboxState:
         RUNNING (str): Sandbox is running and ready to accept requests.
         PAUSING (str): Sandbox is in the process of pausing.
         PAUSED (str): Sandbox has been paused while retaining its state.
+        RESUMING (str): Sandbox is being restored after a pause.
         STOPPING (str): Sandbox is being terminated.
         TERMINATED (str): Sandbox has been successfully terminated.
         FAILED (str): Sandbox encountered a critical error.
@@ -1290,16 +1367,18 @@ class SandboxState:
         - Pending -> Running: After creation completes.
         - Running -> Pausing: When pause is requested.
         - Pausing -> Paused: After pause operation completes.
-        - Paused -> Running: When resume is requested.
+        - Paused -> Resuming: When resume is requested.
+        - Resuming -> Running: When resume completes.
         - Running/Paused -> Stopping: When kill is requested or TTL expires.
         - Stopping -> Terminated: After kill/timeout operation completes.
-        - Pending/Running/Paused -> Failed: On critical error.
+        - Pending/Running/Paused/Resuming -> Failed: On critical error.
     """
 
     PENDING = "Pending"
     RUNNING = "Running"
     PAUSING = "Pausing"
     PAUSED = "Paused"
+    RESUMING = "Resuming"
     STOPPING = "Stopping"
     TERMINATED = "Terminated"
     FAILED = "Failed"

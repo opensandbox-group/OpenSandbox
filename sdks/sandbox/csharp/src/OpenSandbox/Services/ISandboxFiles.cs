@@ -208,6 +208,18 @@ public interface IDownloadSandboxFiles : ISandboxFiles
         CancellationToken cancellationToken = default);
 }
 
+/// <summary>Optional filesystem capability for watching a directory for changes.</summary>
+public interface IWatchSandboxFiles : ISandboxFiles
+{
+    /// <summary>
+    /// Watches a directory for changes. See <see cref="SandboxFilesExtensions.WatchAsync"/>.
+    /// </summary>
+    IAsyncEnumerable<FilesystemEvent> WatchAsync(
+        string path,
+        WatchOptions? options = null,
+        CancellationToken cancellationToken = default);
+}
+
 /// <summary>Filesystem capability for explicit execution identities.</summary>
 public interface IIdentitySandboxFiles : ISandboxFiles
 {

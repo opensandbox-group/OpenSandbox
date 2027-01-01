@@ -25,8 +25,17 @@ from opensandbox_server.services.constants import (
     SANDBOX_HTTP_PORT_LABEL,
 )
 from opensandbox_server.services.docker import DockerSandboxService
+from opensandbox_server.services.docker.metadata import DockerMetadataStore
 from opensandbox_server.services.docker.networking import EGRESS_SIDECAR_LABEL
 from opensandbox_server.config import AppConfig, RuntimeConfig, DockerConfig, ServerConfig
+
+
+@pytest.fixture(autouse=True)
+def _isolate_docker_metadata_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(
+        "opensandbox_server.services.docker.docker_service.DockerMetadataStore",
+        lambda root=None: DockerMetadataStore(root=root or (tmp_path / "metadata")),
+    )
 
 @pytest.fixture
 def mock_docker_service():
@@ -627,6 +636,29 @@ def test_get_endpoint_for_the_proxy_judges_the_egress_api_by_the_sidecar(
 
 
 @pytest.mark.parametrize(("network_mode", "kwargs"), _PROXY_LOOKUPS)
+def test_get_endpoint_for_the_proxy_rejects_the_egress_api_of_an_exited_sandbox(
+    mock_docker_service, network_mode, kwargs
+):
+    # The sidecar outlives an exited sandbox container, but the egress API is
+    # reached through execd's /proxy route inside that container.
+    from fastapi import HTTPException
+
+    service, mock_client = mock_docker_service
+    _use_network_mode(service, network_mode)
+    _serve_containers(
+        mock_client,
+        _container(paused=False, running=False, labels=_EGRESS_LABELS),
+        sidecar=_container(paused=False),
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        service.get_endpoint("sbx-123", 18080, **kwargs)
+
+    assert exc_info.value.status_code == 409
+    assert exc_info.value.detail["code"] == "DOCKER::SANDBOX_NOT_RUNNING"
+
+
+@pytest.mark.parametrize(("network_mode", "kwargs"), _PROXY_LOOKUPS)
 def test_get_endpoint_for_the_proxy_rejects_the_egress_api_of_a_paused_sidecar(
     mock_docker_service, network_mode, kwargs
 ):
@@ -694,5 +726,5 @@ def test_spec_declares_409_on_every_egress_api_operation():
         if method in {"get", "put", "post", "patch", "delete"}
     }
 
-    assert len(operations) == 12
+    assert len(operations) == 11
     assert [name for name, operation in operations.items() if "409" not in operation["responses"]] == []

@@ -18,8 +18,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -27,7 +27,6 @@ import (
 	slogger "github.com/alibaba/opensandbox/internal/logger"
 	"github.com/alibaba/opensandbox/internal/version"
 	"github.com/redis/go-redis/v9"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/rest"
 	"knative.dev/pkg/signals"
 
@@ -43,6 +42,8 @@ import (
 	"github.com/alibaba/opensandbox/ingress/pkg/telemetry"
 	"github.com/alibaba/opensandbox/ingress/pkg/wake"
 )
+
+const ingressReadHeaderTimeout = 30 * time.Second
 
 func validateFastPathRouting(endpoint, namespace, mode, keys string) error {
 	if strings.TrimSpace(endpoint) == "" {
@@ -70,21 +71,48 @@ func validateHTTPConnectionPool(maxIdleConns, maxIdleConnsPerHost int, idleConnT
 	return nil
 }
 
+func validateShutdownTimeout(shutdownTimeout time.Duration) error {
+	if shutdownTimeout <= 0 {
+		return errors.New("--shutdown-timeout must be positive")
+	}
+	return nil
+}
+
 func main() {
 	version.EchoVersion("OpenSandbox Ingress")
-
 	flag.InitFlags()
+
+	logger, err := initLogger(flag.LogLevel)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Failed to initialize logger: %v\n", err)
+		os.Exit(1)
+	}
+	if err := run(logger); err != nil {
+		logger.Errorf("%v", err)
+		_ = logger.Sync()
+		os.Exit(1)
+	}
+	_ = logger.Sync()
+}
+
+func run(logger slogger.Logger) error {
 	if err := validateHTTPConnectionPool(flag.HTTPMaxIdleConns, flag.HTTPMaxIdleConnsPerHost, flag.HTTPIdleConnTimeout); err != nil {
-		log.Fatal(err)
+		return err
+	}
+	if err := validateShutdownTimeout(flag.ShutdownTimeout); err != nil {
+		return err
 	}
 
-	ctx := signals.NewContext()
-	ctx = withLogger(ctx, flag.LogLevel)
+	sigCtx := signals.NewContext()
+	ctx, cancelBackground := context.WithCancel(context.Background())
+	defer cancelBackground()
+	stopStartupSignalBridge := bridgeSignalDuringStartup(sigCtx, cancelBackground)
+	defer stopStartupSignalBridge()
 	providerType := sandbox.ProviderType(flag.ProviderType)
 
 	otelShutdown, otelErr := telemetry.Init(ctx)
 	if otelErr != nil {
-		log.Printf("OpenTelemetry metrics disabled (continuing without OTLP): %v", otelErr)
+		logger.Warnf("OpenTelemetry metrics disabled (continuing without OTLP): %v", otelErr)
 		otelShutdown = nil
 	}
 	if otelShutdown != nil {
@@ -95,81 +123,33 @@ func main() {
 		}()
 	}
 
-	var secure *signature.Verifier
-	var scopeVerifier *routescope.Verifier
-	fastPathEnabled := strings.TrimSpace(flag.FastPathEndpoint) != ""
-	if keyStr := strings.TrimSpace(flag.SecureAccessKeys); keyStr != "" {
-		keys, parseErr := signature.ParseKeys(keyStr)
-		if parseErr != nil {
-			log.Panicf("parse secure-access-keys: %v", parseErr)
-		}
-		secure = &signature.Verifier{Keys: keys}
-		if fastPathEnabled {
-			scopeVerifier = &routescope.Verifier{Keys: keys}
-		}
-	}
-	if err := validateFastPathRouting(flag.FastPathEndpoint, flag.FastSandboxNamespace, flag.Mode, flag.SecureAccessKeys); err != nil {
-		log.Panic(err)
+	secure, scopeVerifier, fastPathEnabled, err := buildRouteVerifiers()
+	if err != nil {
+		return err
 	}
 
 	var kubeConfig *rest.Config
-	var err error
 	if providerType != sandbox.ProviderTypeFastSandbox || flag.WakeEnabled || flag.FastPathAuthEnabled {
 		kubeConfig, err = flag.ClientConfig.GetRESTConfig()
 		if err != nil {
-			log.Panicf("Error loading Kubernetes client config: %v", err)
+			return fmt.Errorf("Error loading Kubernetes client config: %w", err)
 		}
-	}
-	fastPathAuth := sandbox.FastPathAuthConfig{
-		Disabled:   !flag.FastPathAuthEnabled,
-		Kubernetes: kubeConfig,
-		CAFile:     flag.FastPathTLSCAFile,
-		ServerName: flag.FastPathTLSServerName,
 	}
 
-	var sandboxProvider sandbox.Provider
-	var fsbProvider *sandbox.FastSandboxProvider
-	if providerType != sandbox.ProviderTypeFastSandbox {
-		cfg := rest.CopyConfig(kubeConfig)
-		cfg.ContentType = runtime.ContentTypeProtobuf
-		cfg.UserAgent = "opensandbox-ingress/" + version.GitCommit
-		providerFactory := sandbox.NewProviderFactory(cfg, time.Second*30)
-		sandboxProvider, err = providerFactory.CreateProvider(providerType)
-	}
-	if err == nil && (providerType == sandbox.ProviderTypeFastSandbox || fastPathEnabled) {
-		fsbProvider, err = sandbox.NewFastSandboxProvider(
-			flag.FastPathEndpoint,
-			time.Duration(flag.FastPathWaitTimeoutMillis)*time.Millisecond,
-			flag.FastPathAccessMode,
-			fastPathAuth,
-		)
-		if sandboxProvider == nil {
-			sandboxProvider = fsbProvider
-		} else if err == nil {
-			sandboxProvider = sandbox.NewCompositeProvider(sandboxProvider, fsbProvider)
-		}
-	}
+	sandboxProvider, fsbProvider, err := buildSandboxProvider(kubeConfig, providerType, fastPathEnabled)
 	if err != nil {
-		log.Panicf("Failed to create sandbox provider: %v", err)
+		return fmt.Errorf("Failed to create sandbox provider: %w", err)
 	}
-
 	if err := sandboxProvider.Start(ctx); err != nil {
-		log.Panicf("Failed to start sandbox provider: %v", err)
+		return fmt.Errorf("Failed to start sandbox provider: %w", err)
 	}
 
-	var renewPublisher renewintent.Publisher
-	if flag.RenewIntentEnabled {
-		redisClient, err := newRedisClient(flag.RenewIntentRedisDSN)
-		if err != nil {
-			log.Panicf("Failed to create Redis client for renew-intent: %v", err)
-		}
-		renewPublisher = renewintent.NewRedisPublisher(ctx, redisClient, renewintent.RedisPublisherConfig{
-			QueueKey:    flag.RenewIntentQueueKey,
-			QueueMaxLen: flag.RenewIntentQueueMaxLen,
-			MinInterval: time.Duration(flag.RenewIntentMinIntervalSec) * time.Second,
-			Logger:      proxy.Logger,
-		})
+	renewPublisher, renewCleanup, err := newRenewPublisher(ctx)
+	if err != nil {
+		return err
 	}
+	defer renewCleanup()
+	defer cancelBackground()
 
 	connectObserver, networkReadiness, err := newNetworkReadiness(connectivity.TrackerConfig{
 		Window:                   flag.NetworkReadinessShadowWindow,
@@ -184,21 +164,32 @@ func main() {
 		proxy.WithHTTPConnectionPool(flag.HTTPMaxIdleConns, flag.HTTPMaxIdleConnsPerHost, flag.HTTPIdleConnTimeout),
 	}
 	if err != nil {
-		log.Printf("network readiness shadow assessment disabled (invalid configuration): %v", err)
+		logger.Warnf("network readiness shadow assessment disabled (invalid configuration): %v", err)
 	} else {
 		proxyOptions = append(proxyOptions, proxy.WithConnectObserver(connectObserver))
 	}
-	activityRecorder, activityOptions := newActivityRecorder(ctx)
+
+	activityRecorder, activityCleanup, activityOptions, err := newActivityRecorder(ctx)
+	if err != nil {
+		return err
+	}
+	defer activityCleanup()
+	// Cancel ctx before deferred cleanups wait on background workers or close Redis/OTel.
+	defer cancelBackground()
 	proxyOptions = append(proxyOptions, activityOptions...)
-	proxyOptions = append(proxyOptions, newWakeOption(ctx, fsbProvider, activityRecorder, kubeConfig)...)
+
+	wakeOptions, err := newWakeOption(ctx, logger, fsbProvider, activityRecorder, kubeConfig)
+	if err != nil {
+		return err
+	}
+	proxyOptions = append(proxyOptions, wakeOptions...)
 	if flag.WakeEnabled && !flag.ActivityEnabled {
-		log.Printf("--wake-enabled without --activity-enabled: completed resumes are not recorded as activity, " +
+		logger.Warnf("--wake-enabled without --activity-enabled: completed resumes are not recorded as activity, " +
 			"so the server-side idle sweeper will re-pause freshly resumed sandboxes after the idle threshold; " +
 			"enable activity recording for a stable wake loop")
 	}
 
 	reverseProxy := proxy.NewProxy(
-		ctx,
 		sandboxProvider,
 		proxy.Mode(flag.Mode),
 		renewPublisher,
@@ -208,9 +199,100 @@ func main() {
 	)
 	handler := newIngressHandler(reverseProxy, networkReadiness)
 
-	if err := newIngressServer(fmt.Sprintf(":%v", flag.Port), handler, flag.H2CEnabled).ListenAndServe(); err != nil {
-		log.Panicf("Error starting http server: %v", err)
+	server := newIngressServer(fmt.Sprintf(":%v", flag.Port), handler, flag.H2CEnabled)
+	stopStartupSignalBridge()
+	if ctx.Err() != nil {
+		return fmt.Errorf("startup interrupted: %w", ctx.Err())
 	}
+	serveErr := runIngressServer(sigCtx, server, flag.ShutdownTimeout, reverseProxy.Shutdown)
+	// Stop background workers before deferred Redis and OTel shutdowns run.
+	cancelBackground()
+	if serveErr != nil {
+		return fmt.Errorf("Error starting http server: %w", serveErr)
+	}
+	return nil
+}
+
+// bridgeSignalDuringStartup forwards sigCtx cancellation to cancelBackground
+// during initialization, then hands signal handling over to runIngressServer
+// once disarmed so active HTTP requests drain before background workers stop.
+func bridgeSignalDuringStartup(sigCtx context.Context, cancelBackground context.CancelFunc) func() {
+	startupDone := make(chan struct{})
+	bridgeExited := make(chan struct{})
+	var once sync.Once
+	go func() {
+		defer close(bridgeExited)
+		select {
+		case <-sigCtx.Done():
+			cancelBackground()
+		case <-startupDone:
+		}
+	}()
+	return func() {
+		once.Do(func() {
+			close(startupDone)
+			<-bridgeExited
+		})
+	}
+}
+
+func buildRouteVerifiers() (*signature.Verifier, *routescope.Verifier, bool, error) {
+	var secure *signature.Verifier
+	var scopeVerifier *routescope.Verifier
+	fastPathEnabled := strings.TrimSpace(flag.FastPathEndpoint) != ""
+	if keyStr := strings.TrimSpace(flag.SecureAccessKeys); keyStr != "" {
+		keys, err := signature.ParseKeys(keyStr)
+		if err != nil {
+			return nil, nil, false, fmt.Errorf("parse secure-access-keys: %w", err)
+		}
+		secure = &signature.Verifier{Keys: keys}
+		if fastPathEnabled {
+			scopeVerifier = &routescope.Verifier{Keys: keys}
+		}
+	}
+	if err := validateFastPathRouting(flag.FastPathEndpoint, flag.FastSandboxNamespace, flag.Mode, flag.SecureAccessKeys); err != nil {
+		return nil, nil, false, err
+	}
+	return secure, scopeVerifier, fastPathEnabled, nil
+}
+
+func buildSandboxProvider(kubeConfig *rest.Config, providerType sandbox.ProviderType, fastPathEnabled bool) (sandbox.Provider, *sandbox.FastSandboxProvider, error) {
+	fastPathAuth := sandbox.FastPathAuthConfig{
+		Disabled:   !flag.FastPathAuthEnabled,
+		Kubernetes: kubeConfig,
+		CAFile:     flag.FastPathTLSCAFile,
+		ServerName: flag.FastPathTLSServerName,
+	}
+
+	var sandboxProvider sandbox.Provider
+	var fsbProvider *sandbox.FastSandboxProvider
+	var err error
+	if providerType != sandbox.ProviderTypeFastSandbox {
+		cfg := rest.CopyConfig(kubeConfig)
+		cfg.UserAgent = "opensandbox-ingress/" + version.GitCommit
+		providerFactory := sandbox.NewProviderFactory(cfg, 30*time.Second)
+		sandboxProvider, err = providerFactory.CreateProvider(providerType)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	if providerType == sandbox.ProviderTypeFastSandbox || fastPathEnabled {
+		fsbProvider, err = sandbox.NewFastSandboxProvider(
+			flag.FastPathEndpoint,
+			time.Duration(flag.FastPathWaitTimeoutMillis)*time.Millisecond,
+			flag.FastPathAccessMode,
+			fastPathAuth,
+		)
+		if err != nil {
+			return nil, nil, err
+		}
+		if sandboxProvider == nil {
+			sandboxProvider = fsbProvider
+		} else {
+			sandboxProvider = sandbox.NewCompositeProvider(sandboxProvider, fsbProvider)
+		}
+	}
+	return sandboxProvider, fsbProvider, nil
 }
 
 // newIngressServer serves cleartext HTTP/1.1 (including WebSocket upgrades)
@@ -220,7 +302,49 @@ func newIngressServer(addr string, handler http.Handler, h2c bool) *http.Server 
 	protocols := new(http.Protocols)
 	protocols.SetHTTP1(true)
 	protocols.SetUnencryptedHTTP2(h2c)
-	return &http.Server{Addr: addr, Handler: handler, Protocols: protocols}
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		Protocols:         protocols,
+		ReadHeaderTimeout: ingressReadHeaderTimeout,
+	}
+}
+
+func runIngressServer(sigCtx context.Context, server *http.Server, shutdownTimeout time.Duration, onShutdown func(context.Context) error) error {
+	serveDone := make(chan struct{})
+	shutdownDone := make(chan error, 1)
+	go func() {
+		select {
+		case <-sigCtx.Done():
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+			defer cancel()
+			var wg sync.WaitGroup
+			var httpErr, extraErr error
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				httpErr = server.Shutdown(shutdownCtx)
+			}()
+			if onShutdown != nil {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					extraErr = onShutdown(shutdownCtx)
+				}()
+			}
+			wg.Wait()
+			shutdownDone <- errors.Join(httpErr, extraErr)
+		case <-serveDone:
+			close(shutdownDone)
+		}
+	}()
+	err := server.ListenAndServe()
+	close(serveDone)
+	shutdownErr := <-shutdownDone
+	if errors.Is(err, http.ErrServerClosed) {
+		return shutdownErr
+	}
+	return err
 }
 
 func newRedisClient(dsn string) (*redis.Client, error) {
@@ -231,13 +355,33 @@ func newRedisClient(dsn string) (*redis.Client, error) {
 	return redis.NewClient(options), nil
 }
 
-func newActivityRecorder(ctx context.Context) (activity.Recorder, []proxy.Option) {
+func newRenewPublisher(ctx context.Context) (renewintent.Publisher, func(), error) {
+	if !flag.RenewIntentEnabled {
+		return nil, func() {}, nil
+	}
+	redisClient, err := newRedisClient(flag.RenewIntentRedisDSN)
+	if err != nil {
+		return nil, nil, fmt.Errorf("Failed to create Redis client for renew-intent: %w", err)
+	}
+	publisher := renewintent.NewRedisPublisher(ctx, redisClient, renewintent.RedisPublisherConfig{
+		QueueKey:    flag.RenewIntentQueueKey,
+		QueueMaxLen: flag.RenewIntentQueueMaxLen,
+		MinInterval: time.Duration(flag.RenewIntentMinIntervalSec) * time.Second,
+		Logger:      proxy.Logger,
+	})
+	return publisher, func() {
+		publisher.Wait()
+		_ = redisClient.Close()
+	}, nil
+}
+
+func newActivityRecorder(ctx context.Context) (activity.Recorder, func(), []proxy.Option, error) {
 	if !flag.ActivityEnabled {
-		return activity.Noop{}, nil
+		return activity.Noop{}, func() {}, nil, nil
 	}
 	activityClient, err := newRedisClient(flag.ActivityRedisDSN)
 	if err != nil {
-		log.Panicf("Failed to create Redis client for activity: %v", err)
+		return nil, nil, nil, fmt.Errorf("Failed to create Redis client for activity: %w", err)
 	}
 	recorder, err := activity.NewRedisRecorder(ctx, activityClient, activity.RedisConfig{
 		TTL:         time.Duration(flag.ActivityTTLSeconds) * time.Second,
@@ -245,21 +389,25 @@ func newActivityRecorder(ctx context.Context) (activity.Recorder, []proxy.Option
 		Logger:      proxy.Logger,
 	})
 	if err != nil {
-		log.Panicf("Invalid activity configuration: %v", err)
+		_ = activityClient.Close()
+		return nil, nil, nil, fmt.Errorf("Invalid activity configuration: %w", err)
 	}
-	return recorder, []proxy.Option{proxy.WithActivityRecorder(recorder)}
+	return recorder, func() {
+		recorder.Wait()
+		_ = activityClient.Close()
+	}, []proxy.Option{proxy.WithActivityRecorder(recorder)}, nil
 }
 
-func newWakeOption(ctx context.Context, fsbProvider *sandbox.FastSandboxProvider, activityWriter wake.ActivityWriter, kubeConfig *rest.Config) []proxy.Option {
+func newWakeOption(ctx context.Context, logger slogger.Logger, fsbProvider *sandbox.FastSandboxProvider, activityWriter wake.ActivityWriter, kubeConfig *rest.Config) ([]proxy.Option, error) {
 	if !flag.WakeEnabled {
-		return nil
+		return nil, nil
 	}
 	if fsbProvider == nil {
-		log.Panic("Wake-on-access requires a Fast Sandbox provider (set --provider-type=fast-sandbox or --fastpath-endpoint)")
+		return nil, errors.New("Wake-on-access requires a Fast Sandbox provider (set --provider-type=fast-sandbox or --fastpath-endpoint)")
 	}
 	policySource, err := idlepolicy.NewCRPolicySourceForConfig(ctx, kubeConfig)
 	if err != nil {
-		log.Panicf("Wake-on-access requires Kubernetes API access to read sandbox idle policies: %v", err)
+		return nil, fmt.Errorf("Wake-on-access requires Kubernetes API access to read sandbox idle policies: %w", err)
 	}
 	waker, err := wake.NewWaker(wake.Config{
 		ParkBudget:        flag.WakeParkBudget,
@@ -271,13 +419,13 @@ func newWakeOption(ctx context.Context, fsbProvider *sandbox.FastSandboxProvider
 		RetryJitter:       flag.WakeRetryJitter,
 	}, fsbProvider, activityWriter, policySource)
 	if err != nil {
-		log.Panicf("Failed to create waker: %v", err)
+		return nil, fmt.Errorf("Failed to create waker: %w", err)
 	}
 	if flag.WakeParkBudget <= time.Duration(flag.FastPathWaitTimeoutMillis)*time.Millisecond {
-		log.Printf("wake-park-budget (%v) should exceed the FastPath wait timeout (%v) plus one GetSandbox RPC so at least one probe fits inside the budget",
+		logger.Warnf("wake-park-budget (%v) should exceed the FastPath wait timeout (%v) plus one GetSandbox RPC so at least one probe fits inside the budget",
 			flag.WakeParkBudget, time.Duration(flag.FastPathWaitTimeoutMillis)*time.Millisecond)
 	}
-	return []proxy.Option{proxy.WithWaker(waker)}
+	return []proxy.Option{proxy.WithWaker(waker)}, nil
 }
 
 func newNetworkReadiness(config connectivity.TrackerConfig) (connectivity.Observer, http.Handler, error) {
@@ -338,8 +486,14 @@ func newIngressHandler(reverseProxy, networkReadiness http.Handler) http.Handler
 	})
 }
 
-func withLogger(ctx context.Context, logLevel string) context.Context {
-	logger := slogger.MustNew(slogger.Config{Level: logLevel}).Named("opensandbox.ingress")
+func initLogger(logLevel string) (slogger.Logger, error) {
+	base, err := slogger.New(slogger.Config{Level: logLevel})
+	if err != nil {
+		return nil, err
+	}
+	logger := base.Named("opensandbox.ingress")
+	sandbox.Logger = logger
 	wake.Logger = logger
-	return proxy.WithLogger(ctx, logger)
+	proxy.SetLogger(logger)
+	return logger, nil
 }

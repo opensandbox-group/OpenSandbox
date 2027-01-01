@@ -98,7 +98,7 @@ func startH2CIngress(t *testing.T) string {
 	Logger = slogger.MustNew(slogger.Config{Level: "debug"})
 	t.Cleanup(func() { Logger = previousLogger })
 	provider := &mockProvider{endpoints: map[string]string{grpcTestSandbox: "127.0.0.1"}}
-	server := httptest.NewUnstartedServer(NewProxy(context.Background(), provider, ModeHeader, nil, nil, nil))
+	server := httptest.NewUnstartedServer(NewProxy(provider, ModeHeader, nil, nil, nil))
 	server.Config.Protocols = new(http.Protocols)
 	server.Config.Protocols.SetHTTP1(true)
 	server.Config.Protocols.SetUnencryptedHTTP2(true)
@@ -419,7 +419,7 @@ func TestNewProxyHandlesReplacedDefaultTransport(t *testing.T) {
 	http.DefaultTransport = roundTripFunc(func(*http.Request) (*http.Response, error) { return nil, nil })
 	t.Cleanup(func() { http.DefaultTransport = previous })
 
-	proxy := NewProxy(context.Background(), &mockProvider{endpoints: map[string]string{grpcTestSandbox: "127.0.0.1"}}, ModeHeader, nil, nil, nil)
+	proxy := NewProxy(&mockProvider{endpoints: map[string]string{grpcTestSandbox: "127.0.0.1"}}, ModeHeader, nil, nil, nil)
 	if proxy.grpcTransport != nil {
 		t.Fatalf("grpcTransport = %T, want nil fallback for non-standard default transport", proxy.grpcTransport)
 	}

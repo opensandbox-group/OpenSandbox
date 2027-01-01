@@ -24,7 +24,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Awaitable, Optional, cast
 
 from opensandbox_server.integrations.idle_pause.constants import (
     ACTIVITY_KEY_PREFIX,
@@ -75,7 +75,7 @@ class ActivityRegistry:
 
     async def ping(self) -> None:
         """Raise when Redis is unreachable (the sweep skips entirely)."""
-        await self._client.ping()
+        await cast(Awaitable[bool], self._client.ping())
 
     async def record(
         self, sandbox_id: str, *, now_ms: Optional[int] = None

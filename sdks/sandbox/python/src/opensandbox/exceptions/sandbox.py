@@ -41,6 +41,8 @@ class SandboxError:
     CONNECTION = "CONNECTION"
     RATE_LIMIT = "RATE_LIMIT"
     WAKE_TIMEOUT = "WAKE_TIMEOUT"
+    FILESYSTEM_WATCH_FAILED = "FILESYSTEM_WATCH_FAILED"
+    FILESYSTEM_WATCH_INTERRUPTED = "FILESYSTEM_WATCH_INTERRUPTED"
 
     def __init__(self, code: str, message: str | None = None) -> None:
         self.code = code
@@ -174,11 +176,12 @@ class SandboxWakeTimeoutException(SandboxApiException):
         error: SandboxError | None = None,
         request_id: str | None = None,
         response_body: bytes | None = None,
+        status_code: int = 503,
     ) -> None:
         super().__init__(
             message,
             cause,
-            status_code=503,
+            status_code=status_code,
             error=error or SandboxError(SandboxError.WAKE_TIMEOUT, message),
             request_id=request_id,
             response_body=response_body,

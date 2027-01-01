@@ -142,7 +142,7 @@ func renderPreflightSummary(w io.Writer, res *provisioner.PreflightResult) {
 		if n.CPUIdentity != "" {
 			cpuIdentities[n.CPUIdentity] = struct{}{}
 		}
-		fmt.Fprintf(w, "    - %s (cpu=%s mem=%s kernel=%s): kvm=%t ublk=%t fs=%s reflink=%t spill=%t cpu_id=%s\n",
+		fmt.Fprintf(w, "    - %s (cpu=%s mem=%s kernel=%s): kvm=%t ublk=%t fs=%s reflink=%t spill=%t pids_max=%s cpu_id=%s\n",
 			n.Name,
 			emptyDash(n.CPUCapacity),
 			emptyDash(n.MemoryCapacity),
@@ -152,6 +152,7 @@ func renderPreflightSummary(w io.Writer, res *provisioner.PreflightResult) {
 			emptyDash(n.StateRootFS),
 			n.ReflinkSupported,
 			n.SpillDirAvailable,
+			emptyDash(n.PodPidsMax),
 			emptyDash(n.CPUIdentity),
 		)
 	}
@@ -181,7 +182,11 @@ func renderLeakAuditSummary(w io.Writer, audit *report.LeakAudit) {
 		status = "FAILED"
 	}
 	fmt.Fprintf(w, "Leak audit: %s\n", status)
-	fmt.Fprintf(w, "  Host OOM kills: %d | Pod cgroup OOM kills: %d\n", audit.HostOOMKills, audit.PodCgroupOOMKills)
+	if audit.ExpectedSandboxOOMKills > 0 {
+		fmt.Fprintf(w, "  Host OOM kills: %d (expected isolated sandbox OOMs: %d) | Pod cgroup OOM kills: %d\n", audit.HostOOMKills, audit.ExpectedSandboxOOMKills, audit.PodCgroupOOMKills)
+	} else {
+		fmt.Fprintf(w, "  Host OOM kills: %d | Pod cgroup OOM kills: %d\n", audit.HostOOMKills, audit.PodCgroupOOMKills)
+	}
 	fmt.Fprintf(w, "  Residual CRs (Sandbox / Snapshot): %d / %d\n", audit.ResidualSandboxCRs, audit.ResidualSnapshotCRs)
 	if audit.CRConvergenceSeconds > 0 {
 		fmt.Fprintf(w, "  CR cleanup convergence: %.2fs\n", audit.CRConvergenceSeconds)

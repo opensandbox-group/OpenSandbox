@@ -250,6 +250,35 @@ def create(request):
     return run
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
+@pytest.mark.parametrize("template", [False, True], ids=["image", "template"])
+@pytest.mark.parametrize("skip_health_check", [False, True])
+@pytest.mark.parametrize("seconds", [0, -1])
+async def test_invalid_ready_timeout_sends_no_create_request(
+    sync: bool, template: bool, skip_health_check: bool, seconds: int
+) -> None:
+    calls: list[str] = []
+    config = ConnectionConfigSync if sync else ConnectionConfig
+    sandbox = SandboxSync if sync else Sandbox
+    launch = sandbox.create_from_template if template else sandbox.create
+    source = "tpl-test" if template else "python:3.11"
+    options = {
+        "connection_config": config(
+            transport=httpx.MockTransport(responder(calls)), disable_metrics=True
+        ),
+        "timeout": timedelta(minutes=10),
+        "ready_timeout": timedelta(seconds=seconds),
+        "skip_health_check": skip_health_check,
+    }
+    with pytest.raises(InvalidArgumentException, match="Ready timeout"):
+        if sync:
+            launch(source, **options)
+        else:
+            await launch(source, **options)
+    assert calls == []
+
+
 @pytest.mark.parametrize(
     "code,status", [("SANDBOX_NOT_FOUND", 404), (CODE, 401), (CODE, 403)]
 )
@@ -462,3 +491,44 @@ async def test_async_create_sibling_cancellation_preserves_original_error():
     # The sibling was genuinely mid-retry when the failure surfaced.
     assert endpoint_calls(calls, 18080)
     assert calls.count("/v1/sandboxes/sbx-created") == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owned", [True, False], ids=["sdk-owned", "caller-owned"])
+async def test_cancelled_create_rollback_releases_only_owned_transport(monkeypatch, owned):
+    rollback_started = asyncio.Event()
+
+    class TrackingTransport(httpx.MockTransport):
+        close_calls = 0
+
+        async def aclose(self):
+            self.close_calls += 1
+            await super().aclose()
+
+    async def respond(request):
+        if request.method == "POST" and request.url.path == "/v1/sandboxes":
+            return httpx.Response(202, json=CREATE_RESPONSE)
+        if request.method == "GET" and "/endpoints/" in request.url.path:
+            return httpx.Response(400, json={"code": "TEST", "message": "endpoint unavailable"})
+        if request.method == "DELETE" and request.url.path == "/v1/sandboxes/sbx-created":
+            rollback_started.set()
+            await asyncio.Future()
+        raise AssertionError(f"Unexpected request: {request.method} {request.url.path}")
+
+    transport = TrackingTransport(respond)
+    if owned:
+        monkeypatch.setattr(ConnectionConfig, "new_owned_transport", lambda _self, **_kwargs: transport)
+    config = ConnectionConfig(transport=None if owned else transport, disable_metrics=True)
+    task = asyncio.create_task(Sandbox.create("python:3.11", connection_config=config))
+    try:
+        await asyncio.wait_for(rollback_started.wait(), timeout=2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert transport.close_calls == int(owned)
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        if not transport.close_calls:
+            await transport.aclose()

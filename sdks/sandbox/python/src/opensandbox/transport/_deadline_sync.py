@@ -16,7 +16,9 @@
 import socket
 import ssl
 import time
+from collections.abc import Iterator
 from concurrent.futures import Future, TimeoutError
+from contextlib import ExitStack, contextmanager
 from threading import Thread
 from typing import Any
 
@@ -129,6 +131,34 @@ _CORE_ERRORS = {
 }
 
 
+@contextmanager
+def _map_core_errors(request: httpx.Request) -> Iterator[None]:
+    try:
+        yield
+    except tuple(_CORE_ERRORS) as error:
+        mapped = next(
+            value for key, value in _CORE_ERRORS.items() if isinstance(error, key)
+        )
+        raise mapped(str(error), request=request) from error
+
+
+class _DeadlineResponseStream(httpx.SyncByteStream):
+    def __init__(
+        self, request: httpx.Request, response: httpcore.Response, resources: ExitStack
+    ) -> None:
+        self._request = request
+        self._response = response
+        self._resources = resources
+
+    def __iter__(self) -> Iterator[bytes]:
+        with _map_core_errors(self._request):
+            yield from self._response.iter_stream()
+
+    def close(self) -> None:
+        with _map_core_errors(self._request):
+            self._resources.close()
+
+
 class DeadlineSyncTransport(httpx.BaseTransport):
     def __init__(self, inner: httpx.BaseTransport, ssl_context: ssl.SSLContext) -> None:
         self._inner = inner
@@ -138,11 +168,14 @@ class DeadlineSyncTransport(httpx.BaseTransport):
         deadline = request.extensions.get(DEADLINE_EXTENSION)
         if deadline is None:
             return self._inner.handle_request(request)
-        try:
-            with httpcore.ConnectionPool(
+        with _map_core_errors(request):
+            pool = httpcore.ConnectionPool(
                 network_backend=_DeadlineBackend(deadline),
                 ssl_context=self._ssl_context,
-            ) as pool:
+            )
+            if request.headers.get("accept") == "text/event-stream":
+                return self._stream_events(request, pool)
+            with pool:
                 response = pool.request(
                     request.method,
                     str(request.url),
@@ -153,11 +186,33 @@ class DeadlineSyncTransport(httpx.BaseTransport):
                 return httpx.Response(
                     response.status, headers=response.headers, content=response.content
                 )
-        except tuple(_CORE_ERRORS) as error:
-            mapped = next(
-                value for key, value in _CORE_ERRORS.items() if isinstance(error, key)
+
+    @staticmethod
+    def _stream_events(
+        request: httpx.Request, pool: httpcore.ConnectionPool
+    ) -> httpx.Response:
+        # A background command can finish before EOF. Keep the pool alive only
+        # until the caller closes the response, including on an early return.
+        resources = ExitStack()
+        try:
+            resources.enter_context(pool)
+            response = resources.enter_context(
+                pool.stream(
+                    request.method,
+                    str(request.url),
+                    headers=request.headers.raw,
+                    content=request.read(),
+                    extensions=request.extensions,
+                )
             )
-            raise mapped(str(error), request=request) from error
+            return httpx.Response(
+                response.status,
+                headers=response.headers,
+                stream=_DeadlineResponseStream(request, response, resources),
+            )
+        except BaseException:
+            resources.close()
+            raise
 
     def close(self) -> None:
         self._inner.close()

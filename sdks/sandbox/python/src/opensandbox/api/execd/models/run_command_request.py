@@ -46,6 +46,11 @@ class RunCommandRequest:
             command environment, and leading ~ using the daemon user's home. Undefined variables fail validation.
              Example: /workspace.
         background (bool | Unset): Whether to run command in detached mode Default: False.
+        cancel_on_disconnect (bool | Unset): When true, cancel the foreground command when the HTTP/SSE client
+            disconnects. Default false keeps foreground execution decoupled from client disconnects. Ignored when background
+            is true. Only foreground `/command` and `/code` executions honor the flag: `/session/{sessionId}/run` and
+            isolated `/v1/isolated/session/{sessionId}/run` ignore it, older execd versions ignore the unknown field, and
+            the disconnect must reach execd (an intermediate proxy may keep the stream open). Default: False.
         timeout (int | Unset): Maximum allowed execution time in milliseconds before the command is forcefully
             terminated by the server. If omitted, the server will not enforce any timeout. Example: 60000.
         uid (int | Unset): Unix user ID used to run the command. If `gid` is provided, `uid` is required.
@@ -61,6 +66,7 @@ class RunCommandRequest:
     argv: list[str] | Unset = UNSET
     cwd: str | Unset = UNSET
     background: bool | Unset = False
+    cancel_on_disconnect: bool | Unset = False
     timeout: int | Unset = UNSET
     uid: int | Unset = UNSET
     gid: int | Unset = UNSET
@@ -77,6 +83,8 @@ class RunCommandRequest:
         cwd = self.cwd
 
         background = self.background
+
+        cancel_on_disconnect = self.cancel_on_disconnect
 
         timeout = self.timeout
 
@@ -99,6 +107,8 @@ class RunCommandRequest:
             field_dict["cwd"] = cwd
         if background is not UNSET:
             field_dict["background"] = background
+        if cancel_on_disconnect is not UNSET:
+            field_dict["cancel_on_disconnect"] = cancel_on_disconnect
         if timeout is not UNSET:
             field_dict["timeout"] = timeout
         if uid is not UNSET:
@@ -123,6 +133,8 @@ class RunCommandRequest:
 
         background = d.pop("background", UNSET)
 
+        cancel_on_disconnect = d.pop("cancel_on_disconnect", UNSET)
+
         timeout = d.pop("timeout", UNSET)
 
         uid = d.pop("uid", UNSET)
@@ -141,6 +153,7 @@ class RunCommandRequest:
             argv=argv,
             cwd=cwd,
             background=background,
+            cancel_on_disconnect=cancel_on_disconnect,
             timeout=timeout,
             uid=uid,
             gid=gid,

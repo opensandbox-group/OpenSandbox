@@ -39,8 +39,19 @@ import pytest
 from opensandbox.config import ConnectionConfig
 from opensandbox.exceptions import SandboxApiException, SandboxException
 from opensandbox.manager import SandboxManager
-from opensandbox.models.sandboxes import IdlePolicy, SandboxOrigin
+from opensandbox.models.execd import RunCommandOpts
+from opensandbox.models.sandboxes import (
+    ActivityProbe,
+    IdlePolicy,
+    SandboxOrigin,
+)
 from opensandbox.sandbox import Sandbox
+
+from tests.support.secure_access_assertions import (
+    SECURE_ACCESS_HEADER,
+    assert_paused_wake_requires_secure_access_async,
+    header_value,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +62,10 @@ FSB_PROTOCOL = os.getenv("OPENSANDBOX_TEST_PROTOCOL", "http")
 FSB_API_KEY = os.getenv("OPENSANDBOX_TEST_API_KEY", "fast-sandbox-env")
 # The server rejects X < 30, so 30 is the fastest workable value.
 IDLE_TIMEOUT = int(os.getenv("OPENSANDBOX_TEST_IDLE_TIMEOUT", "30"))
+FSB_SECURE_ACCESS = (
+    os.getenv("OPENSANDBOX_TEST_FSB_SECURE_ACCESS", "true").strip().lower()
+    in {"1", "true", "yes", "on"}
+)
 
 pytestmark = pytest.mark.skipif(
     not FSB_TEMPLATE_ID or not IDLE_PAUSE_ENABLED,
@@ -180,10 +195,15 @@ class TestFsbIdlePauseE2E:
                 idle_timeout_seconds=IDLE_TIMEOUT, on_idle="pause"
             ),
             metadata={"origin": "fsb-idle-pause-e2e"},
+            secure_access=FSB_SECURE_ACCESS,
         )
         logger.info("opted-in sandbox ready: %s", sandbox.id)
         try:
             assert sandbox.origin == SandboxOrigin.TEMPLATE
+            ep_before_pause = await sandbox.get_endpoint(44772)
+            if FSB_SECURE_ACCESS:
+                token = header_value(ep_before_pause.headers, SECURE_ACCESS_HEADER)
+                assert token and token.strip()
 
             result = await sandbox.commands.run("echo pre-idle")
             assert result.error is None
@@ -194,6 +214,164 @@ class TestFsbIdlePauseE2E:
                 "auto-paused",
             )
 
+            if FSB_SECURE_ACCESS:
+                await assert_paused_wake_requires_secure_access_async(
+                    ep_before_pause,
+                    manager,
+                    sandbox.id,
+                    protocol=FSB_PROTOCOL,
+                )
+
             await _wake_and_run(sandbox.id, connection_config, "wake-ok")
+        finally:
+            await _kill_and_wait_gone(manager, sandbox.id)
+
+    @pytest.mark.timeout(1800)
+    async def test_02_active_probe_defers_auto_pause_until_workload_reports_idle(
+        self, manager: SandboxManager, connection_config
+    ) -> None:
+        """OSEP-0024 activeProbe: returning ``{"active": true}`` suppresses
+        auto-pause past ``idle_timeout_seconds`` with zero client traffic;
+        switching to ``{"active": false}`` lets the sweeper auto-pause, and
+        wake-on-access preserves the probe hit audit file inside the microVM."""
+        probe_port = 18099
+        probe_path = "/idle-probe"
+        hold_active_seconds = IDLE_TIMEOUT + 25
+        sandbox = await Sandbox.create_from_template(
+            FSB_TEMPLATE_ID,
+            timeout=timedelta(hours=2),
+            connection_config=connection_config,
+            idle_policy=IdlePolicy(
+                idle_timeout_seconds=IDLE_TIMEOUT,
+                on_idle="pause",
+                active_probe=ActivityProbe(
+                    port=probe_port,
+                    path=probe_path,
+                    timeout_seconds=5,
+                ),
+            ),
+            metadata={"origin": "fsb-idle-active-probe-e2e"},
+            secure_access=FSB_SECURE_ACCESS,
+        )
+        try:
+            probe_script = (
+                "import json, os, time\n"
+                "from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer\n"
+                "class ReusableServer(ThreadingHTTPServer):\n"
+                "    allow_reuse_address = True\n"
+                f"HOLD = {hold_active_seconds}\n"
+                "STARTED = time.monotonic()\n"
+                "class H(BaseHTTPRequestHandler):\n"
+                "    def do_GET(self):\n"
+                "        if self.path == '/healthz':\n"
+                "            self.send_response(200)\n"
+                "            self.send_header('Content-Length', '2')\n"
+                "            self.end_headers()\n"
+                "            self.wfile.write(b'ok')\n"
+                "            return\n"
+                "        if self.path != '/idle-probe':\n"
+                "            self.send_response(404)\n"
+                "            self.end_headers()\n"
+                "            return\n"
+                "        active = (time.monotonic() - STARTED) < HOLD\n"
+                "        skip = self.headers.get('OpenSandbox-Skip-Activity', '')\n"
+                "        with open('/tmp/idle-probe-hits.log', 'a', encoding='utf-8') as f:\n"
+                "            f.write(f'{active}:{skip}\\n')\n"
+                "            f.flush()\n"
+                "            os.fsync(f.fileno())\n"
+                "        body = json.dumps({'active': active, 'message': 'busy' if active else 'drained'}).encode()\n"
+                "        self.send_response(200)\n"
+                "        self.send_header('Content-Type', 'application/json')\n"
+                "        self.send_header('Content-Length', str(len(body)))\n"
+                "        self.end_headers()\n"
+                "        self.wfile.write(body)\n"
+                "    def log_message(self, *args):\n"
+                "        pass\n"
+                f"ReusableServer(('0.0.0.0', {probe_port}), H).serve_forever()\n"
+            )
+            await sandbox.files.write_file("/tmp/idle_probe_srv.py", probe_script)
+            bg_res = await sandbox.commands.run(
+                "exec python3 /tmp/idle_probe_srv.py",
+                opts=RunCommandOpts(background=True),
+            )
+            assert bg_res.error is None, bg_res.logs
+            start_res = await sandbox.commands.run(
+                f"for _ in $(seq 1 30); do "
+                f"curl -fsS http://127.0.0.1:{probe_port}/healthz >/dev/null 2>&1 && exit 0; "
+                f"sleep 0.2; done; exit 1"
+            )
+            assert start_res.error is None, start_res.logs
+
+            # Zero ingress traffic beyond this point: after IDLE_TIMEOUT + 15s
+            # (3 sweeps past the initial idle threshold), active=True must still
+            # hold the microVM in Running via control-plane inspection only.
+            await asyncio.sleep(IDLE_TIMEOUT + 15)
+            info_while_busy = await manager.get_sandbox_info(sandbox.id)
+            assert info_while_busy.status.state == "Running", (
+                f"activeProbe=true failed to suppress auto-pause: state={info_while_busy.status.state}"
+            )
+
+            # Once HOLD elapses, the guest probe reports active=false and the sweeper pauses it.
+            await _wait_until(
+                lambda: _state_is(manager, sandbox.id, "Paused"),
+                PAUSE_BUDGET,
+                "auto-paused after activeProbe flipped to false",
+            )
+
+            await _wake_and_run(
+                sandbox.id, connection_config, "active-probe-wake-ok"
+            )
+            reattached = await Sandbox.connect(
+                sandbox.id, connection_config=connection_config
+            )
+            # components/ingress strips OpenSandbox-Skip-Activity before forwarding
+            # upstream (activity_skip_test.go), so genuine sweeper probes record
+            # an empty header value ("True:\n" while busy, "False:\n" when drained).
+            hits_log = await reattached.files.read_file("/tmp/idle-probe-hits.log")
+            assert "True:\n" in hits_log, (
+                f"Expected sweeper activeProbe busy hit with stripped sentinel, got {hits_log!r}"
+            )
+            assert "False:\n" in hits_log, (
+                f"Expected sweeper activeProbe idle hit with stripped sentinel before pause, got {hits_log!r}"
+            )
+        finally:
+            await _kill_and_wait_gone(manager, sandbox.id)
+
+    @pytest.mark.timeout(1800)
+    async def test_03_wake_only_idle_policy_never_auto_pauses_but_wakes_on_access(
+        self, manager: SandboxManager, connection_config
+    ) -> None:
+        """OSEP-0024 wake-only policy (omitting ``idle_timeout_seconds``): the
+        sandbox is never auto-paused when idle, yet wakes automatically on
+        ingress access after an explicit manual ``pause()``."""
+        sandbox = await Sandbox.create_from_template(
+            FSB_TEMPLATE_ID,
+            timeout=timedelta(hours=2),
+            connection_config=connection_config,
+            idle_policy=IdlePolicy(wake_on_access=True),
+            metadata={"origin": "fsb-wake-only-e2e"},
+            secure_access=FSB_SECURE_ACCESS,
+        )
+        try:
+            res = await sandbox.commands.run("echo wake-only-init")
+            assert res.error is None
+
+            # Remain completely idle past IDLE_TIMEOUT + 15s: wake-only must stay Running.
+            await asyncio.sleep(IDLE_TIMEOUT + 15)
+            info_after_idle = await manager.get_sandbox_info(sandbox.id)
+            assert info_after_idle.status.state == "Running", (
+                f"Wake-only sandbox unexpectedly auto-paused: {info_after_idle.status.state}"
+            )
+
+            # Manual pause -> traffic wakes it without calling resume API.
+            await sandbox.pause()
+            await _wait_until(
+                lambda: _state_is(manager, sandbox.id, "Paused"),
+                timedelta(minutes=4),
+                "manually paused wake-only sandbox",
+            )
+            await _wake_and_run(
+                sandbox.id, connection_config, "wake-only-restored"
+            )
         finally:
             await _kill_and_wait_gone(manager, sandbox.id)

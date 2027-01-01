@@ -461,6 +461,9 @@ func leakAuditFailureSummary(la *report.LeakAudit) string {
 		return ""
 	}
 	if la.Passed {
+		if la.ExpectedSandboxOOMKills > 0 {
+			return fmt.Sprintf("OOM %d (expected %d) · Residual CR %d", la.HostOOMKills+la.PodCgroupOOMKills, la.ExpectedSandboxOOMKills, la.ResidualSandboxCRs)
+		}
 		return fmt.Sprintf("OOM %d · Residual CR %d", la.HostOOMKills+la.PodCgroupOOMKills, la.ResidualSandboxCRs)
 	}
 	if len(la.Failures) > 0 {
@@ -473,8 +476,9 @@ func leakAuditFailureSummary(la *report.LeakAudit) string {
 		return strings.Join(shown, "; ") + suffix
 	}
 	var failed []string
-	if la.HostOOMKills+la.PodCgroupOOMKills > 0 {
-		failed = append(failed, fmt.Sprintf("oom=%d", la.HostOOMKills+la.PodCgroupOOMKills))
+	unintendedHostOOM := max(0, la.HostOOMKills-la.ExpectedSandboxOOMKills)
+	if unintendedHostOOM+la.PodCgroupOOMKills > 0 {
+		failed = append(failed, fmt.Sprintf("oom=%d", unintendedHostOOM+la.PodCgroupOOMKills))
 	}
 	if la.ResidualSandboxCRs > 0 {
 		failed = append(failed, fmt.Sprintf("residual_cr=%d", la.ResidualSandboxCRs))
@@ -2072,7 +2076,17 @@ func renderSuiteOverviewAndAuditSection(secNum int, rep *report.Report) string {
 			auditBlock.WriteString(fmt.Sprintf("<tr><td>%s</td><td class=\"num\">%s</td><td class=\"num\"><span class=\"%s\">%s</span></td></tr>\n",
 				html.EscapeString(label), html.EscapeString(val), cls, st))
 		}
-		auditRow("Host OOM Kills", fmt.Sprintf("%d", la.HostOOMKills), la.HostOOMKills == 0)
+		hostOOMLabel := fmt.Sprintf("%d", la.HostOOMKills)
+		hostOOMOK := la.HostOOMKills == 0
+		if la.ExpectedSandboxOOMKills > 0 {
+			hostOOMLabel = fmt.Sprintf("%d (expected %d)", la.HostOOMKills, la.ExpectedSandboxOOMKills)
+			if chk, exists := la.Checks["host_oom"]; exists {
+				hostOOMOK = chk == "pass"
+			} else {
+				hostOOMOK = max(0, la.HostOOMKills-la.ExpectedSandboxOOMKills) == 0
+			}
+		}
+		auditRow("Host OOM Kills", hostOOMLabel, hostOOMOK)
 		auditRow("Pod Cgroup OOM Kills", fmt.Sprintf("%d", la.PodCgroupOOMKills), la.PodCgroupOOMKills == 0)
 		auditRow("Residual Sandbox CRs", fmt.Sprintf("%d", la.ResidualSandboxCRs), la.ResidualSandboxCRs == 0)
 		auditRow("Residual Snapshot CRs", fmt.Sprintf("%d", la.ResidualSnapshotCRs), la.ResidualSnapshotCRs == 0)

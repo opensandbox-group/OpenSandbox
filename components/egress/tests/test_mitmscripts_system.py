@@ -115,6 +115,19 @@ class _Flow:
         self.live = True
         self.killable = True
         self.killed = False
+        self._client_conn: Any = None
+
+    @property
+    def client_conn(self) -> Any:
+        # Like an ordinary TLS client, send the request host as SNI unless a
+        # test assigns the client connection itself.
+        if self._client_conn is None:
+            return types.SimpleNamespace(sni=self.request.host)
+        return self._client_conn
+
+    @client_conn.setter
+    def client_conn(self, value: Any) -> None:
+        self._client_conn = value
 
     def kill(self) -> None:
         self.killed = True
@@ -160,6 +173,7 @@ def _load_system_module() -> Any:
         sys.modules, {"mitmproxy": mitmproxy, "mitmproxy.tls": mitmproxy_tls}
     ):
         spec.loader.exec_module(module)
+    module._raw_requestheaders = module.requestheaders
     module.requestheaders = _drive_async_hook(module.requestheaders)
     return module
 
@@ -290,8 +304,10 @@ class SystemAddonRedactionTest(unittest.TestCase):
                 calls.append(("close", None, None))
 
         old_socket = os.environ.get(system.CREDENTIAL_PROXY_SOCKET_ENV)
+        old_timeout = os.environ.get(system.ACTIVE_VAULT_TIMEOUT_MS_ENV)
         old_connection = system.UnixSocketHTTPConnection
         os.environ[system.CREDENTIAL_PROXY_SOCKET_ENV] = "/tmp/active.sock"
+        os.environ.pop(system.ACTIVE_VAULT_TIMEOUT_MS_ENV, None)
         system.UnixSocketHTTPConnection = FakeConnection
         try:
             vault = system._load_active_vault()
@@ -301,12 +317,16 @@ class SystemAddonRedactionTest(unittest.TestCase):
                 os.environ.pop(system.CREDENTIAL_PROXY_SOCKET_ENV, None)
             else:
                 os.environ[system.CREDENTIAL_PROXY_SOCKET_ENV] = old_socket
+            if old_timeout is None:
+                os.environ.pop(system.ACTIVE_VAULT_TIMEOUT_MS_ENV, None)
+            else:
+                os.environ[system.ACTIVE_VAULT_TIMEOUT_MS_ENV] = old_timeout
 
         self.assertIsNotNone(vault)
         assert vault is not None
         self.assertEqual(7, vault.revision)
         self.assertEqual(["secret-token"], vault.redactions)
-        self.assertEqual(("init", "/tmp/active.sock", 0.25), calls[0])
+        self.assertEqual(("init", "/tmp/active.sock", 2.0), calls[0])
         self.assertEqual(("request", "GET", system.ACTIVE_VAULT_PATH), calls[1])
         self.assertEqual(("close", None, None), calls[-1])
 
@@ -1664,7 +1684,10 @@ class SystemAddonUnixSocketIntegrationTest(unittest.TestCase):
                 flow.response = None
                 flow.request.headers["Content-Length"] = "0"
                 started = time.monotonic()
-                system.requestheaders(flow)
+                with mock.patch.dict(
+                    os.environ, {system.ACTIVE_VAULT_TIMEOUT_MS_ENV: "250"}
+                ):
+                    system.requestheaders(flow)
                 self.assertLess(time.monotonic() - started, 0.9)
                 self.assertEqual(503, flow.response.status_code)
                 self.assertIsNone(system._vault_cache)
@@ -2827,6 +2850,113 @@ class SystemAddonStreamingTest(unittest.TestCase):
         self.assertNotIn("x-api-key", flow.request.headers._values)
 
 
+class SystemAddonStaticBindingSniTest(unittest.TestCase):
+    """Pull-mode static bindings match on the Host header, which the workload
+    chooses; the credential may only follow when the TLS SNI, the name the
+    upstream certificate is verified against, names the same host."""
+
+    def _make_system(self, schemes: list[str] | None = None):
+        system = _load_system_module()
+        match: dict[str, Any] = {
+            "hosts": ["code.example.com"],
+            "methods": ["GET", "POST"],
+            "paths": ["/api/v8/*"],
+        }
+        if schemes is not None:
+            match["schemes"] = schemes
+        system._load_active_vault = lambda _client_ip=None: system.ActiveVault(
+            1,
+            [
+                {
+                    "name": "gitlab-api",
+                    "match": match,
+                    "headers": [{"name": "Private-Token", "value": "secret-token"}],
+                }
+            ],
+            ["secret-token"],
+        )
+        return system
+
+    @staticmethod
+    def _flow(sni: str | None) -> _Flow:
+        flow = _Flow()
+        flow.client_conn = types.SimpleNamespace(sni=sni, peername=("10.0.0.2", 51234))
+        return flow
+
+    def test_bound_host_header_on_foreign_sni_is_rejected(self) -> None:
+        system = self._make_system()
+        flow = self._flow("attacker.example.net")
+
+        system.requestheaders(flow)
+
+        self.assertNotIn("Private-Token", flow.request.headers)
+        self.assertEqual(403, getattr(flow.response, "status_code", None))
+        logs = "\n".join(system.ctx.log.messages)
+        self.assertIn("does not match the TLS SNI", logs)
+        self.assertNotIn("secret-token", logs)
+
+    def test_https_without_sni_is_rejected(self) -> None:
+        system = self._make_system()
+        flow = self._flow(None)
+
+        system.requestheaders(flow)
+
+        self.assertNotIn("Private-Token", flow.request.headers)
+        self.assertEqual(403, getattr(flow.response, "status_code", None))
+
+    def test_streamed_request_on_foreign_sni_is_killed(self) -> None:
+        system = self._make_system()
+        flow = self._flow("attacker.example.net")
+        flow.request.method = "POST"
+        flow.request.headers["content-length"] = str(1024 * 1024 + 1)
+        flow.request.stream = True
+
+        system.requestheaders(flow)
+
+        self.assertNotIn("Private-Token", flow.request.headers)
+        self.assertTrue(flow.killed)
+
+    def test_matching_sni_injects_credential(self) -> None:
+        system = self._make_system()
+        flow = self._flow("code.example.com")
+
+        system.requestheaders(flow)
+
+        self.assertIsNone(getattr(flow.response, "status_code", None))
+        self.assertEqual("secret-token", flow.request.headers.get("Private-Token"))
+
+    def test_sni_is_normalized_before_comparison(self) -> None:
+        system = self._make_system()
+        flow = self._flow("CODE.Example.com.")
+
+        system.requestheaders(flow)
+
+        self.assertEqual("secret-token", flow.request.headers.get("Private-Token"))
+
+    def test_unbound_request_on_foreign_sni_is_untouched(self) -> None:
+        system = self._make_system()
+        flow = self._flow("attacker.example.net")
+        flow.request.pretty_host = "other.example.org"
+        flow.request.host = "other.example.org"
+
+        system.requestheaders(flow)
+
+        self.assertIsNone(getattr(flow.response, "status_code", None))
+        self.assertFalse(flow.killed)
+        self.assertNotIn("Private-Token", flow.request.headers)
+
+    def test_plaintext_http_binding_keeps_host_matching(self) -> None:
+        system = self._make_system(schemes=["http"])
+        flow = self._flow(None)
+        flow.request.scheme = "http"
+        flow.request.port = 80
+
+        system.requestheaders(flow)
+
+        self.assertIsNone(getattr(flow.response, "status_code", None))
+        self.assertEqual("secret-token", flow.request.headers.get("Private-Token"))
+
+
 class SystemAddonTlsClientHelloTest(unittest.TestCase):
     def _client_hello_data(self, sni: str | None) -> Any:
         class _ClientHello:
@@ -3165,20 +3295,20 @@ class AdditiveBindingsTest(unittest.TestCase):
 
         # 200 populates vault.subject and tags applied binding log with subject + client_ip.
         flow = _Flow()
-        flow.client_conn = types.SimpleNamespace(peername=("10.9.0.5", 41234))
+        flow.client_conn = types.SimpleNamespace(sni="code.example.com", peername=("10.9.0.5", 41234))
         system.requestheaders(flow)
         self.assertEqual("s-sandbox-1", flow.metadata[system.FLOW_SUBJECT_KEY])
         self.assertIn("subject=s-sandbox-1 client_ip=10.9.0.5", system.ctx.log.messages[-1])
 
         # 304 retains vault.subject on cached snapshot.
         second = _Flow()
-        second.client_conn = types.SimpleNamespace(peername=("10.9.0.5", 41235))
+        second.client_conn = types.SimpleNamespace(sni="code.example.com", peername=("10.9.0.5", 41235))
         system.requestheaders(second)
         self.assertIn("subject=s-sandbox-1 client_ip=10.9.0.5", system.ctx.log.messages[-1])
 
         # Malformed subject header (newline/whitespace) is sanitized away rather than injected.
         third = _Flow()
-        third.client_conn = types.SimpleNamespace(peername=("10.9.0.5", 41236))
+        third.client_conn = types.SimpleNamespace(sni="code.example.com", peername=("10.9.0.5", 41236))
         system.requestheaders(third)
         self.assertNotIn(system.FLOW_SUBJECT_KEY, third.metadata)
         self.assertNotIn("bad\nheader", "\n".join(system.ctx.log.messages))
@@ -3201,7 +3331,7 @@ class AdditiveBindingsTest(unittest.TestCase):
             subject="s-body-uid",
         )
         flow = _Flow()
-        flow.client_conn = types.SimpleNamespace(peername=("10.9.0.7", 50000))
+        flow.client_conn = types.SimpleNamespace(sni="code.example.com", peername=("10.9.0.7", 50000))
         flow.request.method = "POST"
         flow.request.path = "/token"
         flow.request.headers["content-type"] = "application/json"
@@ -3222,7 +3352,7 @@ class AdditiveBindingsTest(unittest.TestCase):
         system._load_active_vault = fail_lookup
         denied = _Flow()
         denied.response = None
-        denied.client_conn = types.SimpleNamespace(peername=("10.9.0.8", 50001))
+        denied.client_conn = types.SimpleNamespace(sni="code.example.com", peername=("10.9.0.8", 50001))
         denied.request.headers["Content-Length"] = "0"
         system.requestheaders(denied)
         self.assertIn("request denied client_ip=10.9.0.8", system.ctx.log.messages[-1])
@@ -3261,7 +3391,7 @@ class AdditiveBindingsTest(unittest.TestCase):
             subject="s-attacker",
         )
         flow = _Flow()
-        flow.client_conn = types.SimpleNamespace(peername=("10.9.0.9", 50002))
+        flow.client_conn = types.SimpleNamespace(sni="code.example.com", peername=("10.9.0.9", 50002))
         flow.request.method = "POST"
         flow.request.path = "/token"
         flow.request.headers["content-type"] = "application/json"
@@ -3293,7 +3423,7 @@ class AdditiveBindingsTest(unittest.TestCase):
 
         # Subject-admission mode keeps fixed-vocabulary logs without subject or client_ip.
         subj_flow = _Flow()
-        subj_flow.client_conn = types.SimpleNamespace(peername=("10.9.0.10", 50003))
+        subj_flow.client_conn = types.SimpleNamespace(sni="code.example.com", peername=("10.9.0.10", 50003))
         subj_flow.metadata[system.FLOW_SUBJECT_REQUEST_KEY] = True
         subj_flow.metadata[system.FLOW_SUBJECT_KEY] = "subject-a"
         system._binding_log(subj_flow, "info", "binding_processed", "ignored detail")
@@ -3301,3 +3431,946 @@ class AdditiveBindingsTest(unittest.TestCase):
             "credential proxy: subject request reason=binding_processed",
             system.ctx.log.messages[-1],
         )
+
+
+class SystemAddonAsyncPullModeTest(unittest.TestCase):
+    def _make_vault(self, system: Any, rev: int, secret: str, subject: str = "") -> Any:
+        vault = system._parse_active_vault(json.loads(_vault_payload(rev, secret)))
+        vault.etag = f'"{rev}"'
+        vault.subject = subject
+        return vault
+
+    def test_pull_requestheaders_does_not_block_event_loop(self) -> None:
+        system = _load_system_module()
+        vault = self._make_vault(system, 11, "async-secret")
+
+        def slow_fetch(_client_ip=None, _cached=None):
+            time.sleep(0.12)
+            return vault
+
+        system._fetch_active_vault = slow_fetch
+        self.addCleanup(system.done)
+
+        async def scenario() -> None:
+            ticks = 0
+            stop = asyncio.Event()
+
+            async def ticker() -> None:
+                nonlocal ticks
+                while not stop.is_set():
+                    ticks += 1
+                    await asyncio.sleep(0.01)
+
+            flow = _Flow()
+            flow.response = None
+            with mock.patch.dict(os.environ, {system.ACTIVE_VAULT_TIMEOUT_MS_ENV: "1000"}):
+                tick_task = asyncio.create_task(ticker())
+                try:
+                    await system._raw_requestheaders(flow)
+                finally:
+                    stop.set()
+                    await tick_task
+
+            self.assertIsNone(flow.response)
+            self.assertEqual("async-secret", flow.request.headers.get("Private-Token"))
+            self.assertGreaterEqual(ticks, 4)
+
+        asyncio.run(scenario())
+
+    def test_two_slot_single_flight_coalesces_burst_and_preserves_revocation(self) -> None:
+        system = _load_system_module()
+        vault_v7 = self._make_vault(system, 7, "revoked-secret")
+        first_entered = threading.Event()
+        release_first = threading.Event()
+        state = {"revoked": False, "calls": 0}
+
+        def gated_fetch(_client_ip=None, _cached=None):
+            state["calls"] += 1
+            if state["calls"] == 1:
+                first_entered.set()
+                release_first.wait(timeout=2)
+                return vault_v7
+            return None if state["revoked"] else vault_v7
+
+        system._fetch_active_vault = gated_fetch
+        self.addCleanup(release_first.set)
+        self.addCleanup(system.done)
+
+        async def scenario() -> None:
+            first_flow = _Flow()
+            first_flow.response = None
+            first_task = asyncio.create_task(system._raw_requestheaders(first_flow))
+            while not first_entered.is_set():
+                await asyncio.sleep(0.005)
+
+            state["revoked"] = True
+            burst_flows = [_Flow() for _ in range(12)]
+            for f in burst_flows:
+                f.response = None
+            burst_tasks = [asyncio.create_task(system._raw_requestheaders(f)) for f in burst_flows]
+            await asyncio.sleep(0.01)
+
+            release_first.set()
+            await asyncio.gather(first_task, *burst_tasks)
+
+            self.assertEqual("revoked-secret", first_flow.request.headers.get("Private-Token"))
+            for f in burst_flows:
+                self.assertIsNone(f.response)
+                self.assertNotIn("Private-Token", f.request.headers)
+            self.assertEqual(2, state["calls"])
+            self.assertIsNone(system._vault_cache)
+            self.assertEqual({}, system._active_vault_flights()._slots)
+
+        asyncio.run(scenario())
+
+    def test_fast_sandbox_per_ip_slots_independent_and_coalesce_per_ip(self) -> None:
+        system = _load_system_module()
+        system._set_fast_sandbox_mode(True)
+        vault_a = self._make_vault(system, 1, "secret-a", "sbx-a")
+        vault_b = self._make_vault(system, 2, "secret-b", "sbx-b")
+        ip_a_entered = threading.Event()
+        release_ip_a = threading.Event()
+        counts = {"10.0.0.5": 0, "10.0.0.6": 0}
+
+        def per_ip_fetch(client_ip=None, _cached=None):
+            counts[client_ip] += 1
+            if client_ip == "10.0.0.5":
+                if counts[client_ip] == 1:
+                    ip_a_entered.set()
+                    release_ip_a.wait(timeout=2)
+                return vault_a
+            return vault_b
+
+        system._fetch_active_vault = per_ip_fetch
+        self.addCleanup(release_ip_a.set)
+        self.addCleanup(lambda: system._set_fast_sandbox_mode(False))
+        self.addCleanup(system.done)
+
+        async def scenario() -> None:
+            def make_flow(ip: str) -> _Flow:
+                f = _Flow()
+                f.response = None
+                f.client_conn = types.SimpleNamespace(peername=(ip, 5000), sni=f.request.host)
+                return f
+
+            flow_a1 = make_flow("10.0.0.5")
+            task_a1 = asyncio.create_task(system._raw_requestheaders(flow_a1))
+            while not ip_a_entered.is_set():
+                await asyncio.sleep(0.005)
+
+            flows_a = [make_flow("10.0.0.5") for _ in range(5)]
+            tasks_a = [asyncio.create_task(system._raw_requestheaders(f)) for f in flows_a]
+            await asyncio.sleep(0.01)
+
+            flow_b = make_flow("10.0.0.6")
+            await asyncio.wait_for(system._raw_requestheaders(flow_b), timeout=0.3)
+            self.assertEqual("secret-b", flow_b.request.headers.get("Private-Token"))
+            self.assertEqual("sbx-b", flow_b.metadata[system.FLOW_SUBJECT_KEY])
+            self.assertFalse(task_a1.done())
+
+            release_ip_a.set()
+            await asyncio.gather(task_a1, *tasks_a)
+            for f in [flow_a1, *flows_a]:
+                self.assertEqual("secret-a", f.request.headers.get("Private-Token"))
+                self.assertEqual("sbx-a", f.metadata[system.FLOW_SUBJECT_KEY])
+            self.assertEqual(2, counts["10.0.0.5"])
+            self.assertEqual(1, counts["10.0.0.6"])
+
+        asyncio.run(scenario())
+
+    def test_active_vault_timeout_env_and_cancelled_leader(self) -> None:
+        system = _load_system_module()
+        self.addCleanup(system.done)
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(system.ACTIVE_VAULT_TIMEOUT_MS_ENV, None)
+            self.assertEqual(2.0, system._active_vault_timeout_seconds())
+            for raw, expected in (("50", 0.05), ("600", 0.6), ("49", 2.0), ("30001", 2.0), ("bad", 2.0)):
+                os.environ[system.ACTIVE_VAULT_TIMEOUT_MS_ENV] = raw
+                self.assertEqual(expected, system._active_vault_timeout_seconds())
+
+        vault = self._make_vault(system, 30, "surviving-secret")
+        entered = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def stall_then_ok(_client_ip=None, _cached=None):
+            if not entered.is_set():
+                entered.set()
+                release.wait(timeout=2)
+            return vault
+
+        system._fetch_active_vault = stall_then_ok
+
+        async def scenario() -> None:
+            # Timeout fails closed and clears cached snapshot.
+            system._vault_cache = self._make_vault(system, 1, "stale")
+            with mock.patch.dict(os.environ, {system.ACTIVE_VAULT_TIMEOUT_MS_ENV: "80"}):
+                timed_out = _Flow()
+                timed_out.response = None
+                timed_out.request.headers["Content-Length"] = "0"
+                started = time.monotonic()
+                await system._raw_requestheaders(timed_out)
+                self.assertLess(time.monotonic() - started, 0.25)
+                self.assertEqual(503, timed_out.response.status_code)
+                self.assertIsNone(system._vault_cache)
+                self.assertIn("active vault lookup failed: timed out", system.ctx.log.messages[-1])
+
+            release.set()
+            while system._active_vault_flights()._slots:
+                await asyncio.sleep(0.005)
+            entered.clear()
+            release.clear()
+
+            # Cancelling the leader does not break a follower queued in next_pending.
+            with mock.patch.dict(os.environ, {system.ACTIVE_VAULT_TIMEOUT_MS_ENV: "1000"}):
+                leader = asyncio.create_task(system._raw_requestheaders(_Flow()))
+                while not entered.is_set():
+                    await asyncio.sleep(0.005)
+                follower_flow = _Flow()
+                follower_flow.response = None
+                follower = asyncio.create_task(system._raw_requestheaders(follower_flow))
+                await asyncio.sleep(0.01)
+
+                leader.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await leader
+                release.set()
+                await follower
+                self.assertIsNone(follower_flow.response)
+                self.assertEqual("surviving-secret", follower_flow.request.headers.get("Private-Token"))
+                self.assertEqual({}, system._active_vault_flights()._slots)
+
+        asyncio.run(scenario())
+
+    def test_unstarted_cancel_all_and_edge_branches_fail_closed(self) -> None:
+        system = _load_system_module()
+        self.addCleanup(system.done)
+
+        async def scenario() -> None:
+            # Medium regression: done()/cancel_all() before _run_slot starts must
+            # resolve the leader's future instead of hanging indefinitely.
+            unstarted_fetch_calls = 0
+
+            def count_fetch(_ip=None, _cached=None):
+                nonlocal unstarted_fetch_calls
+                unstarted_fetch_calls += 1
+                return self._make_vault(system, 1, "s")
+
+            system._fetch_active_vault = count_fetch
+            cancel_flow = _Flow()
+            cancel_flow.response = None
+            cancel_flow.request.headers["Content-Length"] = "0"
+            # Queue req_task before done() so req_task creates the unstarted
+            # _run_slot task and suspends before done() runs (Python 3.10+ safe).
+            req_task = asyncio.create_task(system._raw_requestheaders(cancel_flow))
+            asyncio.get_running_loop().call_soon(system.done)
+            await asyncio.wait_for(req_task, timeout=0.5)
+            self.assertEqual(0, unstarted_fetch_calls)
+            self.assertIsNotNone(cancel_flow.response)
+            self.assertEqual(503, cancel_flow.response.status_code)
+
+            # Follower times out within its own budget while in_flight is stalled.
+            entered = threading.Event()
+            release = threading.Event()
+            self.addCleanup(release.set)
+
+            def slow_leader(_ip=None, _cached=None):
+                entered.set()
+                release.wait(timeout=2)
+                return self._make_vault(system, 2, "s2")
+
+            system._fetch_active_vault = slow_leader
+            with mock.patch.dict(os.environ, {system.ACTIVE_VAULT_TIMEOUT_MS_ENV: "80"}):
+                leader_task = asyncio.create_task(system._raw_requestheaders(_Flow()))
+                while not entered.is_set():
+                    await asyncio.sleep(0.005)
+                follower_flow = _Flow()
+                follower_flow.response = None
+                follower_flow.request.headers["Content-Length"] = "0"
+                await asyncio.wait_for(system._raw_requestheaders(follower_flow), timeout=0.4)
+                self.assertEqual(503, follower_flow.response.status_code)
+                release.set()
+                await leader_task
+                while system._active_vault_flights()._slots:
+                    await asyncio.sleep(0.005)
+
+            # Fast-sandbox edge branches: missing client_ip, unexpected error eviction,
+            # 404/None eviction, cache cap reset, and slot capacity limit.
+            system._set_fast_sandbox_mode(True)
+            self.addCleanup(lambda: system._set_fast_sandbox_mode(False))
+            with self.assertRaises(system.ActiveVaultLookupError):
+                await system._load_active_vault_async(None)
+
+            system._vault_cache_by_ip["10.0.0.9"] = self._make_vault(system, 3, "old")
+            system._fetch_active_vault = lambda _ip=None, _cached=None: (_ for _ in ()).throw(
+                RuntimeError("boom")
+            )
+            with self.assertRaisesRegex(system.ActiveVaultLookupError, "boom"):
+                await system._load_active_vault_async("10.0.0.9")
+            self.assertNotIn("10.0.0.9", system._vault_cache_by_ip)
+
+            system._vault_cache_by_ip["10.0.0.9"] = self._make_vault(system, 3, "old")
+            system._fetch_active_vault = lambda _ip=None, _cached=None: None
+            self.assertIsNone(await system._load_active_vault_async("10.0.0.9"))
+            self.assertNotIn("10.0.0.9", system._vault_cache_by_ip)
+
+            old_cap = system._VAULT_CACHE_MAX_IPS
+            system._VAULT_CACHE_MAX_IPS = 1
+            try:
+                system._vault_cache_by_ip = {"10.0.0.1": self._make_vault(system, 4, "v4")}
+                system._fetch_active_vault = lambda _ip=None, _cached=None: self._make_vault(
+                    system, 5, "v5"
+                )
+                await system._load_active_vault_async("10.0.0.2")
+                self.assertEqual({"10.0.0.2"}, set(system._vault_cache_by_ip))
+
+                flights = system._active_vault_flights()
+                flights._slots[(True, "10.0.0.1")] = [None, None, None]
+                try:
+                    with self.assertRaisesRegex(system.ActiveVaultLookupError, "capacity exceeded"):
+                        await system._load_active_vault_async("10.0.0.3")
+                finally:
+                    flights._slots.pop((True, "10.0.0.1"), None)
+            finally:
+                system._VAULT_CACHE_MAX_IPS = old_cap
+
+        asyncio.run(scenario())
+
+    def test_done_after_executor_completion_does_not_write_back_or_recreate_executor(
+        self,
+    ) -> None:
+        for fast_sandbox in (False, True):
+            with self.subTest(fast_sandbox=fast_sandbox):
+                system = _load_system_module()
+                system._set_fast_sandbox_mode(fast_sandbox)
+                self.addCleanup(lambda s=system: s._set_fast_sandbox_mode(False))
+                self.addCleanup(system.done)
+
+                vault = self._make_vault(system, 19, "post-done-secret")
+                entered = threading.Event()
+                release = threading.Event()
+                self.addCleanup(release.set)
+                calls = 0
+
+                def gated_fetch(_ip=None, _cached=None):
+                    nonlocal calls
+                    calls += 1
+                    entered.set()
+                    release.wait(timeout=2)
+                    return vault
+
+                system._fetch_active_vault = gated_fetch
+
+                async def scenario() -> None:
+                    loop = asyncio.get_running_loop()
+                    orig_run_in_executor = loop.run_in_executor
+
+                    def hooked_run_in_executor(executor, func, *args):
+                        fut = orig_run_in_executor(executor, func, *args)
+                        # Trigger done() from the executor completion callback,
+                        # before _run_slot resumes from await.
+                        fut.add_done_callback(lambda _f: system.done())
+                        return fut
+
+                    def make_flow() -> _Flow:
+                        f = _Flow()
+                        f.response = None
+                        f.request.headers["Content-Length"] = "0"
+                        if fast_sandbox:
+                            f.client_conn = types.SimpleNamespace(
+                                peername=("10.0.0.5", 5000), sni=f.request.host
+                            )
+                        return f
+
+                    with mock.patch.dict(
+                        os.environ, {system.ACTIVE_VAULT_TIMEOUT_MS_ENV: "1000"}
+                    ), mock.patch.object(loop, "run_in_executor", side_effect=hooked_run_in_executor):
+                        f1, f2 = make_flow(), make_flow()
+                        t1 = asyncio.create_task(system._raw_requestheaders(f1))
+                        while not entered.is_set():
+                            await asyncio.sleep(0.005)
+                        t2 = asyncio.create_task(system._raw_requestheaders(f2))
+                        await asyncio.sleep(0.01)
+
+                        release.set()
+                        await asyncio.gather(t1, t2)
+                        await asyncio.sleep(0.02)
+
+                        self.assertEqual(503, f1.response.status_code)
+                        self.assertEqual(503, f2.response.status_code)
+                        self.assertIsNone(system._vault_cache)
+                        self.assertEqual({}, system._vault_cache_by_ip)
+                        self.assertIsNone(system._active_vault_executor)
+                        self.assertEqual(1, calls)
+
+                asyncio.run(scenario())
+
+    def test_delayed_body_timeout_keeps_same_key_lookups_serialized(self) -> None:
+        system = _load_system_module()
+        self.addCleanup(system.done)
+        payload = _vault_payload(25, "delayed-body-secret")
+        req_count = 0
+        req_lock = threading.Lock()
+
+        class DelayedBodyHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self) -> None:
+                nonlocal req_count
+                with req_lock:
+                    req_count += 1
+                    num = req_count
+                if num == 1:
+                    # Headers arrive before the 100ms budget; body completes after it.
+                    time.sleep(0.06)
+                    self.send_response(200)
+                    self.send_header("ETag", '"25"')
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    time.sleep(0.09)
+                    try:
+                        self.wfile.write(payload)
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
+                    return
+                self.send_response(200)
+                self.send_header("ETag", '"26"')
+                self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                try:
+                    self.wfile.write(payload)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+            def log_message(self, _format: str, *args: Any) -> None:
+                pass
+
+        class ThreadingUnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+            daemon_threads = True
+
+        orig_fetch = system._fetch_active_vault
+        conc_lock = threading.Lock()
+        conc = {"active": 0, "peak": 0, "total": 0}
+
+        def tracked_fetch(client_ip=None, cached=None):
+            with conc_lock:
+                conc["active"] += 1
+                conc["total"] += 1
+                conc["peak"] = max(conc["peak"], conc["active"])
+            try:
+                return orig_fetch(client_ip, cached)
+            finally:
+                with conc_lock:
+                    conc["active"] -= 1
+
+        system._fetch_active_vault = tracked_fetch
+
+        with tempfile.TemporaryDirectory(prefix="opensandbox-serial-") as tmp_dir:
+            socket_path = str(Path(tmp_dir) / "active.sock")
+            server = ThreadingUnixServer(socket_path, DelayedBodyHandler)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                async def scenario() -> None:
+                    with mock.patch.dict(
+                        os.environ,
+                        {
+                            system.CREDENTIAL_PROXY_SOCKET_ENV: socket_path,
+                            system.ACTIVE_VAULT_TIMEOUT_MS_ENV: "100",
+                        },
+                    ):
+                        os.environ.pop("OPENSANDBOX_EGRESS_PROFILE", None)
+                        system._set_fast_sandbox_mode_from_env()
+                        system._vault_cache = None
+
+                        first = _Flow()
+                        first.response = None
+                        first.request.headers["Content-Length"] = "0"
+                        await system._raw_requestheaders(first)
+                        self.assertEqual(503, first.response.status_code)
+                        self.assertIsNone(system._vault_cache)
+                        # Worker #1 is still reading the delayed body when the retry starts.
+                        self.assertEqual(1, conc["active"])
+
+                        # Immediate retry must wait for worker #1 to exit rather than overlapping.
+                        os.environ[system.ACTIVE_VAULT_TIMEOUT_MS_ENV] = "500"
+                        retry = _Flow()
+                        retry.response = None
+                        await system._raw_requestheaders(retry)
+                        self.assertIsNone(retry.response)
+                        self.assertEqual(
+                            "delayed-body-secret", retry.request.headers.get("Private-Token")
+                        )
+                        self.assertEqual(1, conc["peak"])
+                        self.assertEqual(2, conc["total"])
+                        self.assertEqual({}, system._active_vault_flights()._slots)
+
+                asyncio.run(scenario())
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=2)
+
+    def test_native_async_uds_reuses_keepalive_and_handles_concurrent_bursts(self) -> None:
+        system = _load_system_module()
+        self.addCleanup(system.done)
+        payload = _vault_payload(31, "keepalive-secret")
+        stats = {"accepts": 0, "requests": 0, "not_modified": 0}
+
+        async def handle_client(
+            reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        ) -> None:
+            stats["accepts"] += 1
+            try:
+                while True:
+                    try:
+                        head = await reader.readuntil(b"\r\n\r\n")
+                    except (asyncio.IncompleteReadError, ConnectionResetError):
+                        break
+                    stats["requests"] += 1
+                    lines = head.decode("latin-1").split("\r\n")
+                    headers = {
+                        k.strip().lower(): v.strip()
+                        for line in lines[1:]
+                        if ":" in line
+                        for k, v in [line.split(":", 1)]
+                    }
+                    if headers.get("if-none-match") == '"31"':
+                        stats["not_modified"] += 1
+                        resp = (
+                            b"HTTP/1.1 304 Not Modified\r\n"
+                            b'ETag: "31"\r\n'
+                            b"Connection: keep-alive\r\n"
+                            b"\r\n"
+                        )
+                    else:
+                        resp = (
+                            b"HTTP/1.1 200 OK\r\n"
+                            b'ETag: "31"\r\n'
+                            b"Content-Type: application/json\r\n"
+                            + f"Content-Length: {len(payload)}\r\n".encode("ascii")
+                            + b"Connection: keep-alive\r\n\r\n"
+                            + payload
+                        )
+                    writer.write(resp)
+                    await writer.drain()
+            finally:
+                writer.close()
+
+        async def scenario() -> None:
+            with tempfile.TemporaryDirectory(prefix="opensandbox-ka-") as tmp_dir:
+                socket_path = str(Path(tmp_dir) / "active.sock")
+                server = await asyncio.start_unix_server(handle_client, path=socket_path)
+                try:
+                    with mock.patch.dict(
+                        os.environ, {system.CREDENTIAL_PROXY_SOCKET_ENV: socket_path}
+                    ):
+                        os.environ.pop("OPENSANDBOX_EGRESS_PROFILE", None)
+                        system._set_fast_sandbox_mode_from_env()
+                        system._vault_cache = None
+
+                        for _ in range(6):
+                            flows = [_Flow() for _ in range(25)]
+                            for f in flows:
+                                f.response = None
+                            await asyncio.gather(
+                                *(system._raw_requestheaders(f) for f in flows)
+                            )
+                            for f in flows:
+                                self.assertIsNone(f.response)
+                                self.assertEqual(
+                                    "keepalive-secret",
+                                    f.request.headers.get("Private-Token"),
+                                )
+
+                        self.assertIsNone(system._active_vault_executor)
+                        self.assertEqual(1, stats["accepts"])
+                        self.assertGreaterEqual(stats["not_modified"], 1)
+                        self.assertEqual(
+                            1,
+                            len(system._active_vault_flights()._pool._idle.get(socket_path, ())),
+                        )
+                        system.done()
+                        self.assertIsNone(system._active_vault_flights_state)
+                finally:
+                    system.done()
+                    server.close()
+                    await server.wait_closed()
+
+        asyncio.run(scenario())
+
+    def test_native_async_uds_retries_stale_keepalive_and_handles_chunked_close(self) -> None:
+        system = _load_system_module()
+        self.addCleanup(system.done)
+        payload = _vault_payload(32, "stale-retry-secret")
+        stats = {"accepts": 0}
+
+        async def handle_client(
+            reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        ) -> None:
+            stats["accepts"] += 1
+            conn_num = stats["accepts"]
+            try:
+                head = await reader.readuntil(b"\r\n\r\n")
+                if conn_num == 1:
+                    # Advertise keep-alive, then close immediately after sending
+                    # so the next pooled request hits a stale EOF and must retry.
+                    resp = (
+                        b"HTTP/1.1 200 OK\r\n"
+                        b'ETag: "32"\r\n'
+                        + f"Content-Length: {len(payload)}\r\n".encode("ascii")
+                        + b"Connection: keep-alive\r\n\r\n"
+                        + payload
+                    )
+                    writer.write(resp)
+                    await writer.drain()
+                    return
+                if conn_num == 2:
+                    self.assertIn(b'If-None-Match: "32"', head)
+                    resp = (
+                        b"HTTP/1.1 304 Not Modified\r\n"
+                        b'ETag: "32"\r\n'
+                        b"Connection: keep-alive\r\n\r\n"
+                    )
+                    writer.write(resp)
+                    await writer.drain()
+                    # Serve a chunked + Connection: close response on the same socket.
+                    await reader.readuntil(b"\r\n\r\n")
+                    payload2 = _vault_payload(33, "chunked-secret")
+                    chunk_hdr = f"{len(payload2):x}\r\n".encode("ascii")
+                    resp2 = (
+                        b"HTTP/1.1 200 OK\r\n"
+                        b'ETag: "33"\r\n'
+                        b"Transfer-Encoding: chunked\r\n"
+                        b"Connection: close\r\n\r\n"
+                        + chunk_hdr
+                        + payload2
+                        + b"\r\n0\r\n\r\n"
+                    )
+                    writer.write(resp2)
+                    await writer.drain()
+            finally:
+                writer.close()
+
+        async def scenario() -> None:
+            with tempfile.TemporaryDirectory(prefix="opensandbox-stale-") as tmp_dir:
+                socket_path = str(Path(tmp_dir) / "active.sock")
+                server = await asyncio.start_unix_server(handle_client, path=socket_path)
+                try:
+                    with mock.patch.dict(
+                        os.environ, {system.CREDENTIAL_PROXY_SOCKET_ENV: socket_path}
+                    ):
+                        os.environ.pop("OPENSANDBOX_EGRESS_PROFILE", None)
+                        system._set_fast_sandbox_mode_from_env()
+                        system._vault_cache = None
+
+                        f1 = _Flow()
+                        f1.response = None
+                        await system._raw_requestheaders(f1)
+                        self.assertEqual("stale-retry-secret", f1.request.headers.get("Private-Token"))
+
+                        # Wait for the peer FIN to arrive on the idle pooled socket.
+                        await asyncio.sleep(0.02)
+
+                        f2 = _Flow()
+                        f2.response = None
+                        await system._raw_requestheaders(f2)
+                        self.assertIsNone(f2.response)
+                        self.assertEqual("stale-retry-secret", f2.request.headers.get("Private-Token"))
+                        self.assertEqual(2, stats["accepts"])
+
+                        f3 = _Flow()
+                        f3.response = None
+                        await system._raw_requestheaders(f3)
+                        self.assertIsNone(f3.response)
+                        self.assertEqual("chunked-secret", f3.request.headers.get("Private-Token"))
+                        # Connection: close must not be returned to the idle pool.
+                        self.assertEqual({}, system._active_vault_flights()._pool._idle)
+                finally:
+                    system.done()
+                    server.close()
+                    await server.wait_closed()
+
+        asyncio.run(scenario())
+
+    def test_native_async_uds_timeout_cancels_transport_and_separates_follower_budget(self) -> None:
+        system = _load_system_module()
+        self.addCleanup(system.done)
+        payload = _vault_payload(34, "budget-secret")
+        mode = {"stall_first": True, "calls": 0}
+        first_entered = asyncio.Event()
+
+        async def handle_client(
+            reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        ) -> None:
+            try:
+                while True:
+                    try:
+                        await reader.readuntil(b"\r\n\r\n")
+                    except (asyncio.IncompleteReadError, ConnectionResetError):
+                        break
+                    mode["calls"] += 1
+                    call_num = mode["calls"]
+                    if mode["stall_first"] and call_num == 1:
+                        writer.write(
+                            b"HTTP/1.1 200 OK\r\n"
+                            b'ETag: "34"\r\n'
+                            + f"Content-Length: {len(payload)}\r\n".encode("ascii")
+                            + b"Connection: keep-alive\r\n\r\n"
+                        )
+                        await writer.drain()
+                        await asyncio.sleep(1.0)
+                        return
+                    if not mode["stall_first"]:
+                        if call_num == 1:
+                            first_entered.set()
+                        # Each flight takes ~70ms: two sequential flights take ~140ms
+                        # (> 100ms single-flight budget, < 200ms follower budget).
+                        await asyncio.sleep(0.07)
+                    resp = (
+                        b"HTTP/1.1 200 OK\r\n"
+                        + f'ETag: "{34 + call_num}"\r\n'.encode("ascii")
+                        + f"Content-Length: {len(payload)}\r\n".encode("ascii")
+                        + b"Connection: keep-alive\r\n\r\n"
+                        + payload
+                    )
+                    writer.write(resp)
+                    await writer.drain()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            finally:
+                writer.close()
+
+        async def scenario() -> None:
+            with tempfile.TemporaryDirectory(prefix="opensandbox-budget-") as tmp_dir:
+                socket_path = str(Path(tmp_dir) / "active.sock")
+                server = await asyncio.start_unix_server(handle_client, path=socket_path)
+                try:
+                    with mock.patch.dict(
+                        os.environ,
+                        {
+                            system.CREDENTIAL_PROXY_SOCKET_ENV: socket_path,
+                            system.ACTIVE_VAULT_TIMEOUT_MS_ENV: "80",
+                        },
+                    ):
+                        os.environ.pop("OPENSANDBOX_EGRESS_PROFILE", None)
+                        system._set_fast_sandbox_mode_from_env()
+                        system._vault_cache = None
+
+                        timed_out = _Flow()
+                        timed_out.response = None
+                        timed_out.request.headers["Content-Length"] = "0"
+                        await system._raw_requestheaders(timed_out)
+                        self.assertEqual(503, timed_out.response.status_code)
+                        self.assertIsNone(system._vault_cache)
+                        self.assertEqual({}, system._active_vault_flights()._pool._idle)
+
+                        # Next request recovers immediately on a fresh connection.
+                        ok_flow = _Flow()
+                        ok_flow.response = None
+                        await system._raw_requestheaders(ok_flow)
+                        self.assertIsNone(ok_flow.response)
+                        self.assertEqual("budget-secret", ok_flow.request.headers.get("Private-Token"))
+
+                        # Separated slot[0] / slot[1] budgets: two 70ms sequential flights
+                        # both succeed when per-flight timeout is 120ms (total ~140ms < 240ms).
+                        mode["stall_first"] = False
+                        mode["calls"] = 0
+                        first_entered.clear()
+                        os.environ[system.ACTIVE_VAULT_TIMEOUT_MS_ENV] = "120"
+                        system._vault_cache = None
+
+                        leader_flow = _Flow()
+                        leader_flow.response = None
+                        leader_task = asyncio.create_task(system._raw_requestheaders(leader_flow))
+                        await asyncio.wait_for(first_entered.wait(), timeout=0.5)
+
+                        follower_flows = [_Flow() for _ in range(8)]
+                        for f in follower_flows:
+                            f.response = None
+                        follower_tasks = [
+                            asyncio.create_task(system._raw_requestheaders(f))
+                            for f in follower_flows
+                        ]
+                        await asyncio.gather(leader_task, *follower_tasks)
+                        self.assertIsNone(leader_flow.response)
+                        self.assertEqual("budget-secret", leader_flow.request.headers.get("Private-Token"))
+                        for f in follower_flows:
+                            self.assertIsNone(f.response)
+                            self.assertEqual("budget-secret", f.request.headers.get("Private-Token"))
+                        self.assertEqual(2, mode["calls"])
+                finally:
+                    system.done()
+                    server.close()
+                    await server.wait_closed()
+
+        asyncio.run(scenario())
+
+    def test_native_async_uds_mid_checkout_stale_retry_and_1xx_closes(self) -> None:
+        system = _load_system_module()
+        self.addCleanup(system.done)
+        payload = _vault_payload(35, "mid-checkout-secret")
+        stats = {"accepts": 0, "conn1_reqs": 0}
+
+        async def handle_client(
+            reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        ) -> None:
+            stats["accepts"] += 1
+            conn_num = stats["accepts"]
+            try:
+                if conn_num == 1:
+                    await reader.readuntil(b"\r\n\r\n")
+                    stats["conn1_reqs"] += 1
+                    resp = (
+                        b"HTTP/1.1 200 OK\r\n"
+                        b'ETag: "35"\r\n'
+                        + f"Content-Length: {len(payload)}\r\n".encode("ascii")
+                        + b"Connection: keep-alive\r\n\r\n"
+                        + payload
+                    )
+                    writer.write(resp)
+                    await writer.drain()
+                    # Keep the socket open so _pop_idle() checks it out as healthy,
+                    # then close immediately after receiving the second request head
+                    # to exercise the mid-checkout stale-retry branch.
+                    await reader.readuntil(b"\r\n\r\n")
+                    stats["conn1_reqs"] += 1
+                    return
+                if conn_num == 2:
+                    head = await reader.readuntil(b"\r\n\r\n")
+                    self.assertIn(b'If-None-Match: "35"', head)
+                    resp = (
+                        b"HTTP/1.1 304 Not Modified\r\n"
+                        b'ETag: "35"\r\n'
+                        b"Connection: keep-alive\r\n\r\n"
+                    )
+                    writer.write(resp)
+                    await writer.drain()
+                    # Next request receives an unexpected 1xx interim status and must
+                    # fail closed without returning the socket to the idle pool.
+                    await reader.readuntil(b"\r\n\r\n")
+                    writer.write(b"HTTP/1.1 100 Continue\r\n\r\n")
+                    await writer.drain()
+            finally:
+                writer.close()
+
+        async def scenario() -> None:
+            with tempfile.TemporaryDirectory(prefix="opensandbox-race-") as tmp_dir:
+                socket_path = str(Path(tmp_dir) / "active.sock")
+                server = await asyncio.start_unix_server(handle_client, path=socket_path)
+                try:
+                    with mock.patch.dict(
+                        os.environ, {system.CREDENTIAL_PROXY_SOCKET_ENV: socket_path}
+                    ):
+                        os.environ.pop("OPENSANDBOX_EGRESS_PROFILE", None)
+                        system._set_fast_sandbox_mode_from_env()
+                        system._vault_cache = None
+
+                        f1 = _Flow()
+                        f1.response = None
+                        await system._raw_requestheaders(f1)
+                        self.assertEqual("mid-checkout-secret", f1.request.headers.get("Private-Token"))
+
+                        f2 = _Flow()
+                        f2.response = None
+                        await system._raw_requestheaders(f2)
+                        self.assertIsNone(f2.response)
+                        self.assertEqual("mid-checkout-secret", f2.request.headers.get("Private-Token"))
+                        self.assertEqual(2, stats["conn1_reqs"])
+                        self.assertEqual(2, stats["accepts"])
+
+                        f3 = _Flow()
+                        f3.response = None
+                        f3.request.headers["Content-Length"] = "0"
+                        await system._raw_requestheaders(f3)
+                        self.assertEqual(503, f3.response.status_code)
+                        self.assertEqual({}, system._active_vault_flights()._pool._idle)
+                finally:
+                    system.done()
+                    server.close()
+                    await server.wait_closed()
+
+        asyncio.run(scenario())
+
+    def test_native_async_uds_large_snapshot_over_8mib_offloads_and_dedups_variants(self) -> None:
+        system = _load_system_module()
+        self.addCleanup(system.done)
+        shared_secret = "k" * 4096
+        bindings = [
+            {
+                "name": f"b-{i}",
+                "match": {
+                    "schemes": ["https"],
+                    "hosts": [f"svc-{i}.example.com"],
+                    "methods": ["GET"],
+                    "paths": ["/*"],
+                },
+                "substitutions": [
+                    {
+                        "placeholder": f"__PLACEHOLDER_{i}__",
+                        "value": shared_secret,
+                        "in": ["header"],
+                    }
+                ],
+            }
+            for i in range(2150)
+        ]
+        redactions = sorted(
+            system._active_snapshot_substitution_redaction_variants(shared_secret)
+            | {f"__PLACEHOLDER_{i}__" for i in range(2150)}
+        )
+        large_payload = json.dumps(
+            {"revision": 36, "bindings": bindings, "redactions": redactions}
+        ).encode("utf-8")
+        self.assertGreater(len(large_payload), 8 * 1024 * 1024)
+
+        async def handle_client(
+            reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        ) -> None:
+            try:
+                await reader.readuntil(b"\r\n\r\n")
+                resp = (
+                    b"HTTP/1.1 200 OK\r\n"
+                    b'ETag: "36"\r\n'
+                    b"Content-Type: application/json\r\n"
+                    + f"Content-Length: {len(large_payload)}\r\n".encode("ascii")
+                    + b"Connection: keep-alive\r\n\r\n"
+                    + large_payload
+                )
+                writer.write(resp)
+                await writer.drain()
+            finally:
+                writer.close()
+
+        async def scenario() -> None:
+            with tempfile.TemporaryDirectory(prefix="opensandbox-large-") as tmp_dir:
+                socket_path = str(Path(tmp_dir) / "active.sock")
+                server = await asyncio.start_unix_server(handle_client, path=socket_path)
+                try:
+                    with mock.patch.dict(
+                        os.environ, {system.CREDENTIAL_PROXY_SOCKET_ENV: socket_path}
+                    ):
+                        os.environ.pop("OPENSANDBOX_EGRESS_PROFILE", None)
+                        system._set_fast_sandbox_mode_from_env()
+                        system._vault_cache = None
+
+                        started = time.monotonic()
+                        flow = _Flow()
+                        flow.response = None
+                        await system._raw_requestheaders(flow)
+                        elapsed = time.monotonic() - started
+                        self.assertIsNone(flow.response)
+                        self.assertIsNotNone(system._vault_cache)
+                        self.assertEqual(36, system._vault_cache.revision)
+                        self.assertEqual(2150, len(system._vault_cache.bindings))
+                        self.assertIsNotNone(system._active_vault_executor)
+                        self.assertLess(elapsed, 2.0)
+                finally:
+                    system.done()
+                    server.close()
+                    await server.wait_closed()
+
+        asyncio.run(scenario())

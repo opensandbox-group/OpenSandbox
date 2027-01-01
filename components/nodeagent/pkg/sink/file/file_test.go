@@ -22,6 +22,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -76,6 +77,37 @@ func (s *failFinalCheckpointStore) PutSinkStream(sinkName string, stream state.S
 		return errors.New("injected final checkpoint failure")
 	}
 	return s.DB.PutSinkStream(sinkName, stream)
+}
+
+// failFirstAppendStore fails the append that would open the given generation's
+// data, which leaves that generation open and empty.
+type failFirstAppendStore struct {
+	*state.DB
+	generation uint64
+	failed     bool
+}
+
+func (s *failFirstAppendStore) PutSinkStream(sinkName string, stream state.SinkStream) error {
+	if !s.failed && stream.AppendIntent != nil && stream.Generation == s.generation {
+		s.failed = true
+		return errors.New("injected append intent failure")
+	}
+	return s.DB.PutSinkStream(sinkName, stream)
+}
+
+// tornMarkerStore leaves a partly written temporary marker once its intent is
+// stored, as a failed write does.
+type tornMarkerStore struct {
+	*state.DB
+	torn bool
+}
+
+func (s *tornMarkerStore) PutSinkStream(sinkName string, stream state.SinkStream) error {
+	if err := s.DB.PutSinkStream(sinkName, stream); err != nil || s.torn || stream.MarkerIntent == nil {
+		return err
+	}
+	s.torn = true
+	return os.WriteFile(stream.MarkerIntent.TempPath, []byte("{"), 0o640)
 }
 
 type failGenerationTransitionStore struct {
@@ -573,6 +605,119 @@ func TestDurableFileFinalizeClosesRestoredGeneration(t *testing.T) {
 	}
 	if value.Objects[0].CRC64 == "" || value.Objects[0].CRC64 != stream.ClosedObjects[0].CRC64 {
 		t.Fatalf("marker crc=%q stream crc=%q", value.Objects[0].CRC64, stream.ClosedObjects[0].CRC64)
+	}
+}
+
+func TestDurableFileFinalizeDropsEmptyGeneration(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		generation uint64
+		restart    bool
+	}{
+		{name: "first generation"},
+		{name: "first generation after restart", restart: true},
+		{name: "later generation", generation: 1},
+		{name: "later generation after restart", generation: 1, restart: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			root := t.TempDir()
+			db, err := state.Open(t.TempDir(), "target", 1<<20)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			resource := api.Resource{SandboxID: "sb", ClusterName: "prod-a", Namespace: "ns", PodName: "pod", PodUID: "uid", NodeName: "node", Container: "sandbox"}
+			streamRef := api.StreamRef{ID: "container-logs/uid/sandbox", Kind: api.RecordKindContainerLog}
+			batch := func(id string) api.Batch {
+				return api.Batch{StreamRef: streamRef, Metadata: testContainerLogMetadata(), Items: []api.BatchItem{{RecordID: id, Record: api.Record{Kind: api.RecordKindContainerLog, Timestamp: time.Date(2026, 7, 23, 10, 0, 0, 0, time.UTC), Body: []byte(id), Resource: resource, Attributes: map[string]string{"stream": "stdout"}}}}}
+			}
+			// Every batch needs a generation of its own.
+			cfg := fileConfig{Root: root, ClusterID: "prod-a", MaxFileBytes: int64(len(lineBytes(batch("r0")))), MaxFiles: 4, MaxTotalBytes: 1 << 24}
+			sink, err := newFileSink(cfg, &failFirstAppendStore{DB: db, generation: test.generation})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for index := uint64(0); index < test.generation; index++ {
+				if err := sink.Consume(context.Background(), batch("r0")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := sink.Consume(context.Background(), batch("r1")); err == nil || !strings.Contains(err.Error(), "injected append intent failure") {
+				t.Fatalf("consume error=%v", err)
+			}
+			if test.restart {
+				if err := sink.Close(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+				if sink, err = newFileSink(cfg, db); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			finalize := func(revision, wantObjects uint64) {
+				t.Helper()
+				request := api.FinalizeRequest{FinalizeID: "finalize", TargetID: "target", StreamRef: streamRef, Revision: revision, CoverageStartedAt: time.Date(2026, 7, 23, 9, 58, 0, 0, time.UTC), Resource: resource, Metadata: testContainerLogMetadata(), FinalizedAt: time.Date(2026, 7, 23, 10, 5, 0, 0, time.UTC)}
+				if err := sink.Finalize(context.Background(), request); err != nil {
+					t.Fatalf("finalize revision %d: %v", revision, err)
+				}
+				raw, err := os.ReadFile(filepath.Join(root, "prod-a", "ns", "sb", "uid", fmt.Sprintf("sandbox.finalized.%d.json", revision)))
+				if err != nil {
+					t.Fatal(err)
+				}
+				value, err := marker.Decode(raw)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if uint64(len(value.Objects)) != wantObjects {
+					t.Fatalf("revision %d objects=%+v, want %d", revision, value.Objects, wantObjects)
+				}
+			}
+			finalize(1, test.generation)
+			files, err := filepath.Glob(filepath.Join(root, "prod-a", "ns", "sb", "uid", "*.log*"))
+			if err != nil || uint64(len(files)) != test.generation {
+				t.Fatalf("data files=%v err=%v", files, err)
+			}
+
+			// A revision without new data, then late data in the dropped generation.
+			finalize(2, test.generation)
+			if err := sink.Consume(context.Background(), batch("r2")); err != nil {
+				t.Fatal(err)
+			}
+			finalize(3, test.generation+1)
+		})
+	}
+}
+
+func TestDurableFileFinalizeRetriesPartialTemporaryMarker(t *testing.T) {
+	root := t.TempDir()
+	db, err := state.Open(t.TempDir(), "target", 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	sink, err := newFileSink(fileConfig{Root: root, ClusterID: "prod-a", MaxFileBytes: 1 << 20, MaxFiles: 4, MaxTotalBytes: 1 << 24}, &tornMarkerStore{DB: db})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resource := api.Resource{SandboxID: "sb", ClusterName: "prod-a", Namespace: "ns", PodName: "pod", PodUID: "uid", NodeName: "node", Container: "sandbox"}
+	streamRef := api.StreamRef{ID: "container-logs/uid/sandbox", Kind: api.RecordKindContainerLog}
+	batch := api.Batch{StreamRef: streamRef, Metadata: testContainerLogMetadata(), Items: []api.BatchItem{{RecordID: "r1", Record: api.Record{Kind: api.RecordKindContainerLog, Timestamp: time.Date(2026, 7, 23, 10, 0, 0, 0, time.UTC), Body: []byte("data"), Resource: resource, Attributes: map[string]string{"stream": "stdout"}}}}}
+	if err := sink.Consume(context.Background(), batch); err != nil {
+		t.Fatal(err)
+	}
+	request := api.FinalizeRequest{FinalizeID: "finalize", TargetID: "target", StreamRef: streamRef, Revision: 1, CoverageStartedAt: time.Date(2026, 7, 23, 9, 58, 0, 0, time.UTC), Resource: resource, Metadata: batch.Metadata, FinalizedAt: time.Date(2026, 7, 23, 10, 5, 0, 0, time.UTC)}
+	if err := sink.Finalize(context.Background(), request); err == nil {
+		t.Fatal("finalize succeeded over a partly written temporary marker")
+	}
+	if err := sink.Finalize(context.Background(), request); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	raw, err := os.ReadFile(filepath.Join(root, "prod-a", "ns", "sb", "uid", "sandbox.finalized.1.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := marker.Decode(raw); err != nil {
+		t.Fatal(err)
 	}
 }
 

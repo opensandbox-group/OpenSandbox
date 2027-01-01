@@ -286,7 +286,13 @@ def test_background_tasks_start_root_spans_and_propagate_to_fastpath(span_export
         id="sbx-1", status=SandboxStatus(state="Running"),
         expiresAt=datetime.now(timezone.utc) + timedelta(minutes=5), createdAt=datetime.now(timezone.utc),
     )
-    sbx_svc.renew_expiration.side_effect = lambda sid, _: fp_client.get_sandbox("ns-1", sid)
+
+    def renew(sid, request, *, extend_only):
+        assert extend_only
+        fp_client.get_sandbox("ns-1", sid)
+        return request
+
+    sbx_svc.renew_expiration.side_effect = renew
     ext_svc = MagicMock()
     ext_svc.get_access_renew_extend_seconds.return_value = 600
     assert AccessRenewController(sbx_svc, ext_svc)._try_renew_sync("sbx-1", source="redis_queue", namespace="ns-1") is True

@@ -219,6 +219,7 @@ def _binding(value: Any, redactions: set[str]) -> tuple[str, set[str]]:
             or key in _RESERVED_HEADERS
             or key in seen_headers
             or type(header_value) is not str
+            or any(c in header_value for c in "\r\n\x00")
             or header_value
             and header_value not in redactions
         ):
@@ -236,7 +237,11 @@ def _binding(value: Any, redactions: set[str]) -> tuple[str, set[str]]:
         }:
             raise _Invalid
         placeholder, rendered = substitution["placeholder"], substitution["value"]
-        if type(placeholder) is not str or not placeholder or type(rendered) is not str:
+        if (
+            type(placeholder) is not str
+            or not placeholder.strip()
+            or type(rendered) is not str
+        ):
             raise _Invalid
         _strings(
             substitution["in"],
@@ -258,7 +263,7 @@ def _binding(value: Any, redactions: set[str]) -> tuple[str, set[str]]:
     return name, selectors
 
 
-def _validate(snapshot: Snapshot) -> None:
+def _validate(snapshot: Snapshot) -> tuple[str, ...]:
     if (
         type(snapshot) is not Snapshot
         or hashlib.sha256(snapshot.payload).hexdigest() != snapshot.revision.digest
@@ -284,8 +289,9 @@ def _validate(snapshot: Snapshot) -> None:
     if type(bindings) is not list or not bindings and redactions:
         raise _Invalid
     names, derived = [], set()
+    redaction_set = set(redactions)
     for binding in bindings:
-        name, selectors = _binding(binding, set(redactions))
+        name, selectors = _binding(binding, redaction_set)
         names.append(name)
         derived.update(selectors)
     if names != sorted(names) or len(names) != len(set(names)):
@@ -297,14 +303,21 @@ def _validate(snapshot: Snapshot) -> None:
     expected_state = "active" if bindings else "active-empty"
     if value["state"] != expected_state or bindings and value["vaultRevision"] == 0:
         raise _Invalid
+    return tuple(selectors)
+
+
+def validate_and_extract_tls_selectors(snapshot: Snapshot) -> tuple[str, ...]:
+    """Validate one immutable payload and return its canonical TLS host selectors."""
+    selectors: tuple[str, ...] | None = None
+    try:
+        selectors = _validate(snapshot)
+    except Exception:  # noqa: BLE001 - payload and rendered values are secret-bearing
+        selectors = None
+    if selectors is None:
+        raise DecisionSnapshotError("invalid credential decision snapshot")
+    return selectors
 
 
 def validate(snapshot: Snapshot) -> None:
     """Validate one immutable payload for use as a Receiver callback."""
-    valid = True
-    try:
-        _validate(snapshot)
-    except Exception:  # noqa: BLE001 - payload and rendered values are secret-bearing
-        valid = False
-    if not valid:
-        raise DecisionSnapshotError("invalid credential decision snapshot")
+    validate_and_extract_tls_selectors(snapshot)

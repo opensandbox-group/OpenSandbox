@@ -24,8 +24,9 @@ from opensandbox.models.templates import (
     TemplateFilter,
     TemplateReadiness,
 )
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
+from opensandbox_cli.client import ClientContext
 from opensandbox_cli.utils import (
     KEY_VALUE,
     handle_errors,
@@ -34,6 +35,51 @@ from opensandbox_cli.utils import (
     prepare_output,
     validation_message,
 )
+
+
+def _check_fields(
+    data: dict, model: type[BaseModel], path: str, prefix: str = ""
+) -> None:
+    known = set(model.model_fields) | {
+        field.alias for field in model.model_fields.values() if field.alias
+    }
+    unknown = sorted(set(data) - known)
+    if unknown:
+        fields = ", ".join(f"{prefix}{key}" for key in unknown)
+        raise click.ClickException(
+            f"Request file '{path}' has unsupported fields: {fields}."
+        )
+
+
+def _load_template_request(path: str) -> CreateTemplateRequest:
+    data = load_json_object(path)
+    _check_fields(data, CreateTemplateRequest, path)
+    readiness = data.get("readiness")
+    warmup_key = "warmupSeconds"
+    if isinstance(readiness, dict):
+        _check_fields(readiness, TemplateReadiness, path, prefix="readiness.")
+        # The SDK prefers the alias even when its value is null.
+        if warmup_key not in readiness:
+            warmup_key = "warmup_seconds"
+        if isinstance(readiness.get(warmup_key), bool):
+            raise click.ClickException(
+                f"Request file field 'readiness.{warmup_key}' in '{path}' cannot be a boolean."
+            )
+
+    try:
+        request = CreateTemplateRequest.model_validate(data)
+    except ValidationError as exc:
+        raise click.ClickException(
+            f"Invalid request file '{path}': {validation_message(exc)}"
+        ) from exc
+
+    if request.readiness is not None:
+        seconds = request.readiness.warmup_seconds
+        if seconds is not None and seconds < 0:
+            raise click.ClickException(
+                f"Request file field 'readiness.{warmup_key}' in '{path}' must be a non-negative integer."
+            )
+    return request
 
 
 @click.group("template", invoke_without_command=True)
@@ -114,7 +160,7 @@ def template_group(ctx: click.Context) -> None:
 @click.pass_obj
 @handle_errors
 def template_create(
-    obj,
+    obj: ClientContext,
     image: str | None,
     publish: str | None,
     resources_kv: tuple[tuple[str, str], ...],
@@ -154,30 +200,13 @@ def template_create(
             raise click.ClickException(
                 f"--file cannot be combined with: {', '.join(file_conflicts)}."
             )
-        data = load_json_object(request_file)
-        known_fields = set(CreateTemplateRequest.model_fields) | {
-            field.alias
-            for field in CreateTemplateRequest.model_fields.values()
-            if field.alias
-        }
-        unknown = sorted(set(data) - known_fields)
-        if unknown:
-            raise click.ClickException(
-                f"Request file '{request_file}' has unsupported fields: "
-                f"{', '.join(unknown)}."
-            )
-        try:
-            request = CreateTemplateRequest.model_validate(data)
-        except ValidationError as exc:
-            raise click.ClickException(
-                f"Invalid request file '{request_file}': {validation_message(exc)}"
-            ) from exc
+        request = _load_template_request(request_file)
     else:
-        if image is None or publish is None:
+        if not image or not image.strip() or not publish or not publish.strip():
             missing = [
                 name
                 for name, value in (("--image", image), ("--publish", publish))
-                if not value
+                if not value or not value.strip()
             ]
             raise click.ClickException(
                 f"Missing required options: {', '.join(missing)} (or pass --file)."
@@ -218,7 +247,7 @@ def template_create(
 @output_option("table", "json", "yaml")
 @click.pass_obj
 @handle_errors
-def template_get(obj, template_id: str, output_format: str | None) -> None:
+def template_get(obj: ClientContext, template_id: str, output_format: str | None) -> None:
     """Get template details including its latest build status."""
     prepare_output(obj, output_format, allowed=("table", "json", "yaml"), fallback="table")
     mgr = obj.get_manager()
@@ -257,7 +286,7 @@ def template_get(obj, template_id: str, output_format: str | None) -> None:
 @click.pass_obj
 @handle_errors
 def template_list(
-    obj,
+    obj: ClientContext,
     metadata_kv: tuple[tuple[str, str], ...],
     page: int | None,
     page_size: int | None,
@@ -318,7 +347,7 @@ def template_list(
 @output_option("table", "json", "yaml")
 @click.pass_obj
 @handle_errors
-def template_delete(obj, template_id: str, output_format: str | None) -> None:
+def template_delete(obj: ClientContext, template_id: str, output_format: str | None) -> None:
     """Delete a template by ID. Running sandboxes are unaffected."""
     prepare_output(obj, output_format, allowed=("table", "json", "yaml"), fallback="table")
     mgr = obj.get_manager()

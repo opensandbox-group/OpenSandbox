@@ -17,6 +17,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+import yaml
 from fastapi import HTTPException
 from kubernetes.client import ApiException
 
@@ -142,6 +143,76 @@ class TestAgentSandboxProvider:
         assert "initContainers" in body["spec"]["podTemplate"]["spec"]
         assert "containers" in body["spec"]["podTemplate"]["spec"]
         assert "volumes" in body["spec"]["podTemplate"]["spec"]
+
+    @pytest.mark.parametrize(
+        "target, action, expected",
+        [
+            (
+                "sandbox",
+                {"httpGet": {"path": "/ping", "port": 8080}},
+                {"httpGet": {"path": "/ping", "port": 8080}},
+            ),
+            (
+                "sandbox",
+                {"httpGet": {"path": "/ping", "port": "execd"}},
+                {"httpGet": {"path": "/ping", "port": 44772}},
+            ),
+            ("sandbox", {"tcpSocket": {"port": "execd"}}, {"tcpSocket": {"port": 44772}}),
+            ("sandbox", {"tcpSocket": {"port": "metrics"}}, {"tcpSocket": {"port": "metrics"}}),
+            ("sandbox", {"exec": {"command": ["true"]}}, {"exec": {"command": ["true"]}}),
+            ("sandbox", None, None),
+            ("other", {"tcpSocket": {"port": 8080}}, None),
+        ],
+        ids=["numeric", "named-http", "named-tcp", "sidecar-port", "exec", "absent", "other"],
+    )
+    def test_create_workload_template_readiness_probe(
+        self, mock_k8s_client, tmp_path, target, action, expected
+    ):
+        containers = [
+            {
+                "name": "sidecar",
+                "ports": [{"name": "metrics", "containerPort": 9000}],
+                "readinessProbe": {"tcpSocket": {"port": 9000}},
+            },
+            {
+                "name": target,
+                "image": "template:test",
+                "ports": [{"name": "execd", "containerPort": 44772}],
+            },
+        ]
+        if action:
+            containers[1]["readinessProbe"] = {**action, "periodSeconds": 3}
+        template = {"spec": {"podTemplate": {"spec": {"containers": containers}}}}
+        path = tmp_path / "agent_template.yaml"
+        path.write_text(yaml.safe_dump(template))
+        config = _app_config()
+        assert config.agent_sandbox is not None
+        config.agent_sandbox.template_file = str(path)
+        provider = AgentSandboxProvider(mock_k8s_client, config)
+        mock_k8s_client.create_custom_object.return_value = {
+            "metadata": {"name": "test-id", "uid": "test-uid"}
+        }
+
+        provider.create_workload(
+            sandbox_id="test-id",
+            namespace="test-ns",
+            image_spec=ImageSpec(uri="python:3.11", auth=None),
+            entrypoint=["/bin/bash"],
+            env={},
+            resource_limits={},
+            labels={},
+            expires_at=None,
+            execd_image="execd:latest",
+        )
+
+        body = mock_k8s_client.create_custom_object.call_args.kwargs["body"]
+        (container,) = body["spec"]["podTemplate"]["spec"]["containers"]
+        assert container["image"] == "python:3.11"
+        assert provider.template_manager.get_base_template() == template
+        if expected is None:
+            assert "readinessProbe" not in container
+        else:
+            assert container["readinessProbe"] == {**expected, "periodSeconds": 3}
 
     @pytest.mark.parametrize("expires_at", [None, datetime(2026, 12, 31, tzinfo=timezone.utc)])
     def test_create_workload_overrides_template_lifecycle(self, mock_k8s_client, expires_at):
@@ -466,6 +537,14 @@ spec:
 
         assert exc_info.value.status == 500
 
+    def test_delete_workload_returns_deleted_object(self, mock_k8s_client):
+        provider = AgentSandboxProvider(mock_k8s_client)
+        workload = {"metadata": {"name": "sandbox-test-id"}}
+        mock_k8s_client.get_custom_object.return_value = workload
+
+        assert provider.delete_workload("test-id", "test-ns") is workload
+        assert mock_k8s_client.delete_custom_object.call_args.kwargs["name"] == "sandbox-test-id"
+
     def test_update_expiration_patches_spec(self, mock_k8s_client):
         provider = AgentSandboxProvider(mock_k8s_client)
         mock_k8s_client.get_custom_object.return_value = {"metadata": {"name": "sandbox-test-id"}}
@@ -755,6 +834,38 @@ spec:
 
         assert result["state"] == "Failed"
         assert result["reason"] == "PodFailed"
+
+    @pytest.mark.parametrize(
+        "metadata, observed, status, expected",
+        [
+            ({"generation": 2}, {"observedGeneration": 2}, "False", "Failed"),
+            ({"generation": 2}, {"observedGeneration": 1}, "False", "Pending"),
+            ({"generation": 2}, {}, "False", "Pending"),
+            ({}, {}, "False", "Pending"),
+            ({"generation": 2}, {"observedGeneration": 2}, "Unknown", "Pending"),
+        ],
+    )
+    def test_invalid_configuration_requires_current_ready_false(
+        self, mock_k8s_client, metadata, observed, status, expected
+    ):
+        provider = AgentSandboxProvider(mock_k8s_client)
+        ready = {
+            "type": "Ready",
+            "status": status,
+            "reason": "InvalidConfiguration",
+            "message": "spec.containers[0].resources.requests: invalid value",
+            "lastTransitionTime": "2025-12-31T10:00:00Z",
+            **observed,
+        }
+        result = provider.get_status({"metadata": metadata, "status": {"conditions": [ready]}})
+
+        assert result["state"] == expected
+        assert result["reason"] == "InvalidConfiguration"
+        assert result["last_transition_at"] == ready["lastTransitionTime"]
+        if expected == "Failed":
+            assert "configuration" in result["message"]
+            assert "spec.containers" not in result["message"]
+        mock_k8s_client.list_pods.assert_not_called()
 
     def test_get_status_falls_back_to_pod_state(self, mock_k8s_client):
         provider = AgentSandboxProvider(mock_k8s_client)
@@ -1117,6 +1228,18 @@ spec:
 
         mock_k8s_client.patch_custom_object.assert_not_called()
 
+    def test_pause_sandbox_rejects_sandbox_being_deleted(self, mock_k8s_client):
+        """A Sandbox being deleted keeps its Ready condition until it is gone."""
+        provider = AgentSandboxProvider(mock_k8s_client)
+        sandbox = self._running_sandbox()
+        sandbox["metadata"]["deletionTimestamp"] = "2026-12-10T10:33:47Z"
+        mock_k8s_client.get_custom_object.return_value = sandbox
+
+        with pytest.raises(ValueError, match="being deleted"):
+            provider.pause_sandbox("test-id", "test-ns")
+
+        mock_k8s_client.patch_custom_object.assert_not_called()
+
     def test_pause_sandbox_terminated_rejects(self, mock_k8s_client):
         """Pause rejected with the public state name when Terminated."""
         provider = AgentSandboxProvider(mock_k8s_client)
@@ -1155,6 +1278,18 @@ spec:
 
         with pytest.raises(ValueError, match="not found"):
             provider.pause_sandbox("test-id", "test-ns")
+
+    def test_resume_sandbox_rejects_sandbox_being_deleted(self, mock_k8s_client):
+        provider = AgentSandboxProvider(mock_k8s_client)
+        sandbox = self._paused_sandbox()
+        sandbox["metadata"]["deletionTimestamp"] = "2026-12-10T10:33:47Z"
+        mock_k8s_client.get_custom_object.return_value = sandbox
+
+        with pytest.raises(ValueError, match="being deleted"):
+            provider.resume_sandbox("test-id", "test-ns")
+
+        mock_k8s_client.patch_custom_object.assert_not_called()
+        mock_k8s_client.create_secret.assert_not_called()
 
     def test_resume_sandbox_paused_allows(self, mock_k8s_client):
         """Resume allowed when the sandbox is paused; patches spec.operatingMode=Running."""
@@ -1904,3 +2039,40 @@ class TestAgentSandboxProviderEgress:
         assert provider.create_pool_service("test-ns") is None
         assert provider.get_allocation({}) is None
         assert provider.get_allocated_pod_names({}) == []
+
+    def test_create_workload_keeps_secure_access_annotation_on_cr_only(
+        self, mock_k8s_client
+    ):
+        from opensandbox_server.services.constants import (
+            SANDBOX_SECURE_ACCESS_ANNOTATION_KEY,
+            SANDBOX_SECURE_ACCESS_TOKEN_METADATA_KEY,
+        )
+
+        mock_k8s_client.create_custom_object.return_value = {
+            "metadata": {"name": "sandbox-1234", "uid": "uid-agent-sec"}
+        }
+        provider = AgentSandboxProvider(mock_k8s_client)
+        provider.create_workload(
+            sandbox_id="1234",
+            namespace="test-ns",
+            image_spec=ImageSpec(uri="python:3.11"),
+            entrypoint=["sleep", "infinity"],
+            env={"EXECD_ACCESS_TOKEN": "fallback-tok"},
+            resource_limits={"cpu": "500m", "memory": "512Mi"},
+            labels={"opensandbox.io/id": "1234"},
+            annotations={
+                SANDBOX_SECURE_ACCESS_ANNOTATION_KEY: "v1:a",
+                "custom.example.com/keep": "yes",
+            },
+            expires_at=None,
+            execd_image="ghcr.io/opensandbox/execd:test",
+        )
+
+        body = mock_k8s_client.create_custom_object.call_args.kwargs["body"]
+        cr_annotations = body["metadata"]["annotations"]
+        pod_metadata = body["spec"]["podTemplate"]["metadata"]
+        pod_annotations = pod_metadata.get("annotations") or {}
+        assert cr_annotations[SANDBOX_SECURE_ACCESS_ANNOTATION_KEY] == "v1:a"
+        assert SANDBOX_SECURE_ACCESS_TOKEN_METADATA_KEY not in cr_annotations
+        assert SANDBOX_SECURE_ACCESS_ANNOTATION_KEY not in pod_annotations
+        assert SANDBOX_SECURE_ACCESS_TOKEN_METADATA_KEY not in pod_annotations

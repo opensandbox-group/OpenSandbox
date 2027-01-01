@@ -213,8 +213,9 @@ Notes:
 - Each running process should use a unique `owner_id`; it identifies the primary lock owner and is not the pool identifier.
 - All nodes sharing one pool must use the same creation and warmup definition. If that definition changes, use a new `pool_name` or `key_prefix` and drain the old pool.
 - `resize(max_idle)` can be called from any node. The call returns after the new idle target is stored in the shared state store; the current primary applies replenish or shrink work during periodic reconcile.
+- `SandboxPoolAsync.shutdown(graceful=True)` stops new reconciliation ticks and lets the current tick finish within the shared `drain_timeout` budget. This includes pending store replies and deletes for idle sandboxes removed during shrink or near expiry. If the deadline expires or a store reply is lost after removal, a sandbox may still consume quota until it expires or is removed manually.
 - Use `resize(0)` and wait for `snapshot().idle_count == 0` to drain a distributed idle buffer. `release_all_idle()` is only a best-effort cleanup pass in distributed mode because another primary may put new idle sandboxes concurrently unless the shared target has already been reduced.
-- `release_all_idle()` preserves the original serial cleanup behavior. Use `release_all_idle_parallel(max_workers=50)` for bounded parallel cleanup. The parallel method requires a positive worker count and returns only after every ID drained from the store has received a best-effort kill attempt.
+- `release_all_idle()` releases one sandbox at a time. If the async caller cancels while a claim is in flight, the pool waits for the store reply and a best-effort delete of any returned ID before propagating cancellation. It leaves subsequent IDs in the store. Cancellation adds no separate deadline, so configure finite store and manager request timeouts. A lost store reply can leave the removed ID unknown. Use `release_all_idle_parallel(max_workers=50)` for bounded parallel cleanup. The parallel method requires a positive worker count and returns only after every ID drained from the store has received a best-effort kill attempt.
 - Configure `primary_lock_ttl` greater than `warmup_ready_timeout` plus expected warmup preparer time and buffer.
 - Redis outages are surfaced as pool state store errors. The pool fails closed; it does not bypass shared state.
 
@@ -348,6 +349,29 @@ result = await sandbox.commands.run(
 # execution
 print(f"exit_code: {result.exit_code}")
 ```
+
+#### Cancelling a foreground command on disconnect
+
+By default, closing the output stream leaves the remote command running. Pass
+`RunCommandOpts(cancel_on_disconnect=True)` to have execd cancel a foreground
+command when the HTTP/SSE client disconnects. Background commands stay
+detached even when the option is set.
+
+```python
+from datetime import timedelta
+from opensandbox.models.execd import RunCommandOpts
+
+await sandbox.commands.run(
+    "sleep 30",
+    opts=RunCommandOpts(cancel_on_disconnect=True, timeout=timedelta(seconds=45)),
+)
+```
+
+The option is sent as `cancel_on_disconnect` in the execd request. Only
+foreground `/command` and `/code` executions honor it: `/session/run` and
+isolated `/run` ignore it, older execd versions ignore the unknown field, and
+the disconnect must reach execd (an intermediate proxy may keep the stream
+open). Default behavior is unchanged when the option is omitted.
 
 ### 4. Comprehensive File Operations
 
@@ -730,6 +754,12 @@ await sandbox.credential_vault.create(
         )
     ],
 )
+```
+
+To verify incoming `OpenSandbox-Egress-Credential` ES512 caller tokens inside a Python HTTPS resolver with `opensandbox.resolver_auth.CredentialVaultCallerAuth`, install the optional extra:
+
+```bash
+pip install "opensandbox[resolver-auth]"
 ```
 
 See [Credential Vault](../../../docs/guides/credential-vault.md) for auth types, binding guidance, and Git/curl examples.

@@ -18,6 +18,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -48,7 +50,7 @@ func (c *Controller) newCommandID(request *ExecuteCodeRequest) string {
 }
 
 // tailStdPipe streams appended log data until the process finishes.
-func (c *Controller) tailStdPipe(file string, onExecute func(text string), done <-chan struct{}) {
+func (c *Controller) tailStdPipe(file string, onExecute func(text string), done <-chan struct{}) error {
 	var tail commandOutputTail
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
@@ -56,12 +58,32 @@ func (c *Controller) tailStdPipe(file string, onExecute func(text string), done 
 	for {
 		select {
 		case <-done:
-			tail.read(file, onExecute, true)
-			return
+			return tail.read(file, onExecute, true)
 		case <-ticker.C:
-			tail.read(file, onExecute, false)
+			// A later poll can resume from the last byte consumed.
+			_ = tail.read(file, onExecute, false)
 		}
 	}
+}
+
+// Keep file paths in the server log, out of command status and SSE events.
+func commandOutputErrors(session string, stdoutErr, stderrErr error) []string {
+	var messages []string
+	report := func(stream string, err error) {
+		if err == nil {
+			return
+		}
+		log.ErrorWithCommandID(session, "command: %s output unavailable: %v", stream, err)
+		op := "read"
+		var pathErr *os.PathError
+		if errors.As(err, &pathErr) {
+			op = pathErr.Op
+		}
+		messages = append(messages, fmt.Sprintf("failed to %s %s", op, stream))
+	}
+	report("stdout", stdoutErr)
+	report("stderr", stderrErr)
+	return messages
 }
 
 func (c *Controller) getCommandKernel(sessionID string) *commandKernel {
@@ -77,9 +99,8 @@ func (c *Controller) storeCommandKernel(sessionID string, kernel *commandKernel)
 	c.commandClientMap.Store(sessionID, kernel)
 }
 
-// stdLogDescriptor creates temporary files for capturing command output.
-// It ensures the temp directory exists before opening files, so that commands
-// continue to work even after the /tmp directory has been removed and recreated.
+// Recheck the output directory on each command because a workload can remove
+// or replace it after execd starts.
 func (c *Controller) stdLogDescriptor(session string) (io.WriteCloser, io.WriteCloser, error) {
 	logDir := c.commandOutputDir()
 	if err := ensurePrivateCommandOutputDir(logDir); err != nil {
@@ -109,6 +130,9 @@ func (c *Controller) combinedOutputDescriptor(session string) (io.WriteCloser, e
 }
 
 func (c *Controller) commandOutputDir() string {
+	if c.outputDir != "" {
+		return c.outputDir
+	}
 	return filepath.Join(os.TempDir(), commandOutputDirName)
 }
 
@@ -243,16 +267,19 @@ func (c *Controller) cleanupFinishedCommands(cutoff time.Time) {
 func (c *Controller) cleanupOrphanedCommandOutputs(now time.Time) {
 	cutoff := now.Add(-commandOutputRetention)
 	protected := c.protectedCommandOutputPaths()
-	if err := ensurePrivateCommandOutputDir(c.commandOutputDir()); err != nil {
+	dir := c.commandOutputDir()
+	if err := ensurePrivateCommandOutputDir(dir); err != nil {
 		log.Warn("command output: skip private cleanup: %v", err)
 	} else {
-		cleanupStaleCommandOutputFiles(c.commandOutputDir(), cutoff, legacyCommandOutputPattern.MatchString, protected)
+		cleanupStaleCommandOutputFiles(dir, cutoff, legacyCommandOutputPattern.MatchString, protected)
 	}
-	cleanupStaleCommandOutputFiles(os.TempDir(), cutoff, legacyCommandOutputPattern.MatchString, nil)
+	// An explicit default path still uses the layout that owns legacy files in the temp root.
+	if tmp := os.TempDir(); dir == filepath.Join(tmp, commandOutputDirName) {
+		cleanupStaleCommandOutputFiles(tmp, cutoff, legacyCommandOutputPattern.MatchString, nil)
+	}
 }
 
-// StartCommandOutputJanitor bounds command metadata and output retention and
-// removes legacy files that older execd versions placed directly in /tmp.
+// StartCommandOutputJanitor bounds command metadata and output retention.
 func (c *Controller) StartCommandOutputJanitor(ctx context.Context) error {
 	// Create and validate the private directory synchronously, before init mode
 	// launches the sandbox workload. A workload may otherwise pre-create the
@@ -285,26 +312,35 @@ type commandOutputTail struct {
 	pending bytes.Buffer
 }
 
-func (t *commandOutputTail) read(path string, onExecute func(string), flushIncomplete bool) {
+func (t *commandOutputTail) read(path string, onExecute func(string), flushIncomplete bool) error {
+	err := t.readAvailable(path, onExecute)
+	// Flush pending bytes even on I/O errors. A deferred flush would retry a panicking callback.
+	if flushIncomplete && t.pending.Len() > 0 {
+		onExecute(t.pending.String())
+		t.pending = bytes.Buffer{}
+	}
+	return err
+}
+
+func (t *commandOutputTail) readAvailable(path string, onExecute func(string)) error {
 	file, err := os.Open(path)
 	if err != nil {
-		return
+		return err
 	}
 	defer file.Close()
 
 	if _, err := file.Seek(t.offset, io.SeekStart); err != nil {
-		return
+		return err
 	}
 
 	reader := bufio.NewReader(file)
 	for {
 		b, err := reader.ReadByte()
-		if err != nil {
-			if err == io.EOF && flushIncomplete && t.pending.Len() > 0 {
-				onExecute(t.pending.String())
-				t.pending.Reset()
-			}
+		if err == io.EOF {
 			break
+		}
+		if err != nil {
+			return err
 		}
 		t.offset++
 		t.pending.WriteByte(b)
@@ -330,4 +366,5 @@ func (t *commandOutputTail) read(path string, onExecute func(string), flushIncom
 		// Keep a short trailing fragment without retaining a completed long line's storage.
 		t.pending = *bytes.NewBuffer(bytes.Clone(t.pending.Bytes()))
 	}
+	return nil
 }

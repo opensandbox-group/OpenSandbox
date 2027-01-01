@@ -183,28 +183,30 @@ func TestParsePolicy_TooManyPortsRejected(t *testing.T) {
 	require.NoError(t, err, "expected a rule with exactly maxPortsPerRule ports to be accepted")
 }
 
-func TestWithExtraAllowIPs(t *testing.T) {
+func TestWithResolverAllow(t *testing.T) {
 	p, err := ParsePolicy(`{"defaultAction":"deny","egress":[{"action":"allow","target":"example.com"}]}`)
 	require.NoError(t, err)
-	allowV4, allowV6, _, _ := p.StaticIPSets()
-	require.Empty(t, allowV4, "domain-only policy should have no static allowV4 IPs")
-	require.Empty(t, allowV6, "domain-only policy should have no static allowV6 IPs")
 
-	ips := []netip.Addr{
-		netip.MustParseAddr("192.168.65.7"),
-		netip.MustParseAddr("2001:db8::1"),
-	}
-	merged := p.WithExtraAllowIPs(ips)
+	merged := p.WithResolverAllow([]netip.AddrPort{
+		netip.MustParseAddrPort("192.168.65.7:53"),
+		netip.MustParseAddrPort("[2001:db8::1]:5353"),
+		{},
+	})
 	require.NotSame(t, p, merged, "expected new policy instance")
-	allowV4, allowV6, _, _ = merged.StaticIPSets()
-	require.Len(t, allowV4, 1, "allowV4 length mismatch")
-	require.Equal(t, "192.168.65.7", allowV4[0])
-	require.Len(t, allowV6, 1, "allowV6 length mismatch")
-	require.Equal(t, "2001:db8::1", allowV6[0])
+	require.Len(t, p.Egress, 1, "the input policy must not change")
 
-	// nil/empty ips returns same policy
-	require.Same(t, p, p.WithExtraAllowIPs(nil), "WithExtraAllowIPs(nil) should return same policy")
-	require.Same(t, p, p.WithExtraAllowIPs([]netip.Addr{}), "WithExtraAllowIPs([]) should return same policy")
+	allowV4, allowV6, _, _ := merged.StaticIPSets()
+	require.Empty(t, allowV4, "a resolver must not be allowed on every port")
+	require.Empty(t, allowV6, "a resolver must not be allowed on every port")
+	deny, allow := merged.PortScopedRules()
+	require.Empty(t, deny)
+	require.Equal(t, []PortScopedRule{
+		{Action: ActionAllow, Target: "192.168.65.7", Ports: []int{53}, UDP: true},
+		{Action: ActionAllow, Target: "2001:db8::1", IsV6: true, Ports: []int{5353}, UDP: true},
+	}, allow)
+
+	require.Same(t, p, p.WithResolverAllow(nil), "WithResolverAllow(nil) should return same policy")
+	require.Same(t, p, p.WithResolverAllow([]netip.AddrPort{}), "WithResolverAllow([]) should return same policy")
 }
 
 func TestEvaluate_CompiledIndexMatchesLinear(t *testing.T) {
@@ -332,4 +334,120 @@ func TestEvaluate_TrailingDotKeepsFirstMatchPriority(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, ActionDeny, plainFirst.Evaluate("api.example.com"))
 	require.Equal(t, ActionDeny, plainFirst.Evaluate("api.example.com."))
+}
+
+func TestParsePolicy_RejectsMalformedTargetsAndZones(t *testing.T) {
+	malformed := []string{
+		"10.0.0.0/33",
+		"10.0.0.1/-1",
+		"2001:db8::/129",
+		"192.168.1.999",
+		"10.0.0.256",
+		"127.0.01.1",
+		"1.2.3.4.5",
+		"12345",
+		"fe80::1%eth0",
+		"fe80::1%eth0/64",
+		"2001:db8:::1",
+		"[2001:db8::1]",
+		"example.com:443",
+		"https://example.com/path",
+		"foo.*.bar",
+		"*example.com",
+		"*.*.example.com",
+		"example.*",
+		"*",
+		"*.",
+		".",
+		".example.com",
+		"example..com",
+		"example.com..",
+		"-bad.example.com",
+		"bad-.example.com",
+		"bad space.example.com",
+	}
+	for _, target := range malformed {
+		raw, err := json.Marshal(map[string]any{
+			"defaultAction": "allow",
+			"egress":        []map[string]any{{"action": "deny", "target": target}},
+		})
+		require.NoError(t, err)
+		_, err = ParsePolicy(string(raw))
+		require.Errorf(t, err, "malformed target %q must be rejected rather than silently treated as a domain", target)
+	}
+}
+
+func TestParsePolicy_UnmapsIPv4MappedIPv6Targets(t *testing.T) {
+	p, err := ParsePolicy(`{
+		"defaultAction":"deny",
+		"egress":[
+			{"action":"allow","target":"::ffff:1.2.3.4"},
+			{"action":"deny","target":"::ffff:10.0.0.0/104"},
+			{"action":"deny","target":"::ffff:192.0.2.5","ports":[8443]},
+			{"action":"allow","target":"::ffff:198.51.100.1/120","ports":[443]}
+		]
+	}`)
+	require.NoError(t, err)
+
+	allowV4, allowV6, denyV4, denyV6 := p.StaticIPSets()
+	require.Equal(t, []string{"1.2.3.4"}, allowV4)
+	require.Empty(t, allowV6)
+	require.Equal(t, []string{"10.0.0.0/8"}, denyV4)
+	require.Empty(t, denyV6)
+
+	require.Equal(t, ActionAllow, p.EvaluateIP(netip.MustParseAddr("1.2.3.4")))
+	require.Equal(t, ActionAllow, p.EvaluateIP(netip.MustParseAddr("::ffff:1.2.3.4")))
+	require.Equal(t, ActionDeny, p.EvaluateIP(netip.MustParseAddr("10.1.2.3")))
+	require.Equal(t, ActionDeny, p.EvaluateIP(netip.MustParseAddr("::ffff:10.1.2.3")))
+
+	portDeny, portAllow := p.PortScopedRules()
+	require.Equal(t, []PortScopedRule{{Action: ActionDeny, Target: "192.0.2.5", IsV6: false, Ports: []int{8443}}}, portDeny)
+	require.Equal(t, []PortScopedRule{{Action: ActionAllow, Target: "198.51.100.0/24", IsV6: false, Ports: []int{443}}}, portAllow)
+
+	// Valid hostnames with numeric non-TLD labels or underscores must still parse as domains.
+	validDomains, err := ParsePolicy(`{
+		"defaultAction":"deny",
+		"egress":[
+			{"action":"allow","target":"0.pool.ntp.org"},
+			{"action":"allow","target":"1.2.3.example.com"},
+			{"action":"allow","target":"_sip._tcp.example.com"},
+			{"action":"allow","target":"svc.ns1"}
+		]
+	}`)
+	require.NoError(t, err)
+	require.Equal(t, ActionAllow, validDomains.Evaluate("0.pool.ntp.org"))
+	require.Equal(t, ActionAllow, validDomains.Evaluate("1.2.3.example.com"))
+	require.Equal(t, ActionAllow, validDomains.Evaluate("_sip._tcp.example.com"))
+	require.Equal(t, ActionAllow, validDomains.Evaluate("svc.ns1"))
+}
+
+func TestParsePolicy_NormalizesIDNAUnicodeAndPunycodeConsistently(t *testing.T) {
+	// Deny rule written in Unicode must block DNS wire Punycode A-label queries (no Fail-Open).
+	p, err := ParsePolicy(`{
+		"defaultAction":"allow",
+		"egress":[
+			{"action":"deny","target":"BÜCHER.example."},
+			{"action":"deny","target":"*.例子.测试"},
+			{"action":"deny","target":"_dmarc.faß.de"}
+		]
+	}`)
+	require.NoError(t, err)
+	require.Equal(t, ActionDeny, p.Evaluate("xn--bcher-kva.example."))
+	require.Equal(t, ActionDeny, p.Evaluate("bücher.example"))
+	require.Equal(t, ActionDeny, p.Evaluate("api.xn--fsqu00a.xn--0zwm56d."))
+	require.Equal(t, ActionDeny, p.Evaluate("api.例子.测试"))
+	require.Equal(t, ActionDeny, p.Evaluate("_dmarc.xn--fa-hia.de."))
+	require.Equal(t, ActionDeny, p.Evaluate("_dmarc.faß.de"))
+
+	// CanonicalTargetKey equates Unicode, fullwidth dots, and Punycode for PATCH/DELETE.
+	require.Equal(t, "xn--bcher-kva.example", CanonicalTargetKey("BÜCHER。example."))
+	require.Equal(t, "xn--bcher-kva.example", CanonicalTargetKey("XN--BCHER-KVA.EXAMPLE"))
+	require.Equal(t, "xn--i-9bb.example.com", CanonicalTargetKey("İ.example.com"))
+	require.Equal(t, "fass.de", CanonicalTargetKey("FAẞ.de"))
+	require.True(t, p.AllowsEntireHostSelector("other.example.com"))
+	require.False(t, p.AllowsEntireHostSelector("*.xn--fsqu00a.xn--0zwm56d"))
+
+	// Invalid Punycode A-labels must fail closed at ParsePolicy time.
+	_, err = ParsePolicy(`{"defaultAction":"allow","egress":[{"action":"deny","target":"xn--.example.com"}]}`)
+	require.Error(t, err)
 }

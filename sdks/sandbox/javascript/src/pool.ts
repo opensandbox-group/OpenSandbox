@@ -22,7 +22,7 @@ import {
   SandboxReadyTimeoutException,
 } from "./core/exceptions.js";
 import { subscribeAbort } from "./internal/abort.js";
-import { ReadinessBudget } from "./internal/readiness.js";
+import { isReadinessAuthError, ReadinessBudget } from "./internal/readiness.js";
 import { PoolTracer, POOL_WARMUP_SPANS } from "./internal/poolTracing.js";
 import { InMemoryPoolStateStore } from "./poolStore.js";
 import {
@@ -450,6 +450,8 @@ export class SandboxPool {
             sandboxId: result.sandboxId,
             connectionConfig: this.options.connectionConfig,
             adapterFactory: this.options.creationSpec.adapterFactory,
+            readyTimeoutSeconds: this.options.acquireReadyTimeoutSeconds,
+            healthCheckPollingInterval: this.options.acquireHealthCheckPollingIntervalMillis,
             skipHealthCheck: true,
             signal: options.signal,
           });
@@ -474,12 +476,18 @@ export class SandboxPool {
             error: cause,
           });
           await this.ensureAcquireStillRunning(generation);
+          // The taken idle needs cleanup to avoid a leak, but another idle cannot fix rejected credentials.
+          if (isReadinessAuthError(cause)) throw cause;
           const namespaceConfirmed = await this.ensurePoolNamespaceActiveForAcquire(policy);
           if (!namespaceConfirmed || !policyRetries(policy)) break;
           continue;
         }
         try {
           await this.renewAcquired(sandbox, options.sandboxTimeoutSeconds);
+          // The sandbox has left the store, so a pool destroy can no longer reach it. Hand it out
+          // only when the pool is confirmed active, whatever the policy. Checking after renew keeps
+          // the window for a later destroy small, but does not close it.
+          await this.ensurePoolNamespaceActive();
           await this.ensureAcquireStillRunning(generation);
         } catch (cause) {
           await this.killAndClose(sandbox);
@@ -667,15 +675,21 @@ export class SandboxPool {
 
   private async reconcile(): Promise<void> {
     const { poolName, ownerId, primaryLockTtlSeconds, stateStore } = this.options;
+    const generation = this.runGeneration;
+    const isCurrentRun = (): boolean =>
+      this.lifecycleState === PoolLifecycleState.RUNNING && generation === this.runGeneration;
+
     const destroyState = await stateStore.getDestroyState(poolName);
     if (destroyState !== PoolDestroyState.ACTIVE) {
       await this.stopAfterNamespaceDestroyed(destroyState);
       return;
     }
+    if (!isCurrentRun()) return;
     if (!(await stateStore.tryAcquirePrimaryLock(poolName, ownerId, primaryLockTtlSeconds))) {
       this.markPrimaryLost();
       return;
     }
+    if (!isCurrentRun()) return;
     this.markPrimaryAcquired();
 
     const reaped = await stateStore.reapExpiredIdleWithMinTtl(
@@ -683,25 +697,28 @@ export class SandboxPool {
       new Date(),
       this.options.acquireMinRemainingTtlSeconds,
     );
+    if (!isCurrentRun()) return;
     await this.killSandboxIds(reaped.discardedAliveSandboxIds);
+    if (!isCurrentRun()) return;
 
     const maxIdle = (await stateStore.getMaxIdle(poolName)) ?? this.options.maxIdle;
     let idleCount = (await stateStore.snapshotCounters(poolName)).idleCount;
-    while (idleCount > maxIdle) {
+    while (idleCount > maxIdle && isCurrentRun()) {
       const sandboxId = await stateStore.tryTakeIdle(poolName);
       if (!sandboxId) break;
       await this.killSandboxId(sandboxId);
       idleCount -= 1;
     }
+    if (!isCurrentRun()) return;
 
-    const warmingCount = [...this.warmupTasks.values()].filter((value) => value === this.runGeneration).length;
+    const warmingCount = [...this.warmupTasks.values()].filter((value) => value === generation).length;
     const deficit = Math.max(0, maxIdle - idleCount - warmingCount);
     const createCount = Math.min(deficit, this.options.warmupCreateQps);
-    const generation = this.runGeneration;
     const leaderEpoch = this.leaderEpoch;
     const signal = this.abortController?.signal;
     const postCreateSemaphore = this.postCreateSemaphore;
     for (let index = 0; index < createCount; index += 1) {
+      if (!isCurrentRun()) break;
       const taskAbortController = new AbortController();
       const unsubscribeAbort = subscribeAbort(
         signal,
@@ -721,8 +738,11 @@ export class SandboxPool {
           taskAbortController.signal,
         ),
       )
-        .then(() => this.recordSuccess())
+        .then(() => {
+          if (isCurrentRun()) this.recordSuccess();
+        })
         .catch((error: unknown) => {
+          if (!isCurrentRun()) return;
           this.recordFailure(error);
           this.options.logger?.warn?.("pool warmup sandbox creation failed", { poolName, error });
         })
@@ -858,20 +878,22 @@ export class SandboxPool {
     const createConnectionConfig = injectTraceContext
       ? this.tracer.createConnectionConfig(baseCreateConfig)
       : baseCreateConfig;
+    const readyTimeoutSeconds =
+      reason === PooledSandboxCreateReason.WARMUP
+        ? this.options.warmupReadyTimeoutSeconds
+        : this.options.acquireReadyTimeoutSeconds;
+    const healthCheckPollingIntervalMillis =
+      reason === PooledSandboxCreateReason.WARMUP
+        ? this.options.warmupHealthCheckPollingIntervalMillis
+        : this.options.acquireHealthCheckPollingIntervalMillis;
     if (this.options.sandboxCreator) {
       return await this.options.sandboxCreator({
         poolName: this.options.poolName,
         ownerId: this.options.ownerId,
         idleTimeoutSeconds: this.options.idleTimeoutSeconds,
         reason,
-        readyTimeoutSeconds:
-          reason === PooledSandboxCreateReason.WARMUP
-            ? this.options.warmupReadyTimeoutSeconds
-            : this.options.acquireReadyTimeoutSeconds,
-        healthCheckPollingIntervalMillis:
-          reason === PooledSandboxCreateReason.WARMUP
-            ? this.options.warmupHealthCheckPollingIntervalMillis
-            : this.options.acquireHealthCheckPollingIntervalMillis,
+        readyTimeoutSeconds,
+        healthCheckPollingIntervalMillis,
         skipHealthCheck: true,
         healthCheck:
           reason === PooledSandboxCreateReason.WARMUP
@@ -887,6 +909,8 @@ export class SandboxPool {
       ...this.options.creationSpec,
       connectionConfig: createConnectionConfig,
       timeoutSeconds: this.options.idleTimeoutSeconds,
+      readyTimeoutSeconds,
+      healthCheckPollingInterval: healthCheckPollingIntervalMillis,
       skipHealthCheck: true,
       signal,
     });

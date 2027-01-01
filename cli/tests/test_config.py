@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import click
@@ -77,6 +78,15 @@ class TestResolveConfig:
         assert result["default_image"] == "node:20"
         assert result["default_timeout"] == "15m"
 
+    @pytest.mark.parametrize(("raw", "expected"), [("2.9", 30), ("0.9", 30), ("2.0", 2)])
+    def test_file_timeout_is_not_truncated(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, raw: str, expected: int
+    ) -> None:
+        monkeypatch.delenv("OPEN_SANDBOX_REQUEST_TIMEOUT", raising=False)
+        cfg = tmp_path / "config.toml"
+        cfg.write_text(f"[connection]\nrequest_timeout = {raw}\n")
+        assert resolve_config(config_path=cfg)["request_timeout"] == expected
+
     def test_env_overrides_file(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         cfg = tmp_path / "config.toml"
         cfg.write_text('[connection]\napi_key = "file-key"\ndomain = "file.host"\n')
@@ -124,6 +134,89 @@ class TestResolveConfig:
         assert result["api_key"] == "1234567890"
         assert result["domain"] == "12345"
         assert result["default_timeout"] == "300"
+
+    def test_protocol_is_normalized_and_validated(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cfg = tmp_path / "config.toml"
+        cfg.write_text('[connection]\nprotocol = "HTTPS"\n')
+        assert resolve_config(config_path=cfg)["protocol"] == "https"
+
+        monkeypatch.setenv("OPEN_SANDBOX_PROTOCOL", "ftp")
+        with pytest.raises(click.ClickException, match="Protocol must be 'http' or 'https'"):
+            resolve_config(config_path=cfg)
+
+    def test_default_config_path_follows_runtime_home(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("USERPROFILE", str(tmp_path))
+        written = init_config_file()
+        assert written == tmp_path / ".opensandbox" / "config.toml"
+        written.write_text('[connection]\ndomain = "home.host"\n', encoding="utf-8")
+        assert load_config_file()["connection"]["domain"] == "home.host"
+
+    @pytest.mark.parametrize(
+        ("var_name", "raw", "match"),
+        [
+            ("OPEN_SANDBOX_REQUEST_TIMEOUT", "abc", "positive whole number"),
+            ("OPEN_SANDBOX_REQUEST_TIMEOUT", "0", "positive number of seconds"),
+            ("OPEN_SANDBOX_USE_SERVER_PROXY", "maybe", "must be a boolean"),
+        ],
+    )
+    def test_invalid_env_vars_fail_loudly(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        var_name: str,
+        raw: str,
+        match: str,
+    ) -> None:
+        cfg = tmp_path / "empty.toml"
+        cfg.write_text("", encoding="utf-8")
+        monkeypatch.setenv(var_name, raw)
+        with pytest.raises(click.ClickException, match=match):
+            resolve_config(config_path=cfg)
+
+    def test_cli_flags_override_invalid_env_vars(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cfg = tmp_path / "empty.toml"
+        cfg.write_text("", encoding="utf-8")
+        monkeypatch.setenv("OPEN_SANDBOX_REQUEST_TIMEOUT", "bad")
+        monkeypatch.setenv("OPEN_SANDBOX_USE_SERVER_PROXY", "bad")
+
+        result = resolve_config(
+            cli_timeout=45, cli_use_server_proxy=False, config_path=cfg
+        )
+        assert result["request_timeout"] == 45
+        assert result["use_server_proxy"] is False
+
+    @pytest.mark.parametrize(
+        ("var_name", "flag", "key", "expected"),
+        [
+            ("OPEN_SANDBOX_REQUEST_TIMEOUT", ["--request-timeout", "45"], "request_timeout", 45),
+            ("OPEN_SANDBOX_USE_SERVER_PROXY", ["--no-use-server-proxy"], "use_server_proxy", False),
+        ],
+    )
+    def test_config_show_cli_flag_overrides_invalid_env_var(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        var_name: str,
+        flag: list[str],
+        key: str,
+        expected: object,
+    ) -> None:
+        cfg = tmp_path / "empty.toml"
+        cfg.write_text("", encoding="utf-8")
+        monkeypatch.setenv(var_name, "bad")
+        result = CliRunner().invoke(
+            cli_main.cli,
+            ["--config", str(cfg), *flag, "config", "show", "-o", "json"],
+        )
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.stdout)[key] == expected
 
 
 class TestInitConfigFile:
@@ -275,6 +368,8 @@ class TestConfigSet:
             ("FALSE", False),
             ("on", True),
             ("0", False),
+            ("1e0", True),
+            ("0.0", False),
         ],
     )
     def test_bool_keys_accept_bool_spellings(
@@ -286,6 +381,18 @@ class TestConfigSet:
         assert result.exit_code == 0
         assert load_config_file(cfg)["output"]["color"] is stored
 
+    @pytest.mark.parametrize("raw", ["1e-999", "1.00000000000000001", "1__0e-1", "NaN"])
+    def test_invalid_numeric_bool_preserves_config(self, tmp_path: Path, raw: str) -> None:
+        cfg = tmp_path / "config.toml"
+        init_config_file(cfg)
+        before = cfg.read_bytes()
+
+        result = self._invoke_set(cfg, "output.color", raw)
+
+        assert result.exit_code == 1
+        assert "Must be a boolean" in result.stderr
+        assert cfg.read_bytes() == before
+
     def test_bool_key_rejects_other_text(self, tmp_path: Path) -> None:
         cfg = tmp_path / "config.toml"
         init_config_file(cfg)
@@ -293,7 +400,7 @@ class TestConfigSet:
         assert result.exit_code == 1
         assert "Must be a boolean" in result.stderr
 
-    @pytest.mark.parametrize("raw", ["1h30m", "90s", "none"])
+    @pytest.mark.parametrize("raw", ["1h30m", "90s", "60s", "1m", "60", "none"])
     def test_default_timeout_accepts_duration_or_none(
         self, tmp_path: Path, raw: str
     ) -> None:
@@ -302,6 +409,19 @@ class TestConfigSet:
         result = self._invoke_set(cfg, "defaults.timeout", raw)
         assert result.exit_code == 0
         assert load_config_file(cfg)["defaults"]["timeout"] == raw
+
+    @pytest.mark.parametrize("raw", ["0s", "30s", "59", "59s"])
+    def test_default_timeout_below_server_minimum_is_rejected(
+        self, tmp_path: Path, raw: str
+    ) -> None:
+        cfg = tmp_path / "config.toml"
+        init_config_file(cfg)
+        assert self._invoke_set(cfg, "defaults.timeout", "10m").exit_code == 0
+        before = cfg.read_text(encoding="utf-8")
+        result = self._invoke_set(cfg, "defaults.timeout", raw)
+        assert result.exit_code == 1
+        assert "at least 60s" in result.stderr
+        assert cfg.read_text(encoding="utf-8") == before
 
     def test_default_timeout_rejects_other_text(self, tmp_path: Path) -> None:
         cfg = tmp_path / "config.toml"

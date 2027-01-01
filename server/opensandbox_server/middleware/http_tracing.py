@@ -168,7 +168,8 @@ class HttpTracingMiddleware:
         method: str,
         parent_ctx: otel_context.Context,
     ) -> None:
-        started_ns = time.time_ns()
+        started_wall_ns = time.time_ns()
+        started_mono_ns = time.perf_counter_ns()
         status_code = 500
         raised_exc: Exception | None = None
 
@@ -195,13 +196,14 @@ class HttpTracingMiddleware:
         finally:
             otel_context.detach(token)
             if not has_valid_parent:
-                ended_ns = time.time_ns()
+                elapsed_ns = max(0, time.perf_counter_ns() - started_mono_ns)
+                ended_wall_ns = started_wall_ns + elapsed_ns
                 reason = ""
                 if raised_exc is not None:
                     reason = "error"
                 elif status_code < 200 or status_code >= 300:
                     reason = "non_2xx"
-                elif ended_ns - started_ns >= _POLLING_SLOW_THRESHOLD_NS:
+                elif elapsed_ns >= _POLLING_SLOW_THRESHOLD_NS:
                     reason = "slow"
 
                 if reason:
@@ -218,12 +220,12 @@ class HttpTracingMiddleware:
                             context=otel_context.Context(),
                             kind=SpanKind.SERVER,
                             attributes=attrs,
-                            start_time=started_ns,
+                            start_time=started_wall_ns,
                         )
                         if raised_exc is not None:
                             span.record_exception(raised_exc)
                             span.set_status(Status(StatusCode.ERROR, str(raised_exc)))
                         _finalize_http_span(span, scope, method, status_code)
-                        span.end(end_time=ended_ns)
+                        span.end(end_time=ended_wall_ns)
                     except Exception:  # pragma: no cover - defensive; never fail request
                         logger.exception("Failed to emit conditional polling span")

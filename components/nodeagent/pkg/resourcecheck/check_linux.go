@@ -29,7 +29,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func validateHost(cfg config.Config) error {
+func validateHost(cfg config.Config) (int64, error) {
 	var errs []error
 	var limit unix.Rlimit
 	if err := unix.Getrlimit(unix.RLIMIT_NOFILE, &limit); err != nil {
@@ -58,12 +58,13 @@ func validateHost(cfg config.Config) error {
 			errs = append(errs, fmt.Errorf("durable-file disk reserve: %w", err))
 		}
 	}
-	if memoryLimit, limited, err := cgroupMemoryLimit(); err != nil {
+	memoryLimit, limited, err := cgroupMemoryLimit()
+	if err != nil {
 		errs = append(errs, err)
 	} else if limited && cfg.MemoryBudgetBytes > int64(memoryLimit*3/4) {
 		errs = append(errs, fmt.Errorf("queue memory budget %d exceeds 75%% of cgroup memory limit %d", cfg.MemoryBudgetBytes, memoryLimit))
 	}
-	return errors.Join(errs...)
+	return int64(memoryLimit), errors.Join(errs...)
 }
 
 func readUint(path string) (uint64, error) {

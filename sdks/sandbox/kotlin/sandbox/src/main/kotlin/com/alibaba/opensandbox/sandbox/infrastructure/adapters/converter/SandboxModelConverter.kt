@@ -432,12 +432,7 @@ internal object SandboxModelConverter {
                 .image(uri)
 
         auth?.let { authInfo ->
-            val sandboxAuth =
-                SandboxImageAuth.builder()
-                    .username(authInfo.username.orEmpty())
-                    .password(authInfo.password.orEmpty())
-                    .build()
-            builder.auth(sandboxAuth)
+            SandboxImageAuth.fromWire(authInfo.username, authInfo.password)?.let(builder::auth)
         }
 
         return builder.build()
@@ -519,7 +514,7 @@ internal object SandboxModelConverter {
     }
 
     fun Metrics.toSandboxMetrics(): SandboxMetrics {
-        return SandboxMetrics(
+        return SandboxMetrics.fromWire(
             cpuCount = this.cpuCount,
             cpuUsedPercentage = cpuUsedPct,
             memoryTotalInMiB = memTotalMib,
@@ -529,6 +524,9 @@ internal object SandboxModelConverter {
             cpuThrottledUsec = this.cpuThrottledUsec,
             workloadCpuNrThrottled = this.workloadCpuNrThrottled,
             workloadCpuThrottledUsec = this.workloadCpuThrottledUsec,
+            cpuSomePressureAvg10 = this.cpuSomePressureAvg10,
+            memFullPressureAvg10 = this.memFullPressureAvg10,
+            ioFullPressureAvg10 = this.ioFullPressureAvg10,
         )
     }
 

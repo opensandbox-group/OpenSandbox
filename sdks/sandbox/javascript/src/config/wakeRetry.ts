@@ -106,16 +106,17 @@ export function resolveWakeRetryAfterMs(
 /**
  * Whether the response is the OSEP-0024 wake-timeout answer.
  *
- * Recognition is header-only on a 503: the gateway strips
+ * Recognition is header-only on a 503 or 429: the gateway strips
  * `OpenSandbox-Wake` from every upstream response, so a matching marker
- * proves the gateway parked the request and never forwarded it. The JSON
- * `code` in the body is documentation for humans, not a recognition
- * signal — a forged body without the header follows the SDK's existing
- * (bare 503) rules untouched.
+ * proves the gateway parked the request and never forwarded it. HTTP 429 is
+ * accepted alongside 503 for deployments behind L7 gateways that intercept or
+ * rewrite upstream 503 responses. The JSON `code` in the body is documentation
+ * for humans, not a recognition signal — a forged body without the header
+ * follows the SDK's existing (bare 503/429) rules untouched.
  */
 export function isWakeTimeoutResponse(response: Response): boolean {
   return (
-    response.status === 503 &&
+    (response.status === 503 || response.status === 429) &&
     response.headers.get(WAKE_MARKER_HEADER) === WAKE_MARKER_VALUE
   );
 }
@@ -306,41 +307,53 @@ export function createWakeRetryFetch(opts: {
       return baseFetch(input, { ...init, signal, body: replay.body });
     };
 
-    while (true) {
-      const res = firstAttempt ? await baseFetch(input, init) : await dispatchRetry();
-      firstAttempt = false;
-      if (!isWakeTimeoutResponse(res)) {
-        return res;
+    const releaseUnusedClone = (): void => {
+      if (replay.kind === "request" && replay.bufferedBody === undefined && !replay.clone.bodyUsed) {
+        void replay.clone.body?.cancel().catch(() => undefined);
       }
+    };
 
-      budgetHooks?.pause();
-      wakeAttemptsUsed += 1;
-      const elapsedMs = performance.now() - startedAt;
-      const remainingMs =
-        policy.overallDeadlineSeconds == null
-          ? null
-          : Math.max(0, policy.overallDeadlineSeconds * 1000 - elapsedMs);
+    try {
+      while (true) {
+        const res = firstAttempt ? await baseFetch(input, init) : await dispatchRetry();
+        firstAttempt = false;
+        if (!isWakeTimeoutResponse(res)) {
+          releaseUnusedClone();
+          return res;
+        }
 
-      const retryAfterMs = resolveWakeRetryAfterMs(res, Date.now());
+        budgetHooks?.pause();
+        wakeAttemptsUsed += 1;
+        const elapsedMs = performance.now() - startedAt;
+        const remainingMs =
+          policy.overallDeadlineSeconds == null
+            ? null
+            : Math.max(0, policy.overallDeadlineSeconds * 1000 - elapsedMs);
 
-      // Budget checks bound retries, not a committed resume: the
-      // server-side restore is never canceled by giving up here.
-      if (wakeAttemptsUsed >= policy.maxAttempts || (remainingMs != null && retryAfterMs > remainingMs)) {
-        const rawBody = await res.text().catch(() => undefined);
-        throw new SandboxWakeTimeoutException({
-          message:
-            "sandbox wake timeout: restore did not finish within the wake retry budget; the request was never forwarded and is safe to retry",
-          attempts: wakeAttemptsUsed,
-          waitedMs: elapsedMs,
-          requestId: res.headers.get("x-request-id") ?? undefined,
-          rawBody,
-        });
+        const retryAfterMs = resolveWakeRetryAfterMs(res, Date.now());
+
+        // Budget checks bound retries, not a committed resume: the
+        // server-side restore is never canceled by giving up here.
+        if (wakeAttemptsUsed >= policy.maxAttempts || (remainingMs != null && retryAfterMs > remainingMs)) {
+          const rawBody = await res.text().catch(() => undefined);
+          throw new SandboxWakeTimeoutException({
+            message:
+              "sandbox wake timeout: restore did not finish within the wake retry budget; the request was never forwarded and is safe to retry",
+            attempts: wakeAttemptsUsed,
+            waitedMs: elapsedMs,
+            requestId: res.headers.get("x-request-id") ?? undefined,
+            rawBody,
+            statusCode: res.status,
+          });
+        }
+
+        // Release the marked response's connection before waiting.
+        void res.body?.cancel().catch(() => undefined);
+        await sleepWithAbort(retryAfterMs, signal);
+        budgetHooks?.resume();
       }
-
-      // Release the marked response's connection before waiting.
-      void res.body?.cancel().catch(() => undefined);
-      await sleepWithAbort(retryAfterMs, signal);
-      budgetHooks?.resume();
+    } finally {
+      releaseUnusedClone();
     }
   };
 }

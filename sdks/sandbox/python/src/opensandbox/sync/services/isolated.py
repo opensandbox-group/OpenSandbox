@@ -22,7 +22,10 @@ from __future__ import annotations
 import logging
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Protocol
+
+if TYPE_CHECKING:
+    from opensandbox.sync.services.filesystem import FilesystemSync
 
 from opensandbox.models.execd import Execution
 from opensandbox.models.execd_sync import ExecutionHandlersSync
@@ -53,7 +56,7 @@ class IsolationSessionSync(Protocol):
     def info(self) -> IsolatedSessionInfo: ...
 
     @property
-    def files(self) -> Any: ...
+    def files(self) -> FilesystemSync: ...
 
     def run(
         self,

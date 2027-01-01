@@ -148,6 +148,7 @@ public sealed class CodeInterpreter
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>A new code interpreter instance.</returns>
     /// <exception cref="InvalidArgumentException">Thrown when <paramref name="sandbox"/> is null.</exception>
+    /// <exception cref="SandboxApiException">Thrown when the built-in health probe receives an HTTP 401 or 403 response.</exception>
     /// <exception cref="SandboxException">Thrown when endpoint discovery or adapter initialization fails.</exception>
     /// <exception cref="SandboxReadyTimeoutException">Thrown when the code execution service health check times out.</exception>
     public static async Task<CodeInterpreter> CreateAsync(
@@ -184,7 +185,8 @@ public sealed class CodeInterpreter
             sandbox.SharedHttpClientProvider.HttpClient,
             execdBaseUrl,
             execdHeaders,
-            loggerFactory.CreateLogger("OpenSandbox.CodeInterpreter.HttpClientWrapper"));
+            loggerFactory.CreateLogger("OpenSandbox.CodeInterpreter.HttpClientWrapper"),
+            wakeRetry: sandbox.ConnectionConfig.WakeRetry);
 
         var interpreter = new CodeInterpreter(sandbox, codes, logger, fallbackExecdClient);
 
@@ -219,12 +221,7 @@ public sealed class CodeInterpreter
     {
         try
         {
-            if (!await PingExecdAsync(cancellationToken).ConfigureAwait(false))
-            {
-                return false;
-            }
-
-            return await IsRuntimeServingAsync(cancellationToken).ConfigureAwait(false);
+            return await ProbeHealthAsync(cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -233,16 +230,31 @@ public sealed class CodeInterpreter
         }
     }
 
+    private async Task<bool> ProbeHealthAsync(CancellationToken cancellationToken)
+    {
+        if (!await PingExecdAsync(cancellationToken).ConfigureAwait(false))
+        {
+            return false;
+        }
+
+        return await IsRuntimeServingAsync(cancellationToken).ConfigureAwait(false);
+    }
+
     /// <summary>
     /// Pings the execd daemon on the interpreter's own endpoint. Prefers the codes
     /// service's optional <see cref="IExecdHealth"/> capability; custom adapters that
     /// do not implement it fall back to a direct probe sharing the sandbox HTTP client.
     /// </summary>
+    private static readonly TimeSpan DefaultPingTimeout = TimeSpan.FromSeconds(5);
+
     private async Task<bool> PingExecdAsync(CancellationToken cancellationToken)
     {
+        using var pingCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        pingCts.CancelAfter(DefaultPingTimeout);
+
         if (Codes is IExecdHealth health)
         {
-            return await health.PingAsync(cancellationToken).ConfigureAwait(false);
+            return await health.PingAsync(pingCts.Token).ConfigureAwait(false);
         }
 
         if (_fallbackExecdClient == null)
@@ -252,8 +264,12 @@ public sealed class CodeInterpreter
 
         try
         {
-            await _fallbackExecdClient.GetAsync("/ping", cancellationToken: cancellationToken).ConfigureAwait(false);
+            await _fallbackExecdClient.GetAsync("/ping", cancellationToken: pingCts.Token).ConfigureAwait(false);
             return true;
+        }
+        catch (Exception ex) when (ReadinessBudget.IsReadinessAuthError(ex))
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -273,6 +289,10 @@ public sealed class CodeInterpreter
             // an indeterminate result (neither Complete nor Error observed,
             // e.g. a dropped stream) is not proof of health either.
             return execution is { Error: null, ExitCode: 0 };
+        }
+        catch (Exception ex) when (ReadinessBudget.IsReadinessAuthError(ex))
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -298,7 +318,7 @@ public sealed class CodeInterpreter
         {
             probeDeadline.CancelAfter(budget > TimeSpan.Zero ? budget : TimeSpan.Zero);
         }
-        var probe = IsHealthyAsync(probeDeadline.Token);
+        var probe = ProbeHealthAsync(probeDeadline.Token);
         var expired = Task.Delay(Timeout.Infinite, probeDeadline.Token);
         if (await Task.WhenAny(probe, expired).ConfigureAwait(false) != probe)
         {
@@ -306,6 +326,8 @@ public sealed class CodeInterpreter
             return false;
         }
 
+        // Cancel the Infinite delay immediately once the probe completes.
+        probeDeadline.Cancel();
         return await probe.ConfigureAwait(false);
     }
 
@@ -315,12 +337,26 @@ public sealed class CodeInterpreter
     /// </summary>
     /// <param name="options">The wait options.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
+    /// <exception cref="SandboxApiException">Thrown when the built-in health probe receives an HTTP 401 or 403 response.</exception>
     /// <exception cref="SandboxReadyTimeoutException">Thrown when the health check times out.</exception>
     /// <exception cref="OperationCanceledException">Thrown when <paramref name="cancellationToken"/> is canceled.</exception>
     public async Task WaitUntilReadyAsync(
         CodeInterpreterWaitUntilReadyOptions options,
         CancellationToken cancellationToken = default)
     {
+        if (options == null)
+        {
+            throw new InvalidArgumentException("options cannot be null");
+        }
+        if (options.ReadyTimeoutSeconds <= 0)
+        {
+            throw new InvalidArgumentException($"ReadyTimeoutSeconds must be positive, got {options.ReadyTimeoutSeconds}");
+        }
+        if (options.PollingIntervalMillis <= 0)
+        {
+            throw new InvalidArgumentException($"PollingIntervalMillis must be positive, got {options.PollingIntervalMillis}");
+        }
+
         _logger.LogDebug(
             "Start readiness check for code interpreter {SandboxId} (timeoutSeconds={TimeoutSeconds})",
             Id, options.ReadyTimeoutSeconds);
@@ -351,6 +387,10 @@ public sealed class CodeInterpreter
                 }
 
                 errorDetail = "Health check returned false continuously.";
+            }
+            catch (Exception ex) when (ReadinessBudget.IsReadinessAuthError(ex))
+            {
+                throw;
             }
             catch (Exception ex)
             {

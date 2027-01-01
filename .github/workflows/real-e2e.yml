@@ -33,7 +33,7 @@ jobs:
     if: needs.changes.outputs.relevant == 'true'
     runs-on: self-hosted
     env:
-      RUN_CODE_INTERPRETER_E2E: ${{ github.event_name == 'workflow_dispatch' && inputs.run_code_interpreter_e2e == true && 'true' || 'false' }}
+      RUN_CODE_INTERPRETER_E2E: ${{ (github.event_name != 'workflow_dispatch' || inputs.run_code_interpreter_e2e == true) && 'true' || 'false' }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
@@ -51,6 +51,7 @@ jobs:
 
       - name: Clean up previous E2E resources
         run: |
+          bash scripts/common/docker-e2e-server.sh cleanup
           docker ps -aq --filter "label=opensandbox" | xargs -r docker rm -f || true
           docker rm -f opensandbox-e2e-credential-vault-target || true
           docker ps -aq --filter "label=opensandbox.e2e=credential-vault" | xargs -r docker rm -f || true
@@ -88,7 +89,7 @@ jobs:
           [server]
           host = "127.0.0.1"
           port = 8080
-          api_key = ""
+          api_key = "e2e-test"
           [log]
           level = "INFO"
           [runtime]
@@ -124,6 +125,9 @@ jobs:
       - name: Clean up after E2E
         if: always()
         run: |
+          if [ -f scripts/common/docker-e2e-server.sh ]; then
+            bash scripts/common/docker-e2e-server.sh cleanup
+          fi
           docker ps -aq --filter "label=opensandbox" | xargs -r docker rm -f || true
           docker rm -f opensandbox-e2e-credential-vault-target || true
           docker ps -aq --filter "label=opensandbox.e2e=credential-vault" | xargs -r docker rm -f || true
@@ -154,6 +158,7 @@ jobs:
 
       - name: Clean up previous E2E resources
         run: |
+          bash scripts/common/docker-e2e-server.sh cleanup
           docker ps -aq --filter "label=opensandbox" | xargs -r docker rm -f || true
           docker rm -f opensandbox-e2e-redis || true
           docker run --rm -v /tmp:/host_tmp alpine rm -rf /host_tmp/opensandbox-e2e || true
@@ -182,6 +187,9 @@ jobs:
       - name: Clean up after E2E
         if: always()
         run: |
+          if [ -f scripts/common/docker-e2e-server.sh ]; then
+            bash scripts/common/docker-e2e-server.sh cleanup
+          fi
           docker ps -aq --filter "label=opensandbox" | xargs -r docker rm -f || true
           docker rm -f opensandbox-e2e-redis || true
           docker run --rm -v /tmp:/host_tmp alpine rm -rf /host_tmp/opensandbox-e2e || true
@@ -222,6 +230,7 @@ jobs:
 
       - name: Clean up previous E2E resources
         run: |
+          bash scripts/common/docker-e2e-server.sh cleanup
           docker ps -aq --filter "label=opensandbox" | xargs -r docker rm -f || true
           docker rm -f opensandbox-e2e-credential-vault-target || true
           docker ps -aq --filter "label=opensandbox.e2e=credential-vault" | xargs -r docker rm -f || true
@@ -260,7 +269,7 @@ jobs:
           [server]
           host = "127.0.0.1"
           port = 8080
-          api_key = ""
+          api_key = "e2e-test"
           [log]
           level = "INFO"
           [runtime]
@@ -301,6 +310,9 @@ jobs:
       - name: Clean up after E2E
         if: always()
         run: |
+          if [ -f scripts/common/docker-e2e-server.sh ]; then
+            bash scripts/common/docker-e2e-server.sh cleanup
+          fi
           docker ps -aq --filter "label=opensandbox" | xargs -r docker rm -f || true
           docker rm -f opensandbox-e2e-credential-vault-target || true
           docker ps -aq --filter "label=opensandbox.e2e=credential-vault" | xargs -r docker rm -f || true
@@ -336,6 +348,7 @@ jobs:
 
       - name: Clean up previous E2E resources
         run: |
+          bash scripts/common/docker-e2e-server.sh cleanup
           docker ps -aq --filter "label=opensandbox" | xargs -r docker rm -f || true
           docker rm -f opensandbox-e2e-credential-vault-target || true
           docker ps -aq --filter "label=opensandbox.e2e=credential-vault" | xargs -r docker rm -f || true
@@ -370,7 +383,7 @@ jobs:
           [server]
           host = "127.0.0.1"
           port = 8080
-          api_key = ""
+          api_key = "e2e-test"
           [log]
           level = "INFO"
           [runtime]
@@ -411,6 +424,9 @@ jobs:
       - name: Clean up after E2E
         if: always()
         run: |
+          if [ -f scripts/common/docker-e2e-server.sh ]; then
+            bash scripts/common/docker-e2e-server.sh cleanup
+          fi
           docker ps -aq --filter "label=opensandbox" | xargs -r docker rm -f || true
           docker rm -f opensandbox-e2e-credential-vault-target || true
           docker ps -aq --filter "label=opensandbox.e2e=credential-vault" | xargs -r docker rm -f || true
@@ -449,6 +465,7 @@ jobs:
 
       - name: Clean up previous E2E resources
         run: |
+          bash scripts/common/docker-e2e-server.sh cleanup
           docker ps -aq --filter "label=opensandbox" | xargs -r docker rm -f || true
           docker rm -f opensandbox-e2e-credential-vault-target || true
           docker ps -aq --filter "label=opensandbox.e2e=credential-vault" | xargs -r docker rm -f || true
@@ -466,7 +483,7 @@ jobs:
           [server]
           host = "127.0.0.1"
           port = 8080
-          api_key = ""
+          api_key = "e2e-test"
           [log]
           level = "INFO"
           [runtime]
@@ -507,6 +524,9 @@ jobs:
       - name: Clean up after E2E
         if: always()
         run: |
+          if [ -f scripts/common/docker-e2e-server.sh ]; then
+            bash scripts/common/docker-e2e-server.sh cleanup
+          fi
           docker ps -aq --filter "label=opensandbox" | xargs -r docker rm -f || true
           docker rm -f opensandbox-e2e-credential-vault-target || true
           docker ps -aq --filter "label=opensandbox.e2e=credential-vault" | xargs -r docker rm -f || true
@@ -547,14 +567,31 @@ jobs:
 
       - name: Clean up previous E2E resources
         run: |
+          bash scripts/common/docker-e2e-server.sh cleanup
           docker ps -aq --filter "label=opensandbox" | xargs -r docker rm -f || true
           docker rm -f opensandbox-e2e-credential-vault-target || true
           docker ps -aq --filter "label=opensandbox.e2e=credential-vault" | xargs -r docker rm -f || true
+          docker rm -f opensandbox-e2e-redis || true
           docker run --rm -v /tmp:/host_tmp alpine rm -rf /host_tmp/opensandbox-e2e || true
           docker image prune -f || true
 
       - name: Build local egress image
         run: docker build -t opensandbox/egress:local -f components/egress/Dockerfile .
+
+      - name: Start Redis for Go pool E2E
+        run: |
+          docker rm -f opensandbox-e2e-redis || true
+          docker run -d --name opensandbox-e2e-redis -p 127.0.0.1::6379 redis:7-alpine
+          REDIS_PORT="$(docker inspect -f '{{(index (index .NetworkSettings.Ports "6379/tcp") 0).HostPort}}' opensandbox-e2e-redis)"
+          echo "OPENSANDBOX_TEST_REDIS_URL=redis://127.0.0.1:${REDIS_PORT}/0" >> "$GITHUB_ENV"
+          for i in {1..30}; do
+            if docker exec opensandbox-e2e-redis redis-cli ping | grep -q PONG; then
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs opensandbox-e2e-redis
+          exit 1
 
       - name: Run tests
         run: |
@@ -564,7 +601,7 @@ jobs:
           [server]
           host = "127.0.0.1"
           port = 8080
-          api_key = ""
+          api_key = "e2e-test"
           [log]
           level = "INFO"
           [runtime]
@@ -605,9 +642,13 @@ jobs:
       - name: Clean up after E2E
         if: always()
         run: |
+          if [ -f scripts/common/docker-e2e-server.sh ]; then
+            bash scripts/common/docker-e2e-server.sh cleanup
+          fi
           docker ps -aq --filter "label=opensandbox" | xargs -r docker rm -f || true
           docker rm -f opensandbox-e2e-credential-vault-target || true
           docker ps -aq --filter "label=opensandbox.e2e=credential-vault" | xargs -r docker rm -f || true
+          docker rm -f opensandbox-e2e-redis || true
           docker run --rm -v /tmp:/host_tmp alpine rm -rf /host_tmp/opensandbox-e2e || true
 
   resolver-auth-e2e:

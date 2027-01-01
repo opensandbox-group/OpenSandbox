@@ -20,7 +20,12 @@ import (
 	"math"
 	"net/netip"
 	"strings"
+	"unicode/utf8"
+
+	"golang.org/x/net/idna"
 )
+
+var policyIDNALookup = idna.New(idna.MapForLookup(), idna.Transitional(false), idna.BidiRule())
 
 const (
 	ActionAllow = "allow"
@@ -76,6 +81,8 @@ type EgressRule struct {
 	// port floor (never serialized: the always overlay is re-read from file
 	// on every reload). Enforced like Ports via PortScopedRules.
 	PortRanges []PortRange `json:"-"`
+	// udp applies Ports to UDP as well as TCP. Set only by WithResolverAllow.
+	udp bool
 
 	targetKind targetKind
 	ip         netip.Addr
@@ -99,12 +106,12 @@ func ParsePolicy(raw string) (*NetworkPolicy, error) {
 	return ensureDefaults(&p), nil
 }
 
-// Evaluate returns allow or deny for a query name (FQDN with or without trailing dot, lowercased).
+// Evaluate returns allow or deny for a query name (FQDN with or without trailing dot; ASCII or Unicode IDNA).
 func (p *NetworkPolicy) Evaluate(domain string) string {
 	if p == nil {
 		return ActionDeny
 	}
-	domain = strings.ToLower(strings.TrimSuffix(domain, "."))
+	domain = NormalizeDomainQuery(domain)
 
 	if p.domainIndex != nil {
 		if action, ok := p.domainIndex.match(domain); ok {
@@ -184,14 +191,27 @@ func normalizePolicy(p *NetworkPolicy) error {
 			continue
 		}
 		if ip, err := netip.ParseAddr(r.Target); err == nil {
+			if ip.Zone() != "" {
+				return fmt.Errorf("egress target %q: IPv6 zone identifier is not supported", r.Target)
+			}
 			r.targetKind = targetIP
-			r.ip = ip
+			r.ip = ip.Unmap()
 			continue
 		}
 		if prefix, err := netip.ParsePrefix(r.Target); err == nil {
+			if prefix.Addr().Zone() != "" {
+				return fmt.Errorf("egress target %q: IPv6 zone identifier is not supported", r.Target)
+			}
+			pfx := prefix.Masked()
+			if pfx.Addr().Is4In6() {
+				pfx = netip.PrefixFrom(pfx.Addr().Unmap(), pfx.Bits()-96)
+			}
 			r.targetKind = targetCIDR
-			r.prefix = prefix
+			r.prefix = pfx
 			continue
+		}
+		if err := validateDomainTarget(r.Target); err != nil {
+			return err
 		}
 		r.targetKind = targetDomain
 		if len(r.Ports) > 0 {
@@ -199,6 +219,183 @@ func normalizePolicy(p *NetworkPolicy) error {
 		}
 	}
 	return nil
+}
+
+func validateDomainTarget(raw string) error {
+	_, err := canonicalizeDomainTarget(raw)
+	return err
+}
+
+// canonicalizeDomainTarget validates a policy domain target and returns its
+// canonical lowercase ASCII representation (converting Unicode U-labels via
+// non-transitional UTS #46 IDNA ToASCII while preserving ASCII underscore
+// service labels and single-label internal hostnames).
+func canonicalizeDomainTarget(raw string) (string, error) {
+	if !utf8.ValidString(raw) {
+		return "", fmt.Errorf("egress target %q: invalid UTF-8", raw)
+	}
+	cleaned := strings.TrimSpace(raw)
+	if hasNonASCIIString(cleaned) {
+		cleaned = replaceIDNADots(cleaned)
+	}
+	if strings.ContainsRune(cleaned, '/') {
+		return "", fmt.Errorf("egress target %q: invalid CIDR prefix", raw)
+	}
+	if strings.ContainsRune(cleaned, '%') {
+		return "", fmt.Errorf("egress target %q: IPv6 zone identifier is not supported", raw)
+	}
+	if strings.ContainsAny(cleaned, ":[]") {
+		return "", fmt.Errorf("egress target %q: invalid IP literal or host:port target", raw)
+	}
+
+	host := strings.TrimSuffix(cleaned, ".")
+	if host == "" || strings.HasSuffix(host, ".") {
+		return "", fmt.Errorf("egress target %q: invalid domain name", raw)
+	}
+	wildcard := false
+	if strings.HasPrefix(host, "*.") {
+		wildcard = true
+		host = strings.TrimPrefix(host, "*.")
+		if host == "" {
+			return "", fmt.Errorf("egress target %q: invalid wildcard domain", raw)
+		}
+	}
+	if strings.ContainsRune(host, '*') {
+		return "", fmt.Errorf("egress target %q: wildcard '*' is only supported as a leading '*.' prefix", raw)
+	}
+
+	// Fast path for pure-ASCII targets without Punycode A-labels.
+	if !hasNonASCIIString(host) && !containsASCIIFold(host, "xn--") {
+		if len(host) > 253 {
+			return "", fmt.Errorf("egress target %q: domain exceeds 253 bytes", raw)
+		}
+		labels := strings.Split(host, ".")
+		for _, label := range labels {
+			if err := validateASCIIDomainLabel(raw, label, true); err != nil {
+				return "", err
+			}
+		}
+		if isAllASCIIDigits(labels[len(labels)-1]) {
+			return "", fmt.Errorf("egress target %q: invalid IP address or numeric TLD", raw)
+		}
+		lower := strings.ToLower(host)
+		if wildcard {
+			return "*." + lower, nil
+		}
+		return lower, nil
+	}
+
+	rawLabels := strings.Split(host, ".")
+	asciiLabels := make([]string, len(rawLabels))
+	for i, label := range rawLabels {
+		if label == "" {
+			return "", fmt.Errorf("egress target %q: invalid domain label %q", raw, label)
+		}
+		if !hasNonASCIIString(label) && strings.ContainsRune(label, '_') && !strings.HasPrefix(strings.ToLower(label), "xn--") {
+			if err := validateASCIIDomainLabel(raw, label, true); err != nil {
+				return "", err
+			}
+			asciiLabels[i] = strings.ToLower(label)
+			continue
+		}
+		asciiLabel, err := policyIDNALookup.ToASCII(label)
+		if err != nil || asciiLabel == "" || strings.ContainsRune(asciiLabel, '.') {
+			return "", fmt.Errorf("egress target %q: invalid IDNA domain label %q", raw, label)
+		}
+		if err := validateASCIIDomainLabel(raw, asciiLabel, false); err != nil {
+			return "", err
+		}
+		asciiLabels[i] = asciiLabel
+	}
+	asciiHost := strings.Join(asciiLabels, ".")
+	if len(asciiHost) > 253 {
+		return "", fmt.Errorf("egress target %q: domain exceeds 253 bytes", raw)
+	}
+	if isAllASCIIDigits(asciiLabels[len(asciiLabels)-1]) {
+		return "", fmt.Errorf("egress target %q: invalid IP address or numeric TLD", raw)
+	}
+	if wildcard {
+		return "*." + asciiHost, nil
+	}
+	return asciiHost, nil
+}
+
+func validateASCIIDomainLabel(raw, label string, allowUnderscore bool) error {
+	if label == "" || len(label) > 63 {
+		return fmt.Errorf("egress target %q: invalid domain label %q", raw, label)
+	}
+	if label[0] == '-' || label[len(label)-1] == '-' {
+		return fmt.Errorf("egress target %q: domain label %q cannot start or end with '-'", raw, label)
+	}
+	for i := 0; i < len(label); i++ {
+		ch := label[i]
+		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || (allowUnderscore && ch == '_') {
+			continue
+		}
+		return fmt.Errorf("egress target %q: invalid character %q in domain", raw, rune(ch))
+	}
+	return nil
+}
+
+func hasNonASCIIString(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return true
+		}
+	}
+	return false
+}
+
+func containsASCIIFold(s, needleLower string) bool {
+	if len(s) < len(needleLower) {
+		return false
+	}
+	return strings.Contains(strings.ToLower(s), needleLower)
+}
+
+func replaceIDNADots(s string) string {
+	return strings.NewReplacer("\u3002", ".", "\uff0e", ".", "\uff61", ".").Replace(s)
+}
+
+// NormalizeDomainQuery normalizes a DNS query or lookup hostname to lowercase
+// ASCII (stripping one trailing root dot and converting Unicode IDNA labels to
+// Punycode A-labels while keeping pure-ASCII queries allocation-minimal).
+func NormalizeDomainQuery(domain string) string {
+	if !hasNonASCIIString(domain) {
+		return strings.ToLower(strings.TrimSuffix(domain, "."))
+	}
+	cleaned := strings.TrimSuffix(replaceIDNADots(domain), ".")
+	if cleaned == "" {
+		return ""
+	}
+	labels := strings.Split(cleaned, ".")
+	for i, label := range labels {
+		if label == "" {
+			return strings.ToLower(cleaned)
+		}
+		if !hasNonASCIIString(label) {
+			labels[i] = strings.ToLower(label)
+			continue
+		}
+		ascii, err := policyIDNALookup.ToASCII(label)
+		if err != nil || ascii == "" {
+			return strings.ToLower(cleaned)
+		}
+		labels[i] = ascii
+	}
+	return strings.Join(labels, ".")
+}
+
+func isAllASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // maxPortsPerRule bounds one rule's inline nft dport set size.
@@ -228,23 +425,30 @@ func normalizePorts(ports []int) error {
 	return nil
 }
 
-// WithExtraAllowIPs appends per-IP allow rules (e.g. resolv nameservers, explicit upstream) so client and
-// proxy can reach the same address; does not change domain-mode egress rules.
-func (p *NetworkPolicy) WithExtraAllowIPs(ips []netip.Addr) *NetworkPolicy {
-	if p == nil || len(ips) == 0 {
+// WithResolverAllow appends allow rules for DNS resolver endpoints (resolv nameservers, explicit upstreams),
+// over TCP and UDP and on the given port only: the same address can host other services, which stay subject
+// to the policy. Does not change domain-mode egress rules.
+func (p *NetworkPolicy) WithResolverAllow(resolvers []netip.AddrPort) *NetworkPolicy {
+	if p == nil || len(resolvers) == 0 {
 		return p
 	}
 	out := *p
-	n, m := len(p.Egress), len(ips)
+	n, m := len(p.Egress), len(resolvers)
 	if m > math.MaxInt-n {
 		panic("policy: egress rule slice capacity overflow")
 	}
 	out.Egress = make([]EgressRule, n, n+m)
 	copy(out.Egress, p.Egress)
-	for _, ip := range ips {
+	for _, resolver := range resolvers {
+		if !resolver.IsValid() {
+			continue
+		}
+		ip := resolver.Addr().Unmap().WithZone("")
 		out.Egress = append(out.Egress, EgressRule{
 			Action:     ActionAllow,
 			Target:     ip.String(),
+			Ports:      []int{int(resolver.Port())},
+			udp:        true,
 			targetKind: targetIP,
 			ip:         ip,
 		})
@@ -314,6 +518,8 @@ type PortScopedRule struct {
 	Ports  []int
 	// Ranges is the interval form of Ports (platform port floor rules).
 	Ranges []PortRange
+	// UDP applies the rule to UDP as well as TCP (DNS resolver endpoints).
+	UDP bool
 }
 
 // PortScopedRules returns the policy's port-constrained rules split into deny
@@ -330,7 +536,7 @@ func (p *NetworkPolicy) PortScopedRules() (deny, allow []PortScopedRule) {
 		if len(r.Ports) == 0 && len(r.PortRanges) == 0 {
 			continue
 		}
-		rule := PortScopedRule{Action: r.Action, Ports: r.Ports, Ranges: r.PortRanges}
+		rule := PortScopedRule{Action: r.Action, Ports: r.Ports, Ranges: r.PortRanges, UDP: r.udp}
 		switch r.targetKind {
 		case targetIP:
 			rule.Target = r.ip.String()
@@ -356,7 +562,7 @@ func (p *NetworkPolicy) PortScopedRules() (deny, allow []PortScopedRule) {
 
 func (r *EgressRule) matchesDomain(domain string) bool {
 	pattern := normalizeDomainPattern(r.Target)
-	domain = strings.ToLower(domain)
+	domain = NormalizeDomainQuery(domain)
 
 	if pattern == "" {
 		return false
@@ -372,9 +578,22 @@ func (r *EgressRule) matchesDomain(domain string) bool {
 	return false
 }
 
-// normalizeDomainPattern lowercases a domain target and drops a trailing root
-// dot, so "example.com." and "*.example.com." match the same queries as
-// "example.com" and "*.example.com" (Evaluate strips the dot from the query).
+// normalizeDomainPattern normalizes a domain target to lowercase ASCII (with
+// trailing root dot stripped and Unicode IDNA labels converted to Punycode
+// A-labels) so Unicode and ASCII spellings compile to the same DNS wire pattern.
 func normalizeDomainPattern(target string) string {
-	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(target)), ".")
+	trimmed := strings.TrimSpace(target)
+	if trimmed == "" {
+		return ""
+	}
+	if !hasNonASCIIString(trimmed) {
+		return strings.ToLower(strings.TrimSuffix(trimmed, "."))
+	}
+	if canonical, err := canonicalizeDomainTarget(trimmed); err == nil {
+		return canonical
+	}
+	if strings.HasPrefix(trimmed, "*.") {
+		return "*." + NormalizeDomainQuery(strings.TrimPrefix(trimmed, "*."))
+	}
+	return NormalizeDomainQuery(trimmed)
 }

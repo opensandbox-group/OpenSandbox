@@ -20,7 +20,7 @@ import { useNavigate } from 'react-router-dom';
 import { sandboxApi } from '../api/client';
 import { useI18n } from '../i18n';
 
-type EnvRow = { key: string; value: string };
+type EnvRow = { key: string; value?: string };
 type MetaRow = { key: string; value: string };
 
 export function SandboxCreatePage() {
@@ -45,7 +45,8 @@ export function SandboxCreatePage() {
         .filter(Boolean);
       const env: Record<string, string> = {};
       (values.env ?? []).forEach(({ key, value }) => {
-        if (key) env[key] = value;
+        // An untouched value input is undefined, which JSON.stringify would drop.
+        if (key) env[key] = value ?? '';
       });
       const metadata: Record<string, string> = {};
       (values.metadata ?? []).forEach(({ key, value }) => {

@@ -129,6 +129,8 @@ jobs:
         run: |
           kubectl get pods -A -o wide || true
           kubectl get batchsandboxes -A || true
+          kubectl get sandboxsnapshots -A || true
+          kubectl get jobs -A || true
           kubectl get pv,pvc -A || true
           kubectl describe deployment -n opensandbox-system opensandbox-controller-manager || true
           kubectl describe deployment -n opensandbox-system opensandbox-server || true
@@ -138,6 +140,8 @@ jobs:
         if: always()
         run: |
           kubectl logs -n opensandbox-system deployment/opensandbox-server || true
+          kubectl logs -n opensandbox-system deployment/opensandbox-controller-manager --tail=300 || true
+          kubectl logs -n opensandbox-system deployment/opensandbox-postgres --tail=100 || true
           cat /tmp/opensandbox-server-port-forward.log || true
 
       - name: Upload Python test artifacts
@@ -368,6 +372,7 @@ jobs:
     uses: ./.github/workflows/fast-sandbox-e2e.yml
     with:
       pool_mode: legacy
+      verify_volumes: true
       artifact_prefix: fast-sandbox-full-stack-diagnostics
       timeout_minutes: 180
 

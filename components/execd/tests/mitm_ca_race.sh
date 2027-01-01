@@ -162,4 +162,106 @@ grep -q 'certificate-generation-new' "$target" || fail "case 8: wrong CA content
 [ "$elapsed" -le 4 ] || fail "case 8: took ${elapsed}s"
 echo "PASS: case 8 MITM_CA_STABILIZE_WINDOW=0 waits for absent CA then trusts immediately (${elapsed}s)"
 
-echo "PASS: mitm CA race hardening behaves correctly in all 8 scenarios"
+# 9) Wait observability: logs start line immediately and periodic 30s progress while polling.
+target="$TESTDIR/case9.pem"
+progress_log="$TESTDIR/case9.log"
+clock_file="$TESTDIR/case9.clock"
+printf '0\n' > "$clock_file"
+set +e
+(
+  date() {
+    if [ "${1:-}" = "+%s" ]; then
+      _t="$(cat "$clock_file")"
+      printf '%s\n' "$_t"
+      printf '%s\n' "$((_t + 20))" > "$clock_file"
+    else
+      command date "$@"
+    fi
+  }
+  MITM_CA_STABILIZE_WINDOW=1 MITM_CA_WAIT_TIMEOUT=60 \
+    wait_for_trustworthy_mitm_ca "$target"
+) > "$progress_log" 2>&1
+status9=$?
+set -e
+[ "$status9" -eq 1 ] || fail "case 9: expected timeout status 1, got $status9"
+grep -q "waiting for egress mitm CA at $target (timeout=60s)..." "$progress_log" \
+  || fail "case 9: missing initial wait log"
+grep -q "still waiting for egress mitm CA at $target (40s/60s elapsed)..." "$progress_log" \
+  || fail "case 9: missing periodic progress log"
+echo "PASS: case 9 logs wait start and periodic progress"
+
+# 10) Terminal egress failure marker published mid-wait aborts immediately (status 2)
+#     and records MITM_CA_EGRESS_FAILED_REASON instead of waiting for timeout.
+vol10="$TESTDIR/vol10"
+mkdir -p "$vol10/state"
+target="$vol10/mitmproxy-ca-cert.pem"
+fail_log="$TESTDIR/case10.log"
+{ sleep 1; printf '%s\n' 'failed to load initial egress policy: invalid target' > "$vol10/state/egress.failed"; } &
+writer=$!
+start="$(now_s)"
+set +e
+MITM_CA_STABILIZE_WINDOW=15 MITM_CA_WAIT_TIMEOUT=30 \
+  wait_for_trustworthy_mitm_ca "$target" > "$fail_log" 2>&1
+status10=$?
+set -e
+elapsed=$(( $(now_s) - start ))
+wait "$writer" || true
+[ "$status10" -eq 2 ] || fail "case 10: expected egress-failed status 2, got $status10"
+[ "$elapsed" -le 5 ] || fail "case 10: took ${elapsed}s, should abort immediately on egress.failed"
+[ "$MITM_CA_EGRESS_FAILED_REASON" = "failed to load initial egress policy: invalid target" ] \
+  || fail "case 10: unexpected reason '$MITM_CA_EGRESS_FAILED_REASON'"
+grep -q 'aborting mitm CA wait.*failed to load initial egress policy: invalid target' "$fail_log" \
+  || fail "case 10: failure reason not logged"
+echo "PASS: case 10 egress.failed mid-wait aborts immediately (${elapsed}s)"
+
+# 11) Reused runtime volume race: stale egress.failed present at poll start,
+#     cleared by replacement egress at t=1s, followed by fresh CA export at t=2s.
+#     Must NOT falsely abort on the stale marker; must trust the replacement CA.
+vol11="$TESTDIR/vol11"
+mkdir -p "$vol11/state"
+printf '%s\n' 'stale failure from previous generation' > "$vol11/state/egress.failed"
+target="$vol11/mitmproxy-ca-cert.pem"
+{ sleep 1; rm -f "$vol11/state/egress.failed"; sleep 1; cp "$CA_NEW" "$target"; } &
+writer=$!
+start="$(now_s)"
+set +e
+MITM_CA_STABILIZE_WINDOW=15 MITM_CA_WAIT_TIMEOUT=20 \
+  wait_for_trustworthy_mitm_ca "$target" > "$TESTDIR/case11.log" 2>&1
+status11=$?
+set -e
+elapsed=$(( $(now_s) - start ))
+wait "$writer" || true
+[ "$status11" -eq 0 ] || fail "case 11: stale egress.failed caused false abort (status $status11)"
+grep -q 'certificate-generation-new' "$target" || fail "case 11: wrong CA content"
+[ "$elapsed" -le 6 ] || fail "case 11: took ${elapsed}s, replacement CA should be trusted promptly"
+echo "PASS: case 11 stale egress.failed purged by replacement egress waits for fresh CA (${elapsed}s)"
+
+# 12) Pre-existing egress.failed never purged aborts after stabilization window
+#     (and immediately when MITM_CA_STABILIZE_WINDOW=0).
+vol12="$TESTDIR/vol12"
+mkdir -p "$vol12/state"
+printf '%s\n' 'egress: crashloop budget exceeded (10 attempts in 5m0s; last exit code 1)' > "$vol12/state/egress.failed"
+target="$vol12/mitmproxy-ca-cert.pem"
+start="$(now_s)"
+set +e
+MITM_CA_STABILIZE_WINDOW=2 MITM_CA_WAIT_TIMEOUT=20 \
+  wait_for_trustworthy_mitm_ca "$target" > "$TESTDIR/case12a.log" 2>&1
+status12a=$?
+set -e
+elapsed12a=$(( $(now_s) - start ))
+[ "$status12a" -eq 2 ] || fail "case 12a: expected status 2, got $status12a"
+[ "$elapsed12a" -ge 2 ] || fail "case 12a: aborted after ${elapsed12a}s before stabilization window"
+[ "$elapsed12a" -lt 10 ] || fail "case 12a: took ${elapsed12a}s, should abort right after 2s window"
+
+start="$(now_s)"
+set +e
+MITM_CA_POLL_INTERVAL=5 MITM_CA_STABILIZE_WINDOW=0 MITM_CA_WAIT_TIMEOUT=30 \
+  wait_for_trustworthy_mitm_ca "$target" > "$TESTDIR/case12b.log" 2>&1
+status12b=$?
+set -e
+elapsed12b=$(( $(now_s) - start ))
+[ "$status12b" -eq 2 ] || fail "case 12b: expected status 2, got $status12b"
+[ "$elapsed12b" -le 1 ] || fail "case 12b: took ${elapsed12b}s, window=0 must abort immediately"
+echo "PASS: case 12 unpurged pre-existing egress.failed honors stabilization window (${elapsed12a}s / ${elapsed12b}s)"
+
+echo "PASS: mitm CA race hardening behaves correctly in all 12 scenarios"

@@ -32,10 +32,10 @@ const expected = {
   timestamp: 1700000000000,
 };
 
-for (const [name, counters] of [
+for (const [name, counters, pressure] of [
   ["old responses", undefined],
-  ["measured zero", [0, 0, 0, 0]],
-  ["both quota levels", [4, 2096, 8, 16000]],
+  ["measured zero and partial pressure", [0, 0, 0, 0], [0, undefined, 7.25]],
+  ["both quota levels and recovered pressure", [4, 2096, 8, 16000], [12.5, 2.25, 9.75]],
 ]) {
   test(`getMetrics preserves ${name}`, async () => {
     const payload = { ...wire };
@@ -49,6 +49,16 @@ for (const [name, counters] of [
       want.workloadCpuNrThrottled = counters[2];
       payload.workload_cpu_throttled_usec = counters[3];
       want.workloadCpuThrottledUsec = counters[3];
+    }
+    if (pressure !== undefined) {
+      payload.cpu_some_pressure_avg10 = pressure[0];
+      want.cpuSomePressureAvg10 = pressure[0];
+      if (pressure[1] !== undefined) {
+        payload.mem_full_pressure_avg10 = pressure[1];
+        want.memFullPressureAvg10 = pressure[1];
+      }
+      payload.io_full_pressure_avg10 = pressure[2];
+      want.ioFullPressureAvg10 = pressure[2];
     }
     const client = createExecdClient({
       baseUrl: "http://execd.test",

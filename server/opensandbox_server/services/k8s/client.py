@@ -135,6 +135,34 @@ class K8sClient:
             return None
         return informer.get_if_synced(name)
 
+    def get_cached_immutable_custom_object(
+        self,
+        group: str,
+        version: str,
+        namespace: str,
+        plural: str,
+        name: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Return a cached custom resource for immutable-field reads across pending status updates.
+
+        Never starts an informer or performs a network call, so it is safe to
+        invoke directly on an asyncio event loop.
+        """
+        informer = self._lookup_informer(group, version, plural, namespace)
+        if informer is None:
+            return None
+        return informer.get_immutable_if_synced(name)
+
+    def ensure_custom_object_informer(
+        self,
+        group: str,
+        version: str,
+        namespace: str,
+        plural: str,
+    ) -> None:
+        """Start the informer for ``resource+namespace`` if not already running."""
+        self._get_informer(group, version, plural, namespace)
+
     def _get_informer(
         self,
         group: str,
@@ -222,6 +250,8 @@ class K8sClient:
         if self._write_limiter:
             self._write_limiter.acquire()
         api = self.get_custom_objects_api() if retry else self._custom_objects_api_without_retries
+        before = self._lookup_informer(group, version, plural, namespace)
+        start_sequence = before.write_sequence if before else None
         obj = api.create_namespaced_custom_object(
             group=group,
             version=version,
@@ -231,7 +261,7 @@ class K8sClient:
         )
         informer = self._lookup_informer(group, version, plural, namespace)
         if informer:
-            informer.track_write(obj)
+            informer.track_write(obj, start_sequence=start_sequence if informer is before else None)
         return obj
 
     def get_custom_object(
@@ -253,17 +283,17 @@ class K8sClient:
         JWKS lookups) never lazily spawn background informer threads/watches.
         Returns None on 404.
         """
-        if use_cache:
-            informer = (
-                self._get_informer(group, version, plural, namespace)
-                if allow_informer_start
-                else self._lookup_informer(group, version, plural, namespace)
-            )
-            if informer:
-                cached = informer.get_if_synced(name)
-                if cached is not None:
-                    return cached
+        informer = (
+            self._get_informer(group, version, plural, namespace)
+            if use_cache and allow_informer_start
+            else self._lookup_informer(group, version, plural, namespace)
+        )
+        if use_cache and informer:
+            cached = informer.get_if_synced(name)
+            if cached is not None:
+                return cached
 
+        read_write_sequence = informer.write_sequence if informer else 0
         if self._read_limiter:
             self._read_limiter.acquire()
         try:
@@ -276,9 +306,13 @@ class K8sClient:
             )
             if not isinstance(obj, dict):
                 raise TypeError("Custom object GET returned a non-dict response")
+            if informer:
+                informer.observe_live_get(name, obj, read_write_sequence)
             return obj
         except ApiException as e:
             if e.status == 404:
+                if informer:
+                    informer.observe_live_get(name, None, read_write_sequence)
                 return None
             raise
 
@@ -311,6 +345,7 @@ class K8sClient:
                         if matches(obj.get("metadata", {}).get("labels") or {}, terms)
                     ]
 
+        read_write_sequence = informer.write_sequence if informer else 0
         if self._read_limiter:
             self._read_limiter.acquire()
         try:
@@ -321,7 +356,12 @@ class K8sClient:
                 plural=plural,
                 label_selector=label_selector,
             )
-            return resp.get("items", [])
+            items = resp.get("items", [])
+            if informer:
+                informer.observe_live_list(
+                    items, read_write_sequence, complete=(not label_selector)
+                )
+            return items
         except ApiException as e:
             if e.status == 404 and ignore_not_found:
                 return []
@@ -334,6 +374,52 @@ class K8sClient:
         informer = self._lookup_informer(group, version, plural, namespace)
         if informer:
             informer.invalidate()
+
+    def track_custom_object_write(
+        self, group: str, version: str, plural: str, namespace: str, response: Any
+    ) -> None:
+        """Track a direct K8s write response on an existing informer without invalidating other objects."""
+        informer = self._lookup_informer(group, version, plural, namespace)
+        if informer:
+            informer.track_write(response)
+
+    def track_custom_object_delete(
+        self,
+        group: str,
+        version: str,
+        plural: str,
+        namespace: str,
+        name: str,
+        response: Any = None,
+    ) -> None:
+        """Track deletion of one object on an existing informer without invalidating other objects."""
+        informer = self._lookup_informer(group, version, plural, namespace)
+        if informer:
+            informer.track_delete(name, response)
+
+    def track_custom_object_external_write(
+        self,
+        group: str,
+        version: str,
+        plural: str,
+        namespace: str,
+        name: str,
+        *,
+        expected_uid: Optional[str] = None,
+        confirm: Optional[Callable[[Dict[str, Any]], bool]] = None,
+        pre_delete_resource_version: Optional[str] = None,
+        preserves_immutable: bool = False,
+    ) -> None:
+        """Track an external control-plane write to one object without invalidating other objects."""
+        informer = self._lookup_informer(group, version, plural, namespace)
+        if informer:
+            informer.track_external_write(
+                name,
+                expected_uid=expected_uid,
+                confirm=confirm,
+                pre_delete_resource_version=pre_delete_resource_version,
+                preserves_immutable=preserves_immutable,
+            )
 
     def stop_informers(self) -> None:
         with self._informers_lock:
@@ -470,18 +556,29 @@ class K8sClient:
         self,
         namespace: str,
         name: str,
-    ) -> None:
-        """Delete a PersistentVolumeClaim by name. 404 is swallowed."""
+        uid: Optional[str] = None,
+    ) -> bool:
+        """Delete a PersistentVolumeClaim by name.
+
+        Return True when the delete was accepted and False when the claim was
+        already gone (404). If ``uid`` is set, the API server rejects the
+        delete with 409 when the claim has a different UID.
+        """
         if self._write_limiter:
             self._write_limiter.acquire()
+        kwargs: Dict[str, Any] = {}
+        if uid:
+            kwargs["body"] = client.V1DeleteOptions(preconditions=client.V1Preconditions(uid=uid))
         try:
             self.get_core_v1_api().delete_namespaced_persistent_volume_claim(
                 name=name,
                 namespace=namespace,
+                **kwargs,
             )
+            return True
         except ApiException as e:
             if e.status == 404:
-                return
+                return False
             raise
 
     def patch_pvc(
@@ -542,25 +639,6 @@ class K8sClient:
         except ApiException as exc:
             if exc.status == 404:
                 return
-            raise
-
-    def upsert_secret(self, namespace: str, name: str, body: Any) -> Any:
-        """Replace an existing namespaced Secret, or create it on 404."""
-        if self._write_limiter:
-            self._write_limiter.acquire()
-        api = self.get_core_v1_api()
-        try:
-            return api.replace_namespaced_secret(
-                name=name,
-                namespace=namespace,
-                body=body,
-            )
-        except ApiException as exc:
-            if exc.status == 404:
-                return api.create_namespaced_secret(
-                    namespace=namespace,
-                    body=body,
-                )
             raise
 
 

@@ -89,7 +89,7 @@ func TestFastSandboxWildcardHostRouting(t *testing.T) {
 				if mixed {
 					provider = sandbox.NewCompositeProvider(staticEndpointProvider{}, fsb)
 				}
-				p := NewProxy(context.Background(), provider, ModeHeader, nil, nil, nil, WithFastSandboxNamespace("tenant-a"))
+				p := NewProxy(provider, ModeHeader, nil, nil, nil, WithFastSandboxNamespace("tenant-a"))
 				request := httptest.NewRequest(http.MethodGet, "http://"+host+"/a%2Fb?watch=true", nil)
 				request.Header.Set("Authorization", "Bearer application-token")
 				request.Header.Set("X-Namespace", "tenant-b")
@@ -112,7 +112,7 @@ func TestFastSandboxWildcardRoutingViaRoutingHeader(t *testing.T) {
 	fsb := &fsbProxyProvider{info: &sandbox.EndpointInfo{
 		UpstreamURL: backend.URL,
 	}}
-	p := NewProxy(context.Background(), fsb, ModeHeader, nil, nil, nil, WithFastSandboxNamespace("tenant-a"))
+	p := NewProxy(fsb, ModeHeader, nil, nil, nil, WithFastSandboxNamespace("tenant-a"))
 	request := httptest.NewRequest(http.MethodGet, "http://gateway.example.com/", nil)
 	// A front proxy that owns the external wildcard domain derives the route
 	// label from the Host and forwards it as the routing header.
@@ -138,7 +138,7 @@ func TestFastSandboxWildcardRouteLabelIgnoresCase(t *testing.T) {
 				if mixed {
 					provider = sandbox.NewCompositeProvider(staticEndpointProvider{}, fsb)
 				}
-				p := NewProxy(context.Background(), provider, ModeHeader, nil, nil, nil, WithFastSandboxNamespace("tenant-a"))
+				p := NewProxy(provider, ModeHeader, nil, nil, nil, WithFastSandboxNamespace("tenant-a"))
 				request := httptest.NewRequest(http.MethodGet, test.url, nil)
 				if test.header != "" {
 					request.Header.Set(test.header, test.value)
@@ -182,7 +182,7 @@ func TestFastSandboxNamespaceBoundary(t *testing.T) {
 				if test.keys {
 					verifier = &routescope.Verifier{Keys: map[string][]byte{"k": []byte("shared-secret")}}
 				}
-				p := NewProxy(context.Background(), provider, test.mode, nil, nil, verifier, WithFastSandboxNamespace(test.namespace))
+				p := NewProxy(provider, test.mode, nil, nil, verifier, WithFastSandboxNamespace(test.namespace))
 				request := httptest.NewRequest(http.MethodGet, test.url, nil)
 				if test.header != "" {
 					request.Header.Set(test.header, test.value)
@@ -218,7 +218,6 @@ func TestFastSandboxProxyPreservesPathQueryAndApplicationAuthorization(t *testin
 		},
 	}}
 	p := NewProxy(
-		context.Background(),
 		provider,
 		ModeHeader,
 		nil,
@@ -247,7 +246,6 @@ func TestFastSandboxProxyStripsCallerCredentialWhenProviderOmitsIt(t *testing.T)
 
 	provider := &fsbProxyProvider{info: &sandbox.EndpointInfo{UpstreamURL: backend.URL}}
 	p := NewProxy(
-		context.Background(),
 		provider,
 		ModeHeader,
 		nil,
@@ -282,7 +280,6 @@ func TestCompositeProviderServesLegacyAndFastSandboxRoutes(t *testing.T) {
 	fsb := &fsbProxyProvider{info: &sandbox.EndpointInfo{UpstreamURL: fsbBackend.URL}}
 	provider := sandbox.NewCompositeProvider(legacy, fsb)
 	ingress := httptest.NewServer(NewProxy(
-		context.Background(),
 		provider,
 		ModeHeader,
 		nil,
@@ -317,7 +314,7 @@ func TestFastSandboxProxyPreservesEscapedSlashInHeaderPath(t *testing.T) {
 	}))
 	defer backend.Close()
 	provider := &fsbProxyProvider{info: &sandbox.EndpointInfo{UpstreamURL: backend.URL + "/route"}}
-	p := NewProxy(context.Background(), provider, ModeHeader, nil, nil, &routescope.Verifier{Keys: map[string][]byte{"k": []byte("shared-secret")}})
+	p := NewProxy(provider, ModeHeader, nil, nil, &routescope.Verifier{Keys: map[string][]byte{"k": []byte("shared-secret")}})
 	request := httptest.NewRequest(http.MethodGet, "http://ingress/a%2Fb", nil)
 	request.Header.Set(SandboxIngress, fsbScopeVector)
 	response := httptest.NewRecorder()
@@ -332,7 +329,7 @@ func TestFastSandboxProxyPreservesRawQueryHash(t *testing.T) {
 	}))
 	defer backend.Close()
 	provider := &fsbProxyProvider{info: &sandbox.EndpointInfo{UpstreamURL: backend.URL}}
-	p := NewProxy(context.Background(), provider, ModeHeader, nil, nil, &routescope.Verifier{Keys: map[string][]byte{"k": []byte("shared-secret")}})
+	p := NewProxy(provider, ModeHeader, nil, nil, &routescope.Verifier{Keys: map[string][]byte{"k": []byte("shared-secret")}})
 	request := httptest.NewRequest(http.MethodGet, "http://ingress/path", nil)
 	request.URL.RawQuery = "a=1#b=2"
 	request.Header.Set(SandboxIngress, fsbScopeVector)
@@ -349,7 +346,7 @@ func TestFastSandboxProxyURIScopeRemovesInternalPrefix(t *testing.T) {
 	defer backend.Close()
 	provider := &fsbProxyProvider{info: &sandbox.EndpointInfo{UpstreamURL: backend.URL + "/route"}}
 	p := NewProxy(
-		context.Background(), provider, ModeURI, nil, nil,
+		provider, ModeURI, nil, nil,
 		&routescope.Verifier{Keys: map[string][]byte{"k": []byte("shared-secret")}},
 	)
 	request := httptest.NewRequest(http.MethodGet, "http://ingress/"+fsbScopeVector+"/user/path", nil)
@@ -366,7 +363,7 @@ func TestFastSandboxProxyURIScopePreservesEscapedSlash(t *testing.T) {
 	}))
 	defer backend.Close()
 	provider := &fsbProxyProvider{info: &sandbox.EndpointInfo{UpstreamURL: backend.URL + "/route"}}
-	p := NewProxy(context.Background(), provider, ModeURI, nil, nil, &routescope.Verifier{Keys: map[string][]byte{"k": []byte("shared-secret")}})
+	p := NewProxy(provider, ModeURI, nil, nil, &routescope.Verifier{Keys: map[string][]byte{"k": []byte("shared-secret")}})
 	request := httptest.NewRequest(http.MethodGet, "http://ingress/"+fsbScopeVector+"/a%2Fb", nil)
 	response := httptest.NewRecorder()
 	p.ServeHTTP(response, request)
@@ -385,7 +382,7 @@ func TestFastSandboxProxyMapsPendingAndUnsupported(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			provider := &fsbProxyProvider{err: test.err}
 			p := NewProxy(
-				context.Background(), provider, ModeHeader, nil, nil,
+				provider, ModeHeader, nil, nil,
 				&routescope.Verifier{Keys: map[string][]byte{"k": []byte("shared-secret")}},
 			)
 			request := httptest.NewRequest(http.MethodGet, "http://ingress/", nil)
@@ -403,7 +400,7 @@ func TestFastSandboxProxyMapsPendingAndUnsupported(t *testing.T) {
 func TestFastSandboxProxyRejectsTamperedScopeBeforeProviderLookup(t *testing.T) {
 	provider := &fsbProxyProvider{info: &sandbox.EndpointInfo{Endpoint: "127.0.0.1"}}
 	p := NewProxy(
-		context.Background(), provider, ModeHeader, nil, nil,
+		provider, ModeHeader, nil, nil,
 		&routescope.Verifier{Keys: map[string][]byte{"k": []byte("shared-secret")}},
 	)
 	request := httptest.NewRequest(http.MethodGet, "http://ingress/", nil)
@@ -416,7 +413,7 @@ func TestFastSandboxProxyRejectsTamperedScopeBeforeProviderLookup(t *testing.T) 
 
 func TestFastSandboxProxyRejectsLegacyUnsignedRoute(t *testing.T) {
 	provider := &fsbProxyProvider{info: &sandbox.EndpointInfo{Endpoint: "127.0.0.1"}}
-	p := NewProxy(context.Background(), provider, ModeHeader, nil, nil, &routescope.Verifier{Keys: map[string][]byte{"k": []byte("shared-secret")}})
+	p := NewProxy(provider, ModeHeader, nil, nil, &routescope.Verifier{Keys: map[string][]byte{"k": []byte("shared-secret")}})
 	request := httptest.NewRequest(http.MethodGet, "http://ingress/", nil)
 	request.Header.Set(SandboxIngress, "sandbox-123-44772")
 	response := httptest.NewRecorder()
@@ -440,7 +437,7 @@ func TestFastSandboxProxyInvalidatesStaleRouteWithoutReplayingRequest(t *testing
 	}))
 	defer backend.Close()
 	provider := &fsbProxyProvider{info: &sandbox.EndpointInfo{UpstreamURL: backend.URL}}
-	p := NewProxy(context.Background(), provider, ModeHeader, nil, nil, &routescope.Verifier{Keys: map[string][]byte{"k": []byte("shared-secret")}})
+	p := NewProxy(provider, ModeHeader, nil, nil, &routescope.Verifier{Keys: map[string][]byte{"k": []byte("shared-secret")}})
 	request := httptest.NewRequest(http.MethodPost, "http://ingress/mutate", strings.NewReader("body"))
 	request.Header.Set(SandboxIngress, fsbScopeVector)
 	response := httptest.NewRecorder()
@@ -466,7 +463,7 @@ func TestFastSandboxProxyIgnoresStaleMarkerOnSuccessfulResponse(t *testing.T) {
 	defer backend.Close()
 
 	provider := &fsbProxyProvider{info: &sandbox.EndpointInfo{UpstreamURL: backend.URL}}
-	p := NewProxy(context.Background(), provider, ModeHeader, nil, nil, &routescope.Verifier{Keys: map[string][]byte{"k": []byte("shared-secret")}})
+	p := NewProxy(provider, ModeHeader, nil, nil, &routescope.Verifier{Keys: map[string][]byte{"k": []byte("shared-secret")}})
 	request := httptest.NewRequest(http.MethodGet, "http://ingress/", nil)
 	request.Header.Set(SandboxIngress, fsbScopeVector)
 	response := httptest.NewRecorder()
@@ -487,7 +484,6 @@ func TestFastSandboxProxyInvalidatesRouteOnUpstreamConnectionFailure(t *testing.
 	provider := &fsbProxyProvider{info: &sandbox.EndpointInfo{UpstreamURL: upstream}}
 	observations := make(chan connectivity.Observation, 1)
 	p := NewProxy(
-		context.Background(),
 		provider,
 		ModeHeader,
 		nil,
@@ -526,7 +522,6 @@ func TestFastSandboxProxyInvalidatesRouteAfterDetachedDialFailure(t *testing.T) 
 	}}
 	t.Cleanup(func() { http.DefaultTransport = previousTransport })
 	p := NewProxy(
-		context.Background(),
 		provider,
 		ModeHeader,
 		nil,
@@ -606,7 +601,6 @@ func TestFastSandboxProxySharesTransportWithLegacyRoutes(t *testing.T) {
 		fsb,
 	)
 	p := NewProxy(
-		context.Background(),
 		provider,
 		ModeHeader,
 		nil,
@@ -676,7 +670,6 @@ func TestFastSandboxProxyDoesNotInvalidateRouteWhenDetachedDialSucceeds(t *testi
 	}}
 	t.Cleanup(func() { http.DefaultTransport = previousTransport })
 	p := NewProxy(
-		context.Background(),
 		provider,
 		ModeHeader,
 		nil,
@@ -738,7 +731,6 @@ func TestFastSandboxProxyDoesNotInvalidateRouteAfterConnectionAcquired(t *testin
 		invalidations: make(chan sandbox.EndpointTarget, 1),
 	}
 	p := NewProxy(
-		context.Background(),
 		provider,
 		ModeHeader,
 		nil,
@@ -780,7 +772,7 @@ func TestFastSandboxProxyWebSocketUsesBasePathAndUpstreamCredential(t *testing.T
 		UpstreamURL:     backend.URL + "/route",
 		UpstreamHeaders: http.Header{sandbox.FastSandboxCredential: []string{"issued-credential"}},
 	}}
-	ingress := httptest.NewServer(NewProxy(context.Background(), provider, ModeHeader, nil, nil, &routescope.Verifier{Keys: map[string][]byte{"k": []byte("shared-secret")}}))
+	ingress := httptest.NewServer(NewProxy(provider, ModeHeader, nil, nil, &routescope.Verifier{Keys: map[string][]byte{"k": []byte("shared-secret")}}))
 	defer ingress.Close()
 
 	headers := http.Header{SandboxIngress: []string{fsbScopeVector}, "Authorization": []string{"Bearer application-token"}}
@@ -813,7 +805,7 @@ func TestFastSandboxWildcardWebSocket(t *testing.T) {
 		UpstreamURL:     backend.URL + "/route",
 		UpstreamHeaders: http.Header{sandbox.FastSandboxCredential: []string{"issued-credential"}},
 	}}
-	ingress := httptest.NewServer(NewProxy(context.Background(), provider, ModeHeader, nil, nil, nil, WithFastSandboxNamespace("tenant-a")))
+	ingress := httptest.NewServer(NewProxy(provider, ModeHeader, nil, nil, nil, WithFastSandboxNamespace("tenant-a")))
 	defer ingress.Close()
 	transport := &http.Transport{DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, network, ingress.Listener.Addr().String())
@@ -838,7 +830,7 @@ func TestFastSandboxProxyWebSocketHandshakeInvalidatesStaleRoute(t *testing.T) {
 	}))
 	defer backend.Close()
 	provider := &fsbProxyProvider{info: &sandbox.EndpointInfo{UpstreamURL: backend.URL}}
-	ingress := httptest.NewServer(NewProxy(context.Background(), provider, ModeHeader, nil, nil, &routescope.Verifier{Keys: map[string][]byte{"k": []byte("shared-secret")}}))
+	ingress := httptest.NewServer(NewProxy(provider, ModeHeader, nil, nil, &routescope.Verifier{Keys: map[string][]byte{"k": []byte("shared-secret")}}))
 	defer ingress.Close()
 
 	headers := http.Header{SandboxIngress: []string{fsbScopeVector}}
@@ -864,7 +856,7 @@ func TestFastSandboxProxyWebSocketConnectionFailureInvalidatesRoute(t *testing.T
 	require.NoError(t, listener.Close())
 
 	provider := &fsbProxyProvider{info: &sandbox.EndpointInfo{UpstreamURL: upstream}}
-	ingress := httptest.NewServer(NewProxy(context.Background(), provider, ModeHeader, nil, nil, &routescope.Verifier{Keys: map[string][]byte{"k": []byte("shared-secret")}}))
+	ingress := httptest.NewServer(NewProxy(provider, ModeHeader, nil, nil, &routescope.Verifier{Keys: map[string][]byte{"k": []byte("shared-secret")}}))
 	defer ingress.Close()
 
 	headers := http.Header{SandboxIngress: []string{fsbScopeVector}}
@@ -908,7 +900,7 @@ func testWebSocketDetachedDialFailure(t *testing.T, opts ...Option) {
 		return nil, errors.New("detached dial failed")
 	}}
 	t.Cleanup(func() { http.DefaultTransport = previousTransport })
-	p := NewProxy(context.Background(), provider, ModeHeader, nil, nil, &routescope.Verifier{Keys: map[string][]byte{"k": []byte("shared-secret")}}, opts...)
+	p := NewProxy(provider, ModeHeader, nil, nil, &routescope.Verifier{Keys: map[string][]byte{"k": []byte("shared-secret")}}, opts...)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -966,7 +958,7 @@ func TestFastSandboxProxyStreamsSSE(t *testing.T) {
 	defer backend.Close()
 	defer close(release)
 	provider := &fsbProxyProvider{info: &sandbox.EndpointInfo{UpstreamURL: backend.URL}, invalidations: make(chan sandbox.EndpointTarget, 1)}
-	ingress := httptest.NewServer(NewProxy(context.Background(), provider, ModeHeader, nil, nil, &routescope.Verifier{Keys: map[string][]byte{"k": []byte("shared-secret")}}))
+	ingress := httptest.NewServer(NewProxy(provider, ModeHeader, nil, nil, &routescope.Verifier{Keys: map[string][]byte{"k": []byte("shared-secret")}}))
 	defer ingress.Close()
 
 	request, err := http.NewRequest(http.MethodGet, ingress.URL+"/events", nil)
@@ -989,4 +981,69 @@ func TestFastSandboxProxyStreamsSSE(t *testing.T) {
 		t.Fatalf("SSE client cancellation invalidated route %+v", target)
 	case <-time.After(100 * time.Millisecond):
 	}
+}
+
+func TestFastSandboxProxyPreservesUpstreamCredentialAgainstConnectionHeaderSmuggling(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get(sandbox.FastSandboxCredential) != "issued-credential" {
+			w.Header().Set(sandbox.FastSandboxProxyError, "credential_rejected")
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		if r.URL.Path == "/route/ws" {
+			conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+			require.NoError(t, err)
+			defer func() { _ = conn.CloseNow() }()
+			msgType, msg, err := conn.Read(r.Context())
+			require.NoError(t, err)
+			require.NoError(t, conn.Write(r.Context(), msgType, msg))
+			return
+		}
+		require.NotEmpty(t, r.Header.Get("Traceparent"))
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer backend.Close()
+
+	provider := &fsbProxyProvider{info: &sandbox.EndpointInfo{
+		UpstreamURL:     backend.URL + "/route",
+		UpstreamHeaders: http.Header{sandbox.FastSandboxCredential: []string{"issued-credential"}},
+	}}
+	p := NewProxy(
+		provider,
+		ModeHeader,
+		nil,
+		nil,
+		&routescope.Verifier{Keys: map[string][]byte{"k": []byte("shared-secret")}},
+	)
+
+	// HTTP leg: client names X-Fast-Sandbox-Route-Credential and Traceparent in Connection.
+	httpReq := httptest.NewRequest(http.MethodGet, "http://ingress/api", nil)
+	httpReq.Header.Set(SandboxIngress, fsbScopeVector)
+	httpReq.Header.Set("Traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+	httpReq.Header.Set("Connection", "keep-alive, x-fast-sandbox-route-credential, traceparent")
+	httpRec := httptest.NewRecorder()
+	p.ServeHTTP(httpRec, httpReq)
+	require.Equal(t, http.StatusNoContent, httpRec.Code)
+	require.Empty(t, provider.invalidated)
+
+	// WebSocket leg: client combines Upgrade with X-Fast-Sandbox-Route-Credential in Connection.
+	ingress := httptest.NewServer(p)
+	defer ingress.Close()
+	wsConn, _, err := websocket.Dial(
+		context.Background(),
+		"ws"+strings.TrimPrefix(ingress.URL, "http")+"/ws",
+		&websocket.DialOptions{
+			HTTPHeader: http.Header{
+				SandboxIngress: []string{fsbScopeVector},
+				"Connection":   []string{"Upgrade, x-fast-sandbox-route-credential"},
+			},
+		},
+	)
+	require.NoError(t, err)
+	defer func() { _ = wsConn.CloseNow() }()
+	require.NoError(t, wsConn.Write(context.Background(), websocket.MessageText, []byte("ping")))
+	_, echoed, err := wsConn.Read(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, "ping", string(echoed))
+	require.Empty(t, provider.invalidated)
 }

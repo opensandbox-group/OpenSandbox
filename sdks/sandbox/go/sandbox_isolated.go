@@ -17,6 +17,8 @@ package opensandbox
 import (
 	"context"
 	"fmt"
+	"net/url"
+	"strings"
 )
 
 // IsolationSession is a handle to a single isolated bash session.
@@ -38,6 +40,8 @@ func (s *IsolationSession) Info() *IsolatedSessionInfo { return s.info }
 func (s *IsolationSession) Files() *ExecdClient { return s.files }
 
 // Run executes code in this isolated session.
+// If the stream ends normally without a completion or execution error event,
+// it returns the result collected so far and [ErrIncompleteCommand].
 func (s *IsolationSession) Run(ctx context.Context, req IsolatedRunRequest, handlers *ExecutionHandlers) (*Execution, error) {
 	if s.sandbox.execd == nil {
 		return nil, fmt.Errorf("opensandbox: execd client not initialized")
@@ -46,6 +50,9 @@ func (s *IsolationSession) Run(ctx context.Context, req IsolatedRunRequest, hand
 	err := s.sandbox.execd.IsolatedRun(ctx, s.info.SessionID, req, func(event StreamEvent) error {
 		return processStreamEvent(exec, event, handlers)
 	})
+	if isIncompleteCommandStream(exec, err) {
+		err = ErrIncompleteCommand
+	}
 	return exec, err
 }
 
@@ -160,22 +167,11 @@ func (s *Sandbox) IsolationAttach(ctx context.Context, sessionID string) (*Isola
 }
 
 // newIsolationSession wraps an IsolatedSessionInfo into an IsolationSession
-// handle, constructing the session-scoped files ExecdClient from the sandbox's
-// ConnectionConfig plus the parent execd client's endpoint headers.
+// handle, cloning the parent execd client so transport pooling, retry,
+// timeout, and auth settings are shared without allocating a new transport.
 func (s *Sandbox) newIsolationSession(info *IsolatedSessionInfo) *IsolationSession {
-	sessionBaseURL := s.execd.client.baseURL + "/v1/isolated/session/" + info.SessionID
-	var filesClient *ExecdClient
-	if s.config != nil {
-		filesClient = s.config.execdClient(sessionBaseURL, s.execd.client.headers)
-	} else {
-		// Defensive fallback for Sandboxes built without a ConnectionConfig:
-		// keep the previous headers-only construction.
-		var filesOpts []Option
-		if len(s.execd.client.headers) > 0 {
-			filesOpts = append(filesOpts, WithHeaders(s.execd.client.headers))
-		}
-		filesClient = NewExecdClient(sessionBaseURL, s.execd.client.apiKey, filesOpts...)
-	}
+	sessionBaseURL := strings.TrimRight(s.execd.client.baseURL, "/") + "/v1/isolated/session/" + url.PathEscape(info.SessionID)
+	filesClient := &ExecdClient{client: s.execd.client.cloneWithBaseURL(sessionBaseURL)}
 	return &IsolationSession{info: info, sandbox: s, files: filesClient}
 }
 

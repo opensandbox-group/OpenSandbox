@@ -150,10 +150,15 @@ class SubjectHandshakeCloseRuntimeTest(unittest.TestCase):
         self.h.install_subject()
         established = self.h.connect(sni=h.BOUND, trust="mitm")
         self.addCleanup(established.close)
+        # The client can finish TLS before mitmdump processes the final handshake
+        # message. Wait for a round trip so unload closes an established connection.
+        status, payload = established.request("GET", "/v1/check", h.BOUND)
+        self.assertEqual((status, payload["private_token"]), (200, h.SECRET_ONE))
+        self.assertEqual(len(self.requests), 1)
         self.h.lifecycle("unload")
         self.denied_handshake("mitm")
         self.denied_handshake("origin")
-        self.assertEqual(self.requests, [])
+        self.assertEqual(len(self.requests), 1)
         log = self.finish_log()
         self.assertEqual(log.count("credential proxy: tls-admission-v1 deny unknown_identity"), 2)
         for forbidden in (h.SECRET_ONE, h.SECRET_TWO, h.BOUND, "subject-a", "subject-b"):

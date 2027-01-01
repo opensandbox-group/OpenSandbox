@@ -20,6 +20,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -133,4 +134,18 @@ func TestMergedView_RemoveReportsUnsearchableParent(t *testing.T) {
 			require.ErrorIs(t, err, fs.ErrPermission)
 		})
 	}
+}
+
+// A FIFO that exists only in lower is refused like a lower directory, so a
+// write cannot hide it behind a regular file in upper.
+func TestMergedView_WriteRefusesLowerOnlyFIFO(t *testing.T) {
+	mv := newTestMergedView(t, WorkspaceOverlay)
+	require.NoError(t, unix.Mkfifo(filepath.Join(mv.LowerDir, "pipe"), 0o644))
+
+	_, err := mv.WriteFileReader("pipe", strings.NewReader("x"), 0o644)
+	require.ErrorIs(t, err, ErrNotRegularFile)
+
+	info, err := mv.Stat("pipe")
+	require.NoError(t, err)
+	assert.NotZero(t, info.Mode()&os.ModeNamedPipe, "lower FIFO hidden by the write")
 }

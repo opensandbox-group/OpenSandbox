@@ -370,11 +370,11 @@ func (r *IsolatedRunner) CreateIsolatedSession(opts *IsolatedSessionOptions) (st
 	}
 
 	if err := r.validateExtraWritable(opts.ExtraWritable); err != nil {
-		return "", err
+		return "", fmt.Errorf("%w: %w", ErrInvalidIsolatedSessionOptions, err)
 	}
 
 	if err := r.validateBinds(opts.Binds); err != nil {
-		return "", err
+		return "", fmt.Errorf("%w: %w", ErrInvalidIsolatedSessionOptions, err)
 	}
 
 	// Validate uid mode before normalization to keep the validator's handling
@@ -401,12 +401,17 @@ func (r *IsolatedRunner) CreateIsolatedSession(opts *IsolatedSessionOptions) (st
 	// behavior.
 	normalizeIsolatedOptions(opts)
 
-	if err := validateNormalizedCreate(opts); err != nil {
-		return "", err
+	if err := validateNormalizedCreate(opts, r.upperRoot()); err != nil {
+		return "", fmt.Errorf("%w: %w", ErrInvalidIsolatedSessionOptions, err)
 	}
 
 	for _, ov := range opts.Overlays {
 		if err := os.MkdirAll(ov.Path, 0o755); err != nil {
+			// Only a path that can never be a directory is the caller's
+			// mistake; a full or failing disk stays a server error.
+			if errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ENAMETOOLONG) {
+				err = fmt.Errorf("%w: %w", ErrInvalidIsolatedSessionOptions, err)
+			}
 			return "", fmt.Errorf("create workspace %s: %w", ov.Path, err)
 		}
 	}
@@ -696,6 +701,12 @@ func (r *IsolatedRunner) RunInIsolatedSession(ctx context.Context, id string, co
 		return fmt.Errorf("%w: session process has exited", ErrSessionNotActive)
 	}
 
+	// A run whose context ended while it waited for an earlier run must not
+	// start: its code would run after the caller saw it fail.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	s.mu.RLock()
 	stdin := s.stdin
 	stdout := s.stdout
@@ -717,8 +728,8 @@ func (r *IsolatedRunner) RunInIsolatedSession(ctx context.Context, id string, co
 	// A fresh marker separates wrapper completion from ordinary output; it is not an authentication boundary.
 	runMarker := fmt.Sprintf("%s_%s", isolatedRunEndMarkerPrefix, uuid.New().String())
 
-	// trap : INT makes the cancellation SIGINT kill the running command, not
-	// the persistent shell. Envs runs are subshell-wrapped so an interrupt
+	// The trap is set again for every run because an earlier run's code may
+	// have changed it. Envs runs are subshell-wrapped so an interrupt
 	// aborts the whole script; no-envs runs stay in the main shell to keep
 	// cross-run exports working. The code runs through eval, which parses
 	// and runs it one command at a time like top-level input, with stdin on
@@ -727,7 +738,7 @@ func (r *IsolatedRunner) RunInIsolatedSession(ctx context.Context, id string, co
 	// reaches the builtin even if an earlier run left a function or alias
 	// named eval.
 	var script strings.Builder
-	script.WriteString("trap : INT\n")
+	script.WriteString(interruptTrapScript)
 	if len(envs) > 0 {
 		script.WriteString("(\n")
 		for k, v := range envs {
@@ -1048,15 +1059,18 @@ func newMergedView(s *isolatedSession) vfs.FS {
 		}
 	}
 
-	// Register bind views before overlay views: bwrap applies caller mounts
-	// in argv order (overlay segments first, binds last) and a later mount
-	// shadows earlier ones sharing a destination, so binds must win
-	// equal-prefix ties here too.
-	views := make([]isolation.OverlayView, 0, len(s.overlays)+len(s.opts.Binds))
+	// Register bind views, then synthesized read-only account file overrides,
+	// before overlay views: bwrap applies overlays first, account --ro-bind-data
+	// next, and caller binds last, so registration order mirrors bwrap's
+	// later-mount-wins shadowing on equal prefixes too.
+	accountViews := sessionAccountOverlayViews(s)
+	views := make([]isolation.OverlayView, 0, len(s.overlays)+len(s.opts.Binds)+len(accountViews)+1)
 	for _, b := range s.opts.Binds {
 		views = append(views, bindView(b))
 	}
+	views = append(views, accountViews...)
 
+	firstOverlayIdx := len(views)
 	relativeBase := 0
 	for i, ov := range s.overlays {
 		if ov.path != "/" && s.overlays[relativeBase].path == "/" {
@@ -1069,10 +1083,10 @@ func newMergedView(s *isolatedSession) vfs.FS {
 		})
 	}
 
-	// Without binds, preserve the historical view shapes (a bare MergedView
-	// for the single-overlay session). A hosted /tmp counts as a second
-	// mount and falls through to the router.
-	if s.tmpDir == "" && len(s.opts.Binds) == 0 {
+	// Without binds or account overrides, preserve the historical view shapes
+	// (a bare MergedView for the single-overlay session). A hosted /tmp counts
+	// as a second mount and falls through to the router.
+	if s.tmpDir == "" && len(s.opts.Binds) == 0 && len(accountViews) == 0 {
 		switch len(views) {
 		case 0:
 			return isolation.NewMultiMergedView(nil)
@@ -1101,8 +1115,58 @@ func newMergedView(s *isolatedSession) vfs.FS {
 		return isolation.NewMultiMergedView(views)
 	}
 
-	views[relativeBase+len(s.opts.Binds)].RelativeBase = true
+	views[firstOverlayIdx+relativeBase].RelativeBase = true
 	return isolation.NewMultiMergedView(views)
+}
+
+// sessionAccountOverlayViews mirrors bwrap's read-only /etc/passwd and
+// /etc/group --ro-bind-data mounts into the session files view whenever an
+// overlay exposes those paths inside the namespace. Paths outside all caller
+// overlays and binds stay unmounted so they continue returning
+// ErrPathOutsideOverlays.
+func sessionAccountOverlayViews(s *isolatedSession) []isolation.OverlayView {
+	if s == nil || s.opts == nil || len(s.overlays) == 0 {
+		return nil
+	}
+	specs := make([]isolation.OverlaySpec, 0, len(s.overlays))
+	for _, ov := range s.overlays {
+		specs = append(specs, isolation.OverlaySpec{Path: ov.path, Mode: ov.mode})
+	}
+	coverPasswd := isolation.OverlaysCoverPath(specs, isolation.DefaultPasswdPath)
+	coverGroup := isolation.OverlaysCoverPath(specs, isolation.DefaultGroupPath)
+	if !coverPasswd && !coverGroup {
+		return nil
+	}
+	account := s.account
+	if !account.Resolved() {
+		wrapOpts, err := s.wrapOptions()
+		if err != nil {
+			return nil
+		}
+		shell, _ := shellCommand()
+		account = isolation.PreviewAccount(wrapOpts, shell)
+	}
+	if account == nil {
+		return nil
+	}
+	var views []isolation.OverlayView
+	if coverPasswd {
+		if data := account.PasswdData(); len(data) > 0 {
+			views = append(views, isolation.OverlayView{
+				Path: isolation.DefaultPasswdPath,
+				FS:   isolation.NewStaticFileView(isolation.DefaultPasswdPath, data),
+			})
+		}
+	}
+	if coverGroup {
+		if data := account.GroupData(); len(data) > 0 {
+			views = append(views, isolation.OverlayView{
+				Path: isolation.DefaultGroupPath,
+				FS:   isolation.NewStaticFileView(isolation.DefaultGroupPath, data),
+			})
+		}
+	}
+	return views
 }
 
 func (r *IsolatedRunner) Capabilities() isolation.Capabilities {
@@ -1273,9 +1337,28 @@ func (r *IsolatedRunner) pathAllowedResolved(resolved string) bool {
 // must not serve it either.
 var trustedBaseMounts = []string{"/run", "/dev", "/proc"}
 
+func (r *IsolatedRunner) upperRoot() string {
+	if r.upperMgr == nil {
+		return ""
+	}
+	return r.upperMgr.Root()
+}
+
+func sessionUsesUpperRoot(opts *IsolatedSessionOptions, overlays []sessionOverlay) bool {
+	if optsTmpBindHosted(opts, overlays) {
+		return true
+	}
+	for _, ov := range overlays {
+		if ov.mode == isolation.WorkspaceOverlay && ov.persist {
+			return true
+		}
+	}
+	return false
+}
+
 // validateNormalizedCreate checks the invariants that depend on the
 // normalized options shape.
-func validateNormalizedCreate(opts *IsolatedSessionOptions) error {
+func validateNormalizedCreate(opts *IsolatedSessionOptions, upperRoot string) error {
 	if len(opts.Overlays) == 0 {
 		return fmt.Errorf("at least one overlay is required")
 	}
@@ -1286,6 +1369,15 @@ func validateNormalizedCreate(opts *IsolatedSessionOptions) error {
 	// session.files, so reject the overlap up front.
 	if err := validateBindMountStack(opts.Overlays, opts.ExtraWritable, opts.Binds); err != nil {
 		return err
+	}
+	// When the session allocates an upper or hosted /tmp directory, bwrap
+	// hides upperRoot with --tmpfs before applying extra_writable --bind
+	// mounts. Reject overlapping extra_writable paths before creating dirs or
+	// allocating uppers so callers get a 400 instead of a late bwrap error.
+	if upperRoot != "" && sessionUsesUpperRoot(opts, overlays) {
+		if err := validateExtraWritableAgainstUpperRoot(opts.ExtraWritable, upperRoot); err != nil {
+			return err
+		}
 	}
 	// A hosted /tmp is mounted before extra_writable binds, which are not
 	// files views, so an extra_writable at or under /tmp would make run and
@@ -1312,16 +1404,20 @@ func validateNormalizedCreate(opts *IsolatedSessionOptions) error {
 	return nil
 }
 
-// validateBindMountStack rejects bind destinations whose mount-stack
-// visibility would disagree with the files view's longest-prefix routing:
+// validateBindMountStack rejects mount combinations whose bwrap mount-stack
+// precedence would bypass overlay permissions, shadow earlier mounts, or
+// disagree with the files view's longest-prefix routing:
 //
 //   - duplicate bind destinations (bwrap exposes the last, the router the
 //     first),
-//   - a destination that is a strict ancestor of another mount (bwrap's
+//   - a bind destination that is a strict ancestor of another mount (bwrap's
 //     later mount hides the earlier subtree; the router would pick the
 //     deeper mount),
-//   - a destination under the trusted base mounts (/run, /dev, /proc),
-//     which bwrap always mounts last.
+//   - an extra_writable path at "/", equal to a non-rw overlay (bwrap's later
+//     --bind upgrades ro/overlay to live host rw while files keeps serving the
+//     overlay), or a strict ancestor of any overlay (shadowing the subtree),
+//   - any overlay, extra_writable, or bind destination under the trusted base
+//     mounts (/run, /dev, /proc), which bwrap always mounts last.
 //
 // A bind destination exactly equal to an overlay or extra_writable path is
 // allowed: the bind is applied later and wins in both the namespace and
@@ -1331,6 +1427,20 @@ func validateBindMountStack(
 	extraWritable []string,
 	binds []isolation.BindMount,
 ) error {
+	for _, ov := range overlays {
+		ovPath := filepath.Clean(ov.Path)
+		if base, ok := underTrustedBaseMount(ovPath); ok {
+			return fmt.Errorf(
+				"overlay %q is shadowed by the trusted base mount %q; not allowed",
+				ov.Path, base,
+			)
+		}
+	}
+
+	if err := validateExtraWritableStack(overlays, extraWritable); err != nil {
+		return err
+	}
+
 	bindDests := make([]string, 0, len(binds))
 	for _, b := range binds {
 		dest := b.Dest
@@ -1371,11 +1481,80 @@ func validateBindMountStack(
 				)
 			}
 		}
-		for _, base := range trustedBaseMounts {
-			if dest == base || strings.HasPrefix(dest, base+"/") {
+		if base, ok := underTrustedBaseMount(dest); ok {
+			return fmt.Errorf(
+				"binds dest %q is shadowed by the trusted base mount %q",
+				dest, base,
+			)
+		}
+	}
+	return nil
+}
+
+func validateExtraWritableStack(overlays []IsolatedOverlayOptions, extraWritable []string) error {
+	for _, p := range extraWritable {
+		extra := filepath.Clean(p)
+		if extra == "/" {
+			return fmt.Errorf("extra_writable %q would shadow the namespace root; not allowed", p)
+		}
+		if base, ok := underTrustedBaseMount(extra); ok {
+			return fmt.Errorf(
+				"extra_writable %q is shadowed by the trusted base mount %q; not allowed",
+				p, base,
+			)
+		}
+		for _, ov := range overlays {
+			if err := validateExtraWritableAgainstOverlay(p, extra, ov); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func validateExtraWritableAgainstOverlay(rawExtra, cleanedExtra string, ov IsolatedOverlayOptions) error {
+	ovCleaned := filepath.Clean(ov.Path)
+	candidates := []string{ovCleaned}
+	if ovResolved := resolveSymlinks(ovCleaned); ovResolved != ovCleaned {
+		candidates = append(candidates, ovResolved)
+	}
+	mode := isolation.WorkspaceMode(ov.Mode)
+	if mode == "" {
+		mode = isolation.WorkspaceOverlay
+	}
+	for _, ovPath := range candidates {
+		if pathIsStrictAncestor(cleanedExtra, ovPath) {
+			return fmt.Errorf(
+				"extra_writable %q shadows overlay mount %q; ancestor extra_writable paths are not allowed",
+				rawExtra, ov.Path,
+			)
+		}
+		if cleanedExtra == ovPath && mode != isolation.WorkspaceRW {
+			return fmt.Errorf(
+				"extra_writable %q shadows mount %q (mode %s); equal extra_writable is not allowed (use binds or mode %q)",
+				rawExtra, ov.Path, mode, isolation.WorkspaceRW,
+			)
+		}
+	}
+	return nil
+}
+
+func validateExtraWritableAgainstUpperRoot(extraWritable []string, upperRoot string) error {
+	if len(extraWritable) == 0 || upperRoot == "" {
+		return nil
+	}
+	cleanedRoot := filepath.Clean(upperRoot)
+	rootCandidates := []string{cleanedRoot}
+	if resolvedRoot := resolveSymlinks(cleanedRoot); resolvedRoot != cleanedRoot {
+		rootCandidates = append(rootCandidates, resolvedRoot)
+	}
+	for _, p := range extraWritable {
+		extra := filepath.Clean(p)
+		for _, root := range rootCandidates {
+			if extra == root || pathIsStrictAncestor(root, extra) || pathIsStrictAncestor(extra, root) {
 				return fmt.Errorf(
-					"binds dest %q is shadowed by the trusted base mount %q",
-					dest, base,
+					"extra_writable %q conflicts with upper-root tmpfs at %s; not allowed",
+					p, upperRoot,
 				)
 			}
 		}
@@ -1383,10 +1562,25 @@ func validateBindMountStack(
 	return nil
 }
 
+func underTrustedBaseMount(cleaned string) (string, bool) {
+	for _, base := range trustedBaseMounts {
+		if cleaned == base || strings.HasPrefix(cleaned, base+"/") {
+			return base, true
+		}
+	}
+	return "", false
+}
+
 // pathIsStrictAncestor reports whether ancestor is a proper path prefix of
 // descendant (equal paths are not a strict ancestor relation).
 func pathIsStrictAncestor(ancestor, descendant string) bool {
-	return ancestor != descendant && strings.HasPrefix(descendant, ancestor+"/")
+	if ancestor == descendant {
+		return false
+	}
+	if ancestor == "/" {
+		return descendant != "/"
+	}
+	return strings.HasPrefix(descendant, ancestor+"/")
 }
 
 // resolveSymlinks returns the real path of p with symlinks resolved. Because p

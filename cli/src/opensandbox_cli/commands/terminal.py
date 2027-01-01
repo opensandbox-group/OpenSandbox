@@ -43,15 +43,24 @@ BIN_STDOUT = 0x01
 BIN_STDERR = 0x02
 BIN_REPLAY = 0x03
 
+PTY_HEARTBEAT_INTERVAL = 10.0
+PTY_HEARTBEAT_TIMEOUT = 20.0
+PTY_CLOSE_TIMEOUT = 2.0
+PTY_TEARDOWN_TIMEOUT = 2.0
+
 ReadFn = Callable[[], Awaitable[bytes]]
 WriteFn = Callable[[bytes], None]
 SizeFn = Callable[[], tuple[int, int]]
 
 
+class _TerminalHeartbeatTimeout(Exception):
+    """The WebSocket opened, but the remote PTY stopped responding."""
+
+
 class WSDuplex(Protocol):
     """Minimal WebSocket surface used by the relay loop."""
 
-    def send(self, message: bytes | str) -> Awaitable[None]: ...
+    def send(self, message: bytes | str, /) -> Awaitable[None]: ...
 
     def __aiter__(self) -> AsyncIterator[bytes | str]: ...
 
@@ -99,7 +108,13 @@ def _create_pty_session(
         raise click.ClickException(
             f"Creating a PTY session failed with HTTP {response.status_code}: {detail}"
         )
-    session_id = response.json().get("session_id")
+    try:
+        payload = response.json()
+    except ValueError as exc:
+        raise click.ClickException(
+            f"The execd PTY response was not valid JSON: {exc}"
+        ) from exc
+    session_id = payload.get("session_id") if isinstance(payload, dict) else None
     if not session_id:
         raise click.ClickException("The execd response did not include a session_id.")
     return str(session_id)
@@ -113,7 +128,7 @@ def _delete_pty_session(
         httpx.delete(
             f"{base_url}/pty/{session_id}",
             headers=headers,
-            timeout=timeout.total_seconds(),
+            timeout=min(timeout.total_seconds(), PTY_TEARDOWN_TIMEOUT),
         )
     except httpx.HTTPError:
         pass
@@ -179,25 +194,33 @@ def _posix_tty_io() -> tuple[ReadFn, WriteFn, SizeFn, int]:
     return stdin_read, stdout_write, get_size, stdin_fd
 
 
-def _consume_task_result(task: asyncio.Future) -> None:
-    """Retrieve a fire-and-forget task's outcome to suppress task warnings."""
-    if not task.cancelled():
-        task.exception()
+class _LocalDisconnect(Exception):
+    """The user requested an immediate disconnect at the start of a line."""
 
 
-async def _pump_stdin(
-    ws: WSDuplex, send_lock: asyncio.Lock, stdin_read: ReadFn
-) -> None:
-    """Forward local stdin to the PTY as binary frames until EOF or close."""
-    while True:
-        data = await stdin_read()
-        if not data:
-            return
-        try:
-            async with send_lock:
-                await ws.send(bytes([BIN_STDIN]) + data)
-        except websockets.ConnectionClosed:
-            return
+async def _read_stdin(stdin_read: ReadFn, pending: asyncio.Queue[bytes]) -> None:
+    """Parse escapes independently of WebSocket backpressure, even across reads."""
+    line_start = True
+    escaped = False
+    while data := await stdin_read():
+        output = bytearray()
+        for byte in data:
+            if escaped:
+                escaped = False
+                if byte == ord("."):
+                    # Disconnect immediately without sending this partial chunk.
+                    raise _LocalDisconnect
+                if byte != ord("~"):
+                    output.append(ord("~"))
+            elif line_start and byte == ord("~"):
+                escaped = True
+                continue
+            output.append(byte)
+            line_start = byte in b"\r\n"
+        if output:
+            pending.put_nowait(bytes(output))
+    if escaped:
+        pending.put_nowait(b"~")
 
 
 async def stream_pty(
@@ -211,9 +234,44 @@ async def stream_pty(
     """Relay frames; the exit code is ``None`` without an ``exit`` frame."""
     exit_code: int | None = None
     errors: list[str] = []
+    loop = asyncio.get_running_loop()
+    last_activity = loop.time()
+    shared_send_lock = send_lock if send_lock is not None else asyncio.Lock()
+
+    # Bound queued chunks (often one keystroke each). Never block the
+    # escape parser on a full queue or silently drop pasted input.
+    pending: asyncio.Queue[bytes] = asyncio.Queue(maxsize=1024)
+
+    async def send_stdin() -> None:
+        try:
+            while True:
+                data = await pending.get()
+                async with shared_send_lock:
+                    await ws.send(bytes([BIN_STDIN]) + data)
+        except websockets.ConnectionClosed:
+            return
+
+    async def send_heartbeats() -> None:
+        # Transport pongs may come from a proxy rather than from execd.
+        while True:
+            await asyncio.sleep(PTY_HEARTBEAT_INTERVAL)
+            try:
+                async with shared_send_lock:
+                    await ws.send('{"type":"ping"}')
+            except websockets.ConnectionClosed:
+                return  # The reader can still drain frames buffered before close.
+
+    async def check_liveness() -> None:
+        # A blocked outgoing write must not mask fresh incoming output.
+        idle_limit = PTY_HEARTBEAT_INTERVAL + PTY_HEARTBEAT_TIMEOUT
+        while True:
+            remaining = idle_limit - (loop.time() - last_activity)
+            if remaining <= 0:
+                raise _TerminalHeartbeatTimeout
+            await asyncio.sleep(remaining)
 
     async def read_ws() -> None:
-        nonlocal exit_code
+        nonlocal exit_code, last_activity
         try:
             async for message in ws:
                 if isinstance(message, bytes) and message:
@@ -223,37 +281,61 @@ async def stream_pty(
                             continue
                         payload = payload[8:]
                     if payload and kind in (BIN_STDOUT, BIN_STDERR, BIN_REPLAY):
+                        last_activity = loop.time()
                         stdout_write(payload)
                 elif isinstance(message, str):
                     try:
                         frame = json.loads(message)
                     except json.JSONDecodeError:
                         continue
+                    if not isinstance(frame, dict):
+                        continue
                     frame_type = frame.get("type")
+                    if frame_type == "pong" or (
+                        frame_type == "connected"
+                        and frame.get("mode") in ("pty", "pipe")
+                        and frame.get("role") in ("holder", "viewer")
+                    ):
+                        last_activity = loop.time()
                     if frame_type == "exit":
-                        exit_code = int(frame.get("exit_code") or 0)
+                        try:
+                            exit_code = int(frame.get("exit_code") or 0)
+                        except (TypeError, ValueError):
+                            exit_code = 1
                         return
                     if frame_type == "error":
-                        message = str(frame.get("error") or "unknown error")
-                        errors.append(message)
+                        err_msg = str(frame.get("error") or "unknown error")
+                        errors.append(err_msg)
                         if error_write is not None:
                             # The terminal is in raw mode: CRLF, not LF.
-                            error_write(message.encode() + b"\r\n")
+                            error_write(err_msg.encode() + b"\r\n")
         except websockets.ConnectionClosed:
             # Abnormal close (e.g. execd START_FAILED): keep collected state.
             pass
 
-    stdin_task = asyncio.create_task(
-        _pump_stdin(ws, send_lock or asyncio.Lock(), stdin_read)
-    )
+    stdin_task = asyncio.create_task(_read_stdin(stdin_read, pending))
+    sender_task = asyncio.create_task(send_stdin())
+    read_task = asyncio.create_task(read_ws())
+    heartbeat_task = asyncio.create_task(send_heartbeats())
+    watchdog_task = asyncio.create_task(check_liveness())
+    tasks = (stdin_task, sender_task, read_task, heartbeat_task, watchdog_task)
     try:
-        # Give the stdin pump a head start before the read loop drains frames.
-        await asyncio.sleep(0)
-        # A local stdin EOF must not cut output: keep reading until exit/close.
-        await read_ws()
+        # EOF only ends input. Keep draining remote output until exit or timeout.
+        active = set(tasks)
+        while True:
+            done, active = await asyncio.wait(
+                active, return_when=asyncio.FIRST_COMPLETED
+            )
+            if read_task in done:
+                # Remote completion takes precedence over simultaneous input errors.
+                read_task.result()
+                break
+            for task in done:
+                task.result()
     finally:
-        stdin_task.cancel()
-        await asyncio.gather(stdin_task, return_exceptions=True)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
     return exit_code, errors
 
 
@@ -268,11 +350,13 @@ async def _connect_and_stream(
     on_connected: Callable[[], None] | None = None,
 ) -> tuple[int | None, list[str]]:
     """Connect to the PTY WebSocket, drive the relay loop, handle resize."""
-    async with websockets.connect(ws_url, additional_headers=headers or None) as ws:
+    async with websockets.connect(
+        ws_url, additional_headers=headers or None, close_timeout=PTY_CLOSE_TIMEOUT
+    ) as ws:
         if on_connected is not None:
             on_connected()
         # websockets forbids concurrent sends: stdin and resize frames share
-        # one lock; fire-and-forget resize tasks never surface task warnings.
+        # one lock.
         send_lock = asyncio.Lock()
 
         async def send_frame(frame: str) -> None:
@@ -289,17 +373,23 @@ async def _connect_and_stream(
                 return
             await send_frame(json.dumps({"type": "resize", "cols": cols, "rows": rows}))
 
-        await send_resize()
+        # Even the initial resize can stall. Coalesce subsequent resizes.
+        # Resizing is best effort: a failed resize can leave the old PTY size,
+        # but should not interrupt the shell. The reader handles socket closure.
+        resized = asyncio.Event()
+
+        async def resize_loop() -> None:
+            while True:
+                resized.clear()
+                await send_resize()
+                await resized.wait()
+
+        resize_task = asyncio.create_task(resize_loop())
         loop = asyncio.get_running_loop()
         has_winch = hasattr(signal, "SIGWINCH")
         if has_winch:
             try:
-                loop.add_signal_handler(
-                    signal.SIGWINCH,
-                    lambda: asyncio.ensure_future(send_resize()).add_done_callback(
-                        _consume_task_result
-                    ),
-                )
+                loop.add_signal_handler(signal.SIGWINCH, resized.set)
             except NotImplementedError:  # pragma: no cover - platform guard
                 has_winch = False
         try:
@@ -310,7 +400,13 @@ async def _connect_and_stream(
                 error_write=error_write,
                 send_lock=send_lock,
             )
+        except (_LocalDisconnect, asyncio.QueueFull):
+            # Do not wait for a close handshake on an unresponsive peer.
+            ws.transport.abort()
+            raise
         finally:
+            resize_task.cancel()
+            await asyncio.gather(resize_task, return_exceptions=True)
             if has_winch:
                 loop.remove_signal_handler(signal.SIGWINCH)
 
@@ -329,7 +425,8 @@ def _require_posix_tty() -> None:
     help="Open an interactive terminal into a sandbox via the execd PTY.",
     epilog=(
         "The shell runs inside the sandbox; exit it (or press Ctrl-D) to leave. "
-        "The remote exit code becomes this command's exit code."
+        "The remote exit code becomes this command's exit code. "
+        "At the start of a line, type ~. to disconnect locally or ~~ to send a literal ~."
     ),
 )
 @click.argument("sandbox_id")
@@ -371,6 +468,7 @@ def terminal(
     errors: list[str] = []
     teardown = False
     connected = False
+    connection_error = "Terminal connection lost."
 
     def mark_connected() -> None:
         nonlocal connected
@@ -390,6 +488,13 @@ def terminal(
                 )
             )
         teardown = exit_code is not None or bool(errors)
+    except _LocalDisconnect:
+        click.echo(f"Disconnected locally. PTY session kept: {session_id}", err=True)
+        return
+    except asyncio.QueueFull:
+        connection_error = "Terminal input buffer full."
+    except _TerminalHeartbeatTimeout:
+        connection_error = "Terminal connection timed out waiting for the sandbox."
     except websockets.InvalidStatus as exc:
         raise click.ClickException(
             f"The execd refused the terminal connection: {exc}"
@@ -412,5 +517,5 @@ def terminal(
             f"  remove: DELETE {http_base}/pty/{session_id}\n"
         )
         sys.stderr.flush()
-        raise click.ClickException("Terminal connection lost.")
+        raise click.ClickException(connection_error)
     sys.exit(exit_code)

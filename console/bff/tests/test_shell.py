@@ -229,7 +229,7 @@ def test_shell_requires_a_session(shell_client: TestClient):
 
 
 def test_tenant_shell_bridges_frames_and_deletes_the_pty(shell_client: TestClient):
-    cookies = _cookie(tenant_session("acme", "acme-ns"))
+    cookies = _cookie(tenant_session(get_settings(), "acme", "acme-ns", "tenant-key"))
     with shell_client.websocket_connect("/api/sandboxes/sbx-1/shell/ws", cookies=cookies) as ws:
         assert ws.receive_bytes() == b"\x01hi"
         ws.send_bytes(b"\x00ls\n")
@@ -253,7 +253,7 @@ def test_tenant_shell_bridges_frames_and_deletes_the_pty(shell_client: TestClien
 def test_gateway_mode_dials_the_ingress_endpoint(shell_client: TestClient, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("BFF_SHELL_ENDPOINT_MODE", "gateway")
     get_settings.cache_clear()
-    cookies = _cookie(tenant_session("acme", "acme-ns"))
+    cookies = _cookie(tenant_session(get_settings(), "acme", "acme-ns", "tenant-key"))
     with shell_client.websocket_connect("/api/sandboxes/sbx-1/shell/ws", cookies=cookies) as ws:
         assert ws.receive_bytes() == b"\x01hi"
 
@@ -263,7 +263,7 @@ def test_gateway_mode_dials_the_ingress_endpoint(shell_client: TestClient, monke
 
 
 def test_admin_shell_uses_the_selected_tenant_key(shell_client: TestClient):
-    cookies = _cookie(admin_session())
+    cookies = _cookie(admin_session(get_settings(), "admin-token"))
     with shell_client.websocket_connect(
         "/api/admin/sandboxes/sbx-1/shell/ws?tenant=acme",
         cookies=cookies,
@@ -275,7 +275,7 @@ def test_admin_shell_uses_the_selected_tenant_key(shell_client: TestClient):
 
 
 def test_admin_shell_requires_tenant(shell_client: TestClient):
-    cookies = _cookie(admin_session())
+    cookies = _cookie(admin_session(get_settings(), "admin-token"))
     with shell_client.websocket_connect("/api/admin/sandboxes/sbx-1/shell/ws", cookies=cookies) as ws:
         message = ws.receive_json()
 
@@ -309,7 +309,7 @@ CONNECTED_FRAME = '{"type":"connected","session_id":"pty-1"}'
 
 def _connect_dropping(shell_client: TestClient, monkeypatch: pytest.MonkeyPatch, socket: DroppingExecdSocket):
     monkeypatch.setattr("app.shell.connect_execd", lambda url, headers: socket)
-    cookies = _cookie(tenant_session("acme", "acme-ns"))
+    cookies = _cookie(tenant_session(get_settings(), "acme", "acme-ns", "tenant-key"))
     return shell_client.websocket_connect("/api/sandboxes/sbx-1/shell/ws", cookies=cookies)
 
 

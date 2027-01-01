@@ -104,6 +104,19 @@ class TestPoolAuthentication:
             response = client.get("/v1/pools", headers=auth_headers)
         assert response.status_code == 501
 
+    def test_pool_routes_excluded_from_openapi_schema(self, client: TestClient):
+        """Kubernetes-only /pools management routes stay outside the public OpenAPI schema."""
+        response = client.get("/openapi.json")
+        assert response.status_code == 200
+        paths = response.json().get("paths", {})
+        assert not any(
+            path == "/pools"
+            or path.startswith("/pools/")
+            or path == "/v1/pools"
+            or path.startswith("/v1/pools/")
+            for path in paths
+        )
+
 
 class TestPoolNotSupportedOnDockerRuntime:
     """Pool endpoints return 501 when PoolService raises 501 (non-k8s runtime)."""
