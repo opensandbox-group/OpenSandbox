@@ -113,6 +113,24 @@ data:
 - **Never mount with `subPath`**: Mount the whole ConfigMap volume at `/var/egress/rules` (`readOnly: true`, `optional: true`) so kubelet propagates updates.
 - **Clearing rules**: Deleting a mounted ConfigMap leaves stale files in running Pods; patch `data` keys to empty strings instead and wait ~2 minutes for reload.
 
+## Runtime Policy Persistence in Kubernetes
+
+How runtime updates through `PATCH /policy` (or the SDK `patch_egress_rules` helpers) survive restarts depends on the runtime backend.
+
+### Fast Sandbox (`fsb-`)
+
+The egress sidecar owns a persisted per-subject policy record. Policy changes relayed from the lifecycle server update that record, and pause/resume snapshots carry it through `POLICY_EXPORT`/`POLICY_IMPORT`. Runtime updates therefore survive egress restarts and pause/resume for the same sandbox; a newly created sandbox still starts from its creation-time `networkPolicy`.
+
+### Classic Pod sidecars (`BatchSandbox` / `agent-sandbox`)
+
+For classic Pod sidecars, the creation-time `networkPolicy` is the bootstrap policy and is superseded when `OPENSANDBOX_EGRESS_POLICY_FILE` exists. `OPENSANDBOX_EGRESS_POLICY_FILE` is an allowed sandbox environment variable and is forwarded to the egress sidecar whenever a sidecar is attached (a create request with `networkPolicy`, or any sandbox in `egress.mode = "forward"`). Forward mode does not use the local policy file or policy API.
+
+For `dns` and `dns+nft` sidecars, startup loads the policy file first, then `OPENSANDBOX_EGRESS_RULES`, then default deny. An existing empty or invalid policy file is authoritative and fails closed to default deny (it does not fall back to `OPENSANDBOX_EGRESS_RULES`); other read errors fail startup. Runtime `PATCH /policy` changes are written back to that file with fsync when the variable is set.
+
+The Kubernetes server does not mount a per-sandbox PVC into the egress sidecar, and template container `volumeMounts` apply only to the main container. A policy file in the egress container rootfs can survive Kubernetes pause/resume because snapshots commit and restore the rootfs of every Pod container, including the `egress` sidecar; mounted-volume contents (for example an `emptyDir`) and in-memory state do not survive Pod replacement or pause/resume. Without a policy file, runtime updates exist only in sidecar memory and are lost on Pod replacement.
+
+When a runtime mutation is not persisted by one of the mechanisms above, keep the desired policy in your control plane and reapply it after the sandbox becomes `Running` (or recreate the sandbox with the same `networkPolicy`). Avoid relying on runtime `PATCH` mutations as durable state.
+
 ## Verification and Runtime Caveats
 
 - **Verify live nftables state**: Run `nft list table inet opensandbox` (sidecar) or `nft list table inet opensandbox-fast-sandbox` (Fastlet) to confirm the port-cap complement and deny sets, and monitor denied counters via [Telemetry](/guides/telemetry#egress-sidecar) and [Kernel Drop Telemetry](/guides/egress-drop-telemetry).
