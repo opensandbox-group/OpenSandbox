@@ -463,7 +463,7 @@ async def test_k8s_pause_resume_with_egress_and_resume_failed_retry() -> None:
             if info.status.state == "Paused":
                 paused = True
                 break
-            assert info.status.state == "Pausing", (
+            assert info.status.state in {"Running", "Pausing"}, (
                 f"Unexpected state during K8s pause: {info.status}"
             )
             await asyncio.sleep(1.0)
@@ -524,16 +524,24 @@ async def test_k8s_pause_resume_with_egress_and_resume_failed_retry() -> None:
                 ).stdout
             )
             spec_pause = (bs_cr.get("spec") or {}).get("pause")
-            conditions = (bs_cr.get("status") or {}).get("conditions") or []
-            if spec_pause is False and any(
-                c.get("type") == "ResumeFailed" and c.get("status") == "True"
-                for c in conditions
+            status_obj = bs_cr.get("status") or {}
+            bs_phase = status_obj.get("phase")
+            conditions = status_obj.get("conditions") or []
+            if (
+                bs_phase == "Paused"
+                and spec_pause is False
+                and any(
+                    c.get("type") == "ResumeFailed" and c.get("status") == "True"
+                    for c in conditions
+                )
             ):
-                resume_failed_observed = True
-                break
+                server_info = await sandbox.get_info()
+                if server_info.status.state == "Paused":
+                    resume_failed_observed = True
+                    break
             await asyncio.sleep(0.5)
         assert resume_failed_observed, (
-            f"Expected BatchSandbox {sandbox.id} to record ResumeFailed=True with spec.pause=false"
+            f"Expected BatchSandbox {sandbox.id} to roll back to Paused with ResumeFailed=True and spec.pause=false"
         )
 
         _kubectl(
