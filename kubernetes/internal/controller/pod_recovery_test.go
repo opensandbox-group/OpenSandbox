@@ -32,6 +32,7 @@ import (
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
@@ -195,7 +196,7 @@ func TestReconcilePodRecovery(t *testing.T) {
 	go func() { managerDone <- manager.Start(testContext) }()
 	t.Cleanup(func() { stop(); require.NoError(t, <-managerDone) })
 	require.True(t, manager.GetCache().WaitForCacheSync(testContext))
-	apiClient, err := client.New(config, client.Options{Scheme: testscheme})
+	apiClient, err := client.NewWithWatch(config, client.Options{Scheme: testscheme})
 	require.NoError(t, err)
 
 	newReconciler := func() *BatchSandboxReconciler {
@@ -322,6 +323,80 @@ func TestReconcilePodRecovery(t *testing.T) {
 		require.NoError(t, apiClient.Get(testContext, client.ObjectKeyFromObject(h.pod), h.pod))
 		require.Nil(t, h.pod.DeletionTimestamp)
 	})
+
+	for _, tc := range []struct {
+		name      string
+		deleteErr error
+		retry     time.Duration
+	}{
+		{"recovered", nil, defaultRetryTime},
+		{"recreated", nil, defaultRetryTime},
+		{"missing", nil, 0},
+		{"unavailable", apierrors.NewServiceUnavailable("try again"), defaultRetryTime},
+		{"timeout", apierrors.NewTimeoutError("try again", 0), defaultRetryTime},
+		{"throttled", apierrors.NewTooManyRequests("busy", 0), defaultRetryTime},
+		{"forbidden", apierrors.NewForbidden(corev1.Resource("pods"), "pod", fmt.Errorf("RBAC denied")), 0},
+		{"invalid", apierrors.NewInvalid(corev1.SchemeGroupVersion.WithKind("Pod").GroupKind(), "pod", nil), 0},
+		{"denied", apierrors.NewBadRequest("admission webhook denied the request"), 0},
+	} {
+		t.Run("does not charge an unsuccessful delete/"+tc.name, func(t *testing.T) {
+			h := setup(t, "recovery-"+tc.name)
+			key := controllerutils.GetControllerKey(h.bs)
+			podKey := client.ObjectKeyFromObject(h.pod)
+			stale := h.pod.DeepCopy()
+			h.r.podRecoveryNow = func() time.Time { return time.Now().Add(10 * time.Minute) }
+			before := testutil.ToFloat64(podRecoveryReplacements.WithLabelValues(recoveryConditionImagePull))
+
+			switch tc.name {
+			case "recovered":
+				h.pod.Status.Phase = corev1.PodRunning
+				h.pod.Status.ContainerStatuses = nil
+				h.pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+				require.NoError(t, apiClient.Status().Update(testContext, h.pod))
+				require.NotEqual(t, stale.ResourceVersion, h.pod.ResourceVersion)
+			case "recreated", "missing":
+				require.NoError(t, apiClient.Delete(testContext, h.pod, client.GracePeriodSeconds(0)))
+				if tc.name == "recreated" {
+					h.pod = &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: podKey.Name, Namespace: podKey.Namespace},
+						Spec: *h.bs.Spec.Template.Spec.DeepCopy()}
+					require.NoError(t, apiClient.Create(testContext, h.pod))
+					require.NotEqual(t, stale.UID, h.pod.UID)
+				}
+			}
+
+			// The informer still sees the original stuck Pod. Let the API server
+			// evaluate the actual delete preconditions against its current state.
+			h.r.Client = interceptor.NewClient(apiClient, interceptor.Funcs{
+				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					options := (&client.DeleteOptions{}).ApplyOptions(opts)
+					require.NotNil(t, options.Preconditions)
+					require.Equal(t, &stale.UID, options.Preconditions.UID)
+					require.Equal(t, &stale.ResourceVersion, options.Preconditions.ResourceVersion)
+					if tc.deleteErr != nil {
+						return tc.deleteErr
+					}
+					return c.Delete(ctx, obj, opts...)
+				},
+			})
+			h.r.recoverStuckPods(testContext, h.bs, []*corev1.Pod{stale})
+			assert.Equal(t, tc.retry, durationStore.Pop(key))
+			assert.Equal(t, 0, podRecoveryBudgets.count(key, h.bs.Generation))
+			assert.Equal(t, before, testutil.ToFloat64(podRecoveryReplacements.WithLabelValues(recoveryConditionImagePull)))
+			events := h.events()
+			if tc.deleteErr == nil {
+				assert.Empty(t, events)
+			} else {
+				require.Len(t, events, 1)
+				assert.Contains(t, events[0], corev1.EventTypeWarning+" "+eventReasonFailedDelete+" ")
+			}
+			if tc.name != "missing" {
+				current := &corev1.Pod{}
+				require.NoError(t, apiClient.Get(testContext, podKey, current))
+				assert.Equal(t, h.pod.UID, current.UID)
+				assert.Nil(t, current.DeletionTimestamp)
+			}
+		})
+	}
 
 	t.Run("respects replacement budget and resets on template update", func(t *testing.T) {
 		h := setup(t, "recovery-limit")
