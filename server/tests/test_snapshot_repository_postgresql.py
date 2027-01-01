@@ -14,9 +14,11 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import os
 from threading import Barrier
+from unittest.mock import Mock
 
 import psycopg
 import pytest
@@ -31,6 +33,7 @@ from opensandbox_server.config import (
 from opensandbox_server.repositories.snapshots.factory import create_snapshot_repository
 from opensandbox_server.repositories.snapshots.postgresql import PostgreSQLSnapshotRepository
 from opensandbox_server.services.snapshot_models import SnapshotState
+from opensandbox_server.services.snapshot_repository import SnapshotCreateOutcomeUnknown
 from tests.snapshot_repository_contract import (
     SnapshotRepositoryContract,
     snapshot_record,
@@ -67,6 +70,42 @@ class TestPostgreSQLSnapshotRepositoryContract(SnapshotRepositoryContract):
             yield repo
         finally:
             repo.close()
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected"),
+    [
+        (psycopg.OperationalError, SnapshotCreateOutcomeUnknown),
+        (psycopg.errors.StatementCompletionUnknown, SnapshotCreateOutcomeUnknown),
+        (psycopg.errors.SerializationFailure, psycopg.errors.SerializationFailure),
+    ],
+)
+def test_postgresql_snapshot_create_classifies_commit_errors(failure, expected) -> None:
+    repo = PostgreSQLSnapshotRepository.__new__(PostgreSQLSnapshotRepository)
+
+    @contextmanager
+    def connection():
+        yield Mock()
+        raise failure("commit error")
+
+    repo._pool = Mock(connection=connection)
+    record = snapshot_record("snap-commit", "sbx-001", datetime.now(timezone.utc))
+    with pytest.raises(expected):
+        repo.create(record)
+
+
+def test_postgresql_snapshot_insert_failure_is_not_an_unknown_commit() -> None:
+    repo = PostgreSQLSnapshotRepository.__new__(PostgreSQLSnapshotRepository)
+    db = Mock()
+    db.execute.side_effect = psycopg.OperationalError("insert failed")
+
+    @contextmanager
+    def connection():
+        yield db
+
+    repo._pool = Mock(connection=connection)
+    with pytest.raises(psycopg.OperationalError, match="insert failed"):
+        repo.create(snapshot_record("snap-insert", "sbx-001", datetime.now(timezone.utc)))
 
 
 def test_postgresql_factory_selects_backend(postgresql_dsn: str) -> None:

@@ -16,11 +16,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any, overload
 
-from psycopg import sql
+from psycopg import Connection, InterfaceError, OperationalError, errors, sql
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
@@ -32,6 +33,7 @@ from opensandbox_server.services.snapshot_models import (
     SnapshotStatusRecord,
 )
 from opensandbox_server.services.snapshot_repository import (
+    SnapshotCreateOutcomeUnknown,
     SnapshotListQuery,
     SnapshotListResult,
 )
@@ -100,8 +102,32 @@ class PostgreSQLSnapshotRepository:
             self._pool.close()
             raise
 
+    @contextmanager
+    def _create_transaction(self) -> Iterator[Connection[dict[str, Any]]]:
+        # The pool commits on context exit. Losing that reply does not mean
+        # the INSERT rolled back, even if a new reader cannot see it yet.
+        statement_completed = False
+        try:
+            with self._pool.connection() as conn:
+                yield conn
+                statement_completed = True
+        except (
+            errors.TransactionRollback,
+            errors.SerializationFailure,
+            errors.TransactionIntegrityConstraintViolation,
+            errors.DeadlockDetected,
+        ):
+            # PostgreSQL explicitly rejected the transaction at commit.
+            raise
+        except (OperationalError, InterfaceError) as exc:
+            if not statement_completed:
+                raise
+            # Pool exit also covers work after COMMIT. Treat other errors,
+            # including cancellation, conservatively unless rollback is known.
+            raise SnapshotCreateOutcomeUnknown("Could not confirm snapshot commit") from exc
+
     def create(self, record: SnapshotRecord) -> SnapshotRecord:
-        with self._pool.connection() as conn:
+        with self._create_transaction() as conn:
             conn.execute(
                 """
                 INSERT INTO snapshots (

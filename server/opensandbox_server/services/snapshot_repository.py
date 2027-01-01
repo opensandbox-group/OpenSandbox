@@ -54,6 +54,10 @@ class SnapshotListResult:
     total_items: int
 
 
+class SnapshotCreateOutcomeUnknown(RuntimeError):
+    """The insert succeeded but the repository could not confirm the commit."""
+
+
 class SnapshotRepository(Protocol):
     """
     Abstract persistence contract for snapshot records.
@@ -110,6 +114,7 @@ class SnapshotRepository(Protocol):
 
 
 __all__ = [
+    "SnapshotCreateOutcomeUnknown",
     "SnapshotRepository",
     "SnapshotListQuery",
     "SnapshotListResult",

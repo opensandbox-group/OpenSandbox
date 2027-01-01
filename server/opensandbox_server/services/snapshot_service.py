@@ -75,6 +75,7 @@ from opensandbox_server.services.snapshot_models import (
     SnapshotStatusRecord,
 )
 from opensandbox_server.services.snapshot_repository import (
+    SnapshotCreateOutcomeUnknown,
     SnapshotListQuery,
     SnapshotRepository,
 )
@@ -221,12 +222,23 @@ class PersistedSnapshotService(SnapshotService):
             created_at=now,
             updated_at=now,
         )
-        if self._snapshot_runtime.supports_synchronous_create():
-            record = self._create_snapshot_synchronously(record)
-            return self._to_snapshot_response(record)
-
-        self._snapshot_repository.create(record)
-        self._submit_snapshot_worker(record)
+        try:
+            if self._snapshot_runtime.supports_synchronous_create():
+                record = self._create_snapshot_synchronously(record)
+            else:
+                self._snapshot_repository.create(record)
+                self._submit_snapshot_worker(record)
+        except SnapshotCreateOutcomeUnknown as exc:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail={
+                    "code": SnapshotErrorCodes.CREATE_OUTCOME_UNKNOWN,
+                    "message": (
+                        f"Could not confirm creation of snapshot {record.id}. "
+                        "Check its status by ID. Do not retry until the outcome is known."
+                    ),
+                },
+            ) from exc
         return self._to_snapshot_response(record)
 
     def _create_snapshot_synchronously(self, record: SnapshotRecord) -> SnapshotRecord:
@@ -325,6 +337,26 @@ class PersistedSnapshotService(SnapshotService):
 
         try:
             self._snapshot_repository.create(record)
+        except SnapshotCreateOutcomeUnknown:
+            # A missing row can still commit. A match confirms persistence,
+            # not readiness: another worker may have advanced the state.
+            try:
+                saved = self._snapshot_repository.get(record.id)
+            except Exception:
+                logger.warning(f"Could not verify snapshot {record.id}", exc_info=True)
+                saved = None
+            if (
+                saved is None
+                or saved.source_sandbox_id != record.source_sandbox_id
+                or saved.namespace != record.namespace
+                or saved.created_at != record.created_at
+            ):
+                logger.warning(
+                    f"Snapshot {record.id} commit unconfirmed; retaining runtime object",
+                    exc_info=True,
+                )
+                raise
+            record = saved
         except Exception as exc:
             logger.warning(
                 f"Failed to persist snapshot {record.id} after runtime creation: {exc}",
