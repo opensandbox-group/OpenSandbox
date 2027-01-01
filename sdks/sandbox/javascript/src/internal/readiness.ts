@@ -19,6 +19,9 @@ import {
 } from "../core/exceptions.js";
 import { subscribeAbort, type AbortSubscription } from "./abort.js";
 
+// setTimeout() runs any delay above this (about 24.8 days) almost immediately.
+const MAX_TIMER_MS = 2 ** 31 - 1;
+
 export function isReadinessAuthError(error: unknown): boolean {
   return error instanceof SandboxApiException && (error.statusCode === 401 || error.statusCode === 403);
 }
@@ -35,7 +38,6 @@ export function validatePollingInterval(interval: number): void {
 
 export function validateReadyTimeout(seconds?: number): void {
   // Endpoint lookup needs a usable budget even when health checks are skipped.
-  // setTimeout() also runs a NaN or infinite delay almost immediately.
   if (seconds != null && (!Number.isFinite(seconds) || seconds <= 0)) {
     throw new InvalidArgumentException({
       message: `Ready timeout must be positive and finite, got: ${seconds}`,
@@ -83,10 +85,18 @@ export class ReadinessBudget {
     const controller = new AbortController();
     const onAbort = () => controller.abort(this.caller?.reason);
     const unsubscribeCaller = subscribeAbort(this.caller, onAbort);
-    const timer = setTimeout(() => {
-      this.timedOut = true;
-      controller.abort(this.timeout());
-    }, remaining);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const armTimer = (delay: number): void => {
+      timer = setTimeout(() => {
+        if (delay > MAX_TIMER_MS) {
+          armTimer(this.deadline - performance.now());
+          return;
+        }
+        this.timedOut = true;
+        controller.abort(this.timeout());
+      }, Math.min(delay, MAX_TIMER_MS));
+    };
+    armTimer(remaining);
     let rejectAbort: (() => void) | undefined;
     try {
       const aborted = new Promise<never>((_, reject) => {
@@ -107,7 +117,7 @@ export class ReadinessBudget {
   }
 
   async pause(interval: number): Promise<void> {
-    const duration = Math.min(interval, this.remaining());
+    const duration = Math.min(interval, this.remaining(), MAX_TIMER_MS);
     await new Promise<void>((resolve, reject) => {
       let unsubscribeCaller: AbortSubscription = () => undefined;
       const timer = setTimeout(() => { unsubscribeCaller(); resolve(); }, duration);
