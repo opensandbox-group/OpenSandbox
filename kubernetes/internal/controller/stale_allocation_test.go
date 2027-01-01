@@ -358,3 +358,34 @@ func TestAllocationComputedFromAnOutdatedStatusIsNotWritten(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, reserved)
 }
+
+// A conflict is only retried while the sandbox still needs the Pods that were chosen for it.
+func TestAllocationIsNotRetriedForAChangedSandbox(t *testing.T) {
+	pool := &sandboxv1alpha1.Pool{ObjectMeta: metav1.ObjectMeta{Name: "pool", Namespace: "default", UID: "pool-uid"}}
+	for name, change := range map[string]func(*PoolReconciler, *sandboxv1alpha1.BatchSandbox) error{
+		"another Pool": func(r *PoolReconciler, s *sandboxv1alpha1.BatchSandbox) error {
+			s.Spec.PoolRef = "other"
+			return r.Update(t.Context(), s)
+		},
+		"fewer replicas": func(r *PoolReconciler, s *sandboxv1alpha1.BatchSandbox) error {
+			s.Spec.Replicas = ptr.To[int32](0)
+			return r.Update(t.Context(), s)
+		},
+		"deleted": func(r *PoolReconciler, s *sandboxv1alpha1.BatchSandbox) error { return r.Delete(t.Context(), s) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			sandbox := pooled("sandbox", 1)
+			sandbox.Finalizers = []string{finalizerTaskCleanup}
+			r, pods := withPods(t, pool, []string{"pod-0"}, sandbox)
+			listed := liveSandbox(t, r, "sandbox")
+			require.NoError(t, change(r, listed.DeepCopy()))
+
+			_, err := r.scheduleSandbox(t.Context(), pool, []*sandboxv1alpha1.BatchSandbox{listed}, pods)
+			require.ErrorContains(t, err, "needs other Pods")
+			require.NotContains(t, liveSandbox(t, r, "sandbox").Annotations, annoAllocStatusKey)
+			reserved, err := r.Allocator.GetPoolAllocation(t.Context(), pool)
+			require.NoError(t, err)
+			require.Empty(t, reserved)
+		})
+	}
+}

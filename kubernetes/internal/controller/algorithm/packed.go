@@ -40,14 +40,18 @@ func (p *PackedSchedule) Schedule(availablePods []string, allRequest []*SandboxR
 		chosen, rest := availablePods[:n:n], availablePods[n:]
 		if len(req.CurReleased) > 0 {
 			// The sandbox ignores a Pod it has handed back, so leave that one to the others.
-			chosen, rest = nil, nil
-			for _, pod := range availablePods {
-				if int32(len(chosen)) < need && !slices.Contains(req.CurReleased, pod) {
-					chosen = append(chosen, pod)
+			var skipped []string
+			seen := 0
+			chosen = nil
+			for ; seen < len(availablePods) && int32(len(chosen)) < need; seen++ {
+				if pod := availablePods[seen]; slices.Contains(req.CurReleased, pod) {
+					skipped = append(skipped, pod)
 				} else {
-					rest = append(rest, pod)
+					chosen = append(chosen, pod)
 				}
 			}
+			rest = availablePods[seen-len(skipped):]
+			copy(rest, skipped)
 		}
 		availablePods = rest
 		if len(chosen) > 0 {

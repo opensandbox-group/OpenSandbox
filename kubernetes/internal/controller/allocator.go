@@ -30,6 +30,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/util/retry"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -331,6 +332,10 @@ func (syncer *annoAllocationSyncer) SetAllocation(ctx context.Context, sandbox *
 		}
 		if live.Annotations[annoAllocStatusKey] != read || live.Annotations[annoAllocReleasedKey] != anno[annoAllocReleasedKey] {
 			return fmt.Errorf("allocation of sandbox %s changed since it was read", client.ObjectKeyFromObject(sandbox))
+		}
+		if live.Spec.PoolRef != sandbox.Spec.PoolRef || !ptr.Equal(live.Spec.Replicas, sandbox.Spec.Replicas) ||
+			live.DeletionTimestamp.IsZero() != sandbox.DeletionTimestamp.IsZero() {
+			return fmt.Errorf("sandbox %s needs other Pods since it was read", client.ObjectKeyFromObject(sandbox))
 		}
 		sandbox.SetFinalizers(live.GetFinalizers())
 		sandbox.SetResourceVersion(live.GetResourceVersion())
