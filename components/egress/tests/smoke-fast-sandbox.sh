@@ -58,6 +58,9 @@ EXT_PID=""
 PROXY_PID=""
 RESOLVER_PID=""
 RESOLVER_HTTPS_PID=""
+RESOLVER_Y_PID=""
+RESOLVER_ISOLATION_DIR=""
+RESOLVER_PROBE_PIDS=()
 EGRESS_PID=""
 HOSTS_BACKUP=""
 
@@ -91,6 +94,9 @@ cleanup() {
   [ -n "${UPSTREAM_PID}" ] && kill "${UPSTREAM_PID}" 2>/dev/null
   [ -n "${EXT_PID}" ] && kill "${EXT_PID}" 2>/dev/null
   [ -n "${PROXY_PID}" ] && kill "${PROXY_PID}" 2>/dev/null
+  for pid in "${RESOLVER_PROBE_PIDS[@]}"; do
+    kill "${pid}" 2>/dev/null
+  done
   # Test 13 maps proxy.test in /etc/hosts (the Pod-resolver-only authority);
   # restore the original file even on failure.
   if [ -n "${HOSTS_BACKUP}" ] && [ -f "${HOSTS_BACKUP}" ]; then
@@ -116,6 +122,8 @@ cleanup() {
   [ -n "${VAULT_BODY}" ] && rm -f "${VAULT_BODY}" 2>/dev/null
   [ -n "${RESOLVER_PID}" ] && kill "${RESOLVER_PID}" 2>/dev/null
   [ -n "${RESOLVER_HTTPS_PID}" ] && kill "${RESOLVER_HTTPS_PID}" 2>/dev/null
+  [ -n "${RESOLVER_Y_PID}" ] && kill "${RESOLVER_Y_PID}" 2>/dev/null
+  [ -n "${RESOLVER_ISOLATION_DIR}" ] && rm -rf "${RESOLVER_ISOLATION_DIR}" 2>/dev/null
   rm -f /tmp/osb-t7-resolver.sock /tmp/osb-t7-resolver.log /tmp/osb-t7-resolver-https.log 2>/dev/null
   rm -rf /tmp/osb-t7-signing 2>/dev/null
   nft delete table inet opensandbox-fast-sandbox 2>/dev/null
@@ -1328,8 +1336,9 @@ PY
   # Addon snapshot: the exchange marker with EXPLICIT empty arrays — the
   # canonical form the addon parser fails closed on when degraded to null.
   snapshot="$(curl -s --unix-socket "${ACTIVE_SOCK}" "http://localhost/credential-vault/_active?clientIp=10.10.0.5")"
-  echo "${snapshot}" | grep -qF '"exchange":{"credential":"spi-signer"}' \
-    || fail "active snapshot must carry the exchange marker, got: ${snapshot}"
+  resolver_key="$(printf '%s' "unix://${RESOLVER_SOCK}" | openssl dgst -sha256 | awk '{print $NF}')"
+  echo "${snapshot}" | grep -qF "\"exchange\":{\"credential\":\"spi-signer\",\"resolverKey\":\"${resolver_key}\"}" \
+    || fail "active snapshot must carry the exchange marker and resolver key, got: ${snapshot}"
   echo "${snapshot}" | grep -qF '"headers":[]' \
     || fail "exchange binding snapshot must carry an explicit empty headers array, got: ${snapshot}"
   if echo "${snapshot}" | grep -qF '"headers":null'; then
@@ -1469,6 +1478,76 @@ PY
     --resolve "api.test:443:10.99.0.2" "https://api.test/v1/foo?x=1" || true)"
   [ "${code}" = "407" ] || fail "https resolver down must fail closed with 407, got ${code}"
   pass "https transport fail-closed (407)"
+
+  info "Test 15c: a saturated resolver leaves capacity for another sandbox"
+  code="$(vault_relay a DELETE "" runtime-a-2)"
+  [ "${code}" = "204" ] || fail "HTTPS vault cleanup returned ${code}: $(cat "${VAULT_BODY}")"
+  kill "${RESOLVER_PID}" "${EGRESS_PID}" 2>/dev/null
+  wait "${RESOLVER_PID}" "${EGRESS_PID}" 2>/dev/null || true
+  RESOLVER_PID=""
+  EGRESS_PID=""
+  RESOLVER_ISOLATION_DIR="$(mktemp -d /tmp/osb-resolver-isolation.XXXXXX)"
+  isolation_dir="${RESOLVER_ISOLATION_DIR}"
+  python3 "${SCRIPT_DIR}/resolver/resolver.py" --uds "${isolation_dir}/x.sock" \
+    --received-file "${isolation_dir}/x.received" --release-file "${isolation_dir}/release" \
+    >"${isolation_dir}/x.log" 2>&1 &
+  RESOLVER_PID=$!
+  python3 "${SCRIPT_DIR}/resolver/resolver.py" --uds "${isolation_dir}/y.sock" \
+    --received-file "${isolation_dir}/y.received" >"${isolation_dir}/y.log" 2>&1 &
+  RESOLVER_Y_PID=$!
+  wait_for 10 "resolver X" test -S "${isolation_dir}/x.sock"
+  wait_for 10 "resolver Y" test -S "${isolation_dir}/y.sock"
+
+  OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_MAX_CONCURRENCY=2 \
+  OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_TIMEOUT=15 \
+  EGRESS_SSL_INSECURE=false EGRESS_MITM=1 start_egress
+  set_binding_named a "${FSB_NAME}" 10.10.0.5 18 runtime-a-2 att-a "${VAULT_POLICY_A}"
+  lifecycle_hook a runtime-a-2 att-a sandbox.runtime-ready
+  lifecycle_hook a runtime-a-2 att-a sandbox.data-plane-ready
+  set_binding_named b fsb-smoke-b 10.10.0.6 4 runtime-b att-b "${VAULT_POLICY_A}"
+  lifecycle_hook b runtime-b att-b sandbox.runtime-ready
+  lifecycle_hook b runtime-b att-b sandbox.data-plane-ready
+
+  isolated_vault() {
+    printf '{"credentials":[{"name":"%s","source":{"type":"exchange","endpoint":"unix://%s"}}],"bindings":[{"name":"internal-api","match":{"hosts":["api.test"],"methods":["GET"],"paths":["/v1/*"]},"auth":{"credential":"%s"}}]}' \
+      "$1" "$2" "$1"
+  }
+  code="$(vault_relay a PUT "$(isolated_vault slow-x "${isolation_dir}/x.sock")" runtime-a-2)"
+  [ "${code}" = "201" ] || fail "resolver X vault create returned ${code}: $(cat "${VAULT_BODY}")"
+  code="$(vault_relay b PUT "$(isolated_vault healthy-y "${isolation_dir}/y.sock")" runtime-b)"
+  [ "${code}" = "201" ] || fail "resolver Y vault create returned ${code}: $(cat "${VAULT_BODY}")"
+
+  ip netns exec osb-sandbox-a curl -skf --http1.1 -m 20 --resolve "api.test:443:10.99.0.2" \
+    "https://api.test/v1/first-x" >"${isolation_dir}/x-first.out" &
+  RESOLVER_PROBE_PIDS+=("$!")
+  wait_for 5 "first X request at its resolver" grep -qxF '/v1/first-x' "${isolation_dir}/x.received"
+
+  ip netns exec osb-sandbox-a curl -skf --http1.1 -m 20 --resolve "api.test:443:10.99.0.2" \
+    --trace-ascii "${isolation_dir}/x-second.trace" "https://api.test/v1/second-x" \
+    >"${isolation_dir}/x-second.out" &
+  RESOLVER_PROBE_PIDS+=("$!")
+  wait_for 5 "second X request sent" grep -qF 'GET /v1/second-x HTTP/1.1' "${isolation_dir}/x-second.trace"
+
+  out="$(ip netns exec osb-sandbox-b curl -skf --http1.1 -m 5 --resolve "api.test:443:10.99.0.2" \
+    "https://api.test/v1/healthy-y")" || fail "Y must complete before resolver X is released"
+  grep -qxF '/v1/healthy-y' "${isolation_dir}/y.received" || fail "Y did not reach its resolver"
+  grep -qi 'x-test-subject: fsb-smoke-b' <<<"${out}" || fail "Y lookup used the wrong sandbox: ${out}"
+  grep -qi 'authorization: bearer test-healthy-y' <<<"${out}" \
+    || fail "Y must inject the credential upstream before resolver X is released: ${out}"
+  [ "$(cat "${isolation_dir}/x.received")" = "/v1/first-x" ] \
+    || fail "the second X request reached its resolver before the first was released"
+  [ ! -s "${isolation_dir}/x-first.out" ] || fail "the first X response was not held at the barrier"
+
+  touch "${isolation_dir}/release"
+  for pid in "${RESOLVER_PROBE_PIDS[@]}"; do
+    wait "${pid}" || fail "X request failed after resolver X was released"
+  done
+  RESOLVER_PROBE_PIDS=()
+  grep -qxF '/v1/second-x' "${isolation_dir}/x.received" || fail "the queued X request never reached its resolver"
+  for out_file in "${isolation_dir}/x-first.out" "${isolation_dir}/x-second.out"; do
+    grep -qi 'authorization: bearer test-slow-x' "${out_file}" || fail "X credential missing after release"
+  done
+  pass "Y injected its credential while X remained blocked, then both X requests completed"
 fi
 
 ###############################################################################

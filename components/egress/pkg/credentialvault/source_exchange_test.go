@@ -16,27 +16,34 @@ package credentialvault
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
 
 func TestExchangeSourceFactoryAcceptsSupportedEndpoints(t *testing.T) {
-	for _, endpoint := range []string{
-		"unix:///run/spi/spi.sock",
-		"https://header-resolver.internal",
-		"https://resolver.internal:8443",
-		"https://resolver.internal/prefix",
-		"https://resolver.internal/", // bare "/" is the empty prefix on the wire
-		"http://127.0.0.1:9000",
-		"http://localhost:8080/egress",
-		"http://[::1]:9000",
+	for _, tc := range []struct{ endpoint, identity string }{
+		{"unix:///run/spi/spi.sock", "unix:///run/spi/spi.sock"},
+		{"unix:///run/spi/../spi/%73pi.sock", "unix:///run/spi/spi.sock"},
+		{"https://header-resolver.internal", "credential-resolver@https://header-resolver.internal"},
+		{"https://resolver.internal:8443", "credential-resolver@https://resolver.internal:8443"},
+		{"https://resolver.internal/prefix", "credential-resolver@https://resolver.internal/prefix"},
+		{"https://Resolver.Internal:0443/%70refix", "credential-resolver@https://resolver.internal/prefix"},
+		{"https://resolver.internal/other", "credential-resolver@https://resolver.internal/other"},
+		{"https://resolver.internal/", "credential-resolver@https://resolver.internal"},
+		{"https://Resolver.INTERNAL:443", "credential-resolver@https://resolver.internal"},
+		{"http://127.0.0.1:9000", "credential-resolver@http://127.0.0.1:9000"},
+		{"http://localhost:8080/egress", "credential-resolver@http://localhost:8080/egress"},
+		{"http://[::1]:9000", "credential-resolver@http://[::1]:9000"},
 	} {
-		t.Run(endpoint, func(t *testing.T) {
-			source, err := NewSourceRegistry().Create(mustMarshal(map[string]string{"type": "exchange", "endpoint": endpoint}))
+		t.Run(tc.endpoint, func(t *testing.T) {
+			source, err := NewSourceRegistry().Create(mustMarshal(map[string]string{"type": "exchange", "endpoint": tc.endpoint}))
 			require.NoError(t, err)
 			require.Equal(t, "exchange", source.Type())
+			require.Equal(t, fmt.Sprintf("%x", sha256.Sum256([]byte(tc.identity))), source.(*exchangeSource).resolverKey)
 		})
 	}
 }

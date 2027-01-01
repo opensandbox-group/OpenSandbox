@@ -654,11 +654,9 @@ func TestResolveHandlerSubjectReplacementInvalidates(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("resolve did not complete")
 	}
-	require.Empty(t, handler.sandboxSlots)
-	require.Empty(t, handler.semaphore)
+	requireIdleFastAdmission(t, handler)
 	require.Equal(t, http.StatusOK, resolve().Code)
-	require.Empty(t, handler.sandboxSlots)
-	require.Empty(t, handler.semaphore)
+	requireIdleFastAdmission(t, handler)
 }
 
 func TestResolveHandlerFailureMapping(t *testing.T) {
@@ -964,7 +962,7 @@ func TestFastSandboxResolveHandlerConcurrencyConfig(t *testing.T) {
 		want         int
 	}{
 		{name: "default", want: 8},
-		{name: "global one", global: "1", want: 0},
+		{name: "global one", global: "1", want: 1},
 		{name: "global two", global: "2", want: 1},
 		{name: "global three", global: "3", want: 1},
 		{name: "global four", global: "4", want: 1},
@@ -981,24 +979,21 @@ func TestFastSandboxResolveHandlerConcurrencyConfig(t *testing.T) {
 			}
 
 			fast := NewFastSandboxResolveHandler(nil)
-			require.Equal(t, tc.want, fast.sandboxLimit)
-			if tc.want == 0 {
-				require.Nil(t, fast.sandboxSlots)
-			} else {
-				require.NotNil(t, fast.sandboxSlots)
-			}
+			global := ResolverMaxConcurrencyFromEnv()
+			require.Equal(t, global, fast.fastAdmission.globalLimit)
+			require.Equal(t, tc.want, fast.fastAdmission.sandboxLimit)
+			require.Equal(t, max(1, global-1), fast.fastAdmission.resolverLimit)
+			require.Nil(t, fast.semaphore)
 			sidecar := NewResolveHandler(nil)
-			require.Equal(t, ResolverMaxConcurrencyFromEnv(), cap(fast.semaphore))
-			require.Equal(t, cap(fast.semaphore), cap(sidecar.semaphore))
-			require.Zero(t, sidecar.sandboxLimit)
-			require.Nil(t, sidecar.sandboxSlots)
+			require.Equal(t, global, cap(sidecar.semaphore))
+			require.Nil(t, sidecar.fastAdmission)
 		})
 	}
 }
 
-func newLimitedResolveHandler(t *testing.T, resolver testResolverClientFunc) *ResolveHandler {
+func newLimitedResolveHandler(t *testing.T, resolver testResolverClientFunc, concurrency string) *ResolveHandler {
 	t.Helper()
-	t.Setenv(constants.EnvCredentialResolverMaxConcurrency, "8")
+	t.Setenv(constants.EnvCredentialResolverMaxConcurrency, concurrency)
 	t.Setenv(constants.EnvCredentialResolverTimeout, "2")
 
 	vault := testExchangeVaultRequest()
@@ -1013,7 +1008,13 @@ func newLimitedResolveHandler(t *testing.T, resolver testResolverClientFunc) *Re
 	vault.Credentials = append(vault.Credentials, Credential{
 		Name: "static", Source: mustMarshal(map[string]string{"type": "inline", "value": "example"}),
 	})
-	vault.Bindings = append(vault.Bindings, extra, third, sibling)
+	healthy := extra
+	healthy.Name = "healthy-api"
+	healthy.Auth.Credential = "healthy"
+	vault.Credentials = append(vault.Credentials, Credential{
+		Name: "healthy", Source: mustMarshal(map[string]string{"type": "exchange", "endpoint": "unix:///run/healthy.sock"}),
+	})
+	vault.Bindings = append(vault.Bindings, extra, third, sibling, healthy)
 	store := testResolverReadyStore()
 	_, err := store.Create(vault, testExchangePolicy(t))
 	require.NoError(t, err)
@@ -1039,6 +1040,104 @@ func postLimitedResolve(ctx context.Context, h *ResolveHandler, sandbox, body st
 	return rec
 }
 
+func healthyResolveBody() string {
+	return strings.Replace(validResolveBody(), `"binding":"internal-api"`, `"binding":"healthy-api"`, 1)
+}
+
+func requireIdleFastAdmission(t *testing.T, h *ResolveHandler) {
+	t.Helper()
+	a := h.fastAdmission
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	require.Empty(t, a.sandboxes)
+	require.Empty(t, a.resolvers)
+	require.Zero(t, a.active)
+	require.Zero(t, a.waiters.Len())
+}
+
+func requireFastAdmissionCounts(t *testing.T, h *ResolveHandler, active, waiting int, sandbox string, sandboxActive int) {
+	t.Helper()
+	a := h.fastAdmission
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	require.Equal(t, active, a.active)
+	require.Equal(t, waiting, a.waiters.Len())
+	require.Equal(t, sandboxActive, a.sandboxes[sandbox])
+}
+
+func TestFastSandboxResolveHandlerIsolatesSaturatedResolver(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		releaseSlow := make(chan struct{})
+		slowEntered := make(chan struct{}, 32)
+		h := newLimitedResolveHandler(t, func(ctx context.Context, input ResolveInput) (*ResolverDecision, error) {
+			if input.Credential != "healthy" {
+				slowEntered <- struct{}{}
+				select {
+				case <-releaseSlow:
+				case <-ctx.Done():
+					return nil, &ResolverError{Kind: ResolverTimeout}
+				}
+			}
+			return &ResolverDecision{}, nil
+		}, "")
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		slowDone := make(chan *httptest.ResponseRecorder, 32)
+		startSlow := func(sandbox string) {
+			go func() { slowDone <- postLimitedResolve(ctx, h, sandbox, validResolveBody()) }()
+		}
+		for range 8 {
+			for _, sandbox := range []string{"a", "b", "c"} {
+				startSlow(sandbox)
+			}
+		}
+		for range 7 {
+			startSlow("d")
+		}
+		synctest.Wait()
+		require.Len(t, slowEntered, 31)
+		startSlow("d")
+		synctest.Wait()
+
+		for _, sandbox := range []string{"e", "d"} {
+			healthyDone := make(chan *httptest.ResponseRecorder, 1)
+			go func() { healthyDone <- postLimitedResolve(ctx, h, sandbox, healthyResolveBody()) }()
+			synctest.Wait()
+			require.Len(t, healthyDone, 1, "Y must finish before X is released (sandbox %s)", sandbox)
+			rec := <-healthyDone
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		}
+		require.Len(t, slowEntered, 31, "the 32nd X must still be waiting")
+		require.Empty(t, slowDone)
+		close(releaseSlow)
+		for range 32 {
+			require.Equal(t, http.StatusOK, (<-slowDone).Code)
+		}
+		require.Len(t, slowEntered, 32)
+		requireIdleFastAdmission(t, h)
+	})
+}
+
+func TestFastSandboxResolveAdmissionCancellationRacesGrant(t *testing.T) {
+	for range 100 {
+		a := newFastSandboxResolveAdmission(1)
+		slots := resolveSlots{sandbox: "sandbox", resolver: "resolver"}
+		release := a.acquire(context.Background(), slots)
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			if releaseWaiter := a.acquire(ctx, slots); releaseWaiter != nil {
+				releaseWaiter()
+			}
+			close(done)
+		}()
+		go cancel()
+		release()
+		<-done
+		requireIdleFastAdmission(t, &ResolveHandler{fastAdmission: a})
+	}
+}
+
 func TestResolveHandlerSharesSandboxLimitAcrossSingleAndGroup(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		singlePermit := make(chan struct{}, 1)
@@ -1060,14 +1159,12 @@ func TestResolveHandlerSharesSandboxLimitAcrossSingleAndGroup(t *testing.T) {
 				}
 			}
 			return &ResolverDecision{}, nil
-		})
+		}, "8")
 		singleDone := make(chan *httptest.ResponseRecorder, 1)
 		go func() { singleDone <- postLimitedResolve(ctx, h, "a", validResolveBody()) }()
 		synctest.Wait()
 		require.Len(t, entered, 1)
 		require.Equal(t, "a", (<-entered).Subject)
-		entry := h.sandboxSlots["a"]
-		require.NotNil(t, entry)
 
 		groupBody := strings.Replace(limitedResolveGroupBody("internal-api", "extra-api", "third-api"), "/v1/foo", "/v1/group", 1)
 		groupDone := make(chan *httptest.ResponseRecorder, 1)
@@ -1076,8 +1173,7 @@ func TestResolveHandlerSharesSandboxLimitAcrossSingleAndGroup(t *testing.T) {
 		require.Len(t, entered, 1, "only one grouped exchange fits beside the single resolve")
 		first := <-entered
 		require.Equal(t, "a", first.Subject)
-		require.Equal(t, 4, entry.refs)
-		require.Len(t, h.semaphore, 2)
+		requireFastAdmissionCounts(t, h, 2, 2, "a", 2)
 
 		rec := postLimitedResolve(ctx, h, "b", validResolveBody())
 		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
@@ -1090,37 +1186,33 @@ func TestResolveHandlerSharesSandboxLimitAcrossSingleAndGroup(t *testing.T) {
 		synctest.Wait()
 		require.Len(t, entered, 1)
 		second := <-entered
-		require.Same(t, entry, h.sandboxSlots["a"])
-		require.Equal(t, 3, entry.refs)
-		require.Len(t, h.semaphore, 2)
+		requireFastAdmissionCounts(t, h, 2, 1, "a", 2)
 
 		groupPermits <- struct{}{}
 		synctest.Wait()
 		require.Len(t, entered, 1)
 		third := <-entered
 		require.ElementsMatch(t, []string{"internal-api", "extra-api", "third-api"}, []string{first.Binding, second.Binding, third.Binding})
-		require.Len(t, h.semaphore, 2)
+		requireFastAdmissionCounts(t, h, 2, 0, "a", 2)
 
 		groupPermits <- struct{}{}
 		groupPermits <- struct{}{}
 		rec = <-groupDone
 		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
-		require.Empty(t, h.sandboxSlots)
-		require.Empty(t, h.semaphore)
+		requireIdleFastAdmission(t, h)
 	})
 }
 
 func TestResolveHandlerClearsAdmissionWaiters(t *testing.T) {
 	for _, tc := range []struct {
 		name, sandbox string
-		wantRefs      int
 		wantSlots     int
 		cancel        bool
 	}{
-		{"cancel at sandbox limit", "a", 3, 2, true},
-		{"deadline at sandbox limit", "a", 3, 2, false},
-		{"cancel at global limit", "c", 1, 1, true},
-		{"deadline at global limit", "c", 1, 1, false},
+		{"cancel at sandbox limit", "a", 2, true},
+		{"deadline at sandbox limit", "a", 2, false},
+		{"cancel at global limit", "c", 0, true},
+		{"deadline at global limit", "c", 0, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -1134,15 +1226,16 @@ func TestResolveHandlerClearsAdmissionWaiters(t *testing.T) {
 					case <-ctx.Done():
 						return nil, &ResolverError{Kind: ResolverTimeout}
 					}
-				})
+				}, "8")
 				holders, cancelHolders := context.WithCancel(context.Background())
 				defer cancelHolders()
-				for _, sandbox := range []string{"a", "a", "b", "b", "d", "d", "e", "e"} {
+				for _, sandbox := range []string{"a", "a", "b", "b", "d", "d", "e"} {
 					go postLimitedResolve(holders, h, sandbox, validResolveBody())
 				}
+				go postLimitedResolve(holders, h, "e", healthyResolveBody())
 				synctest.Wait()
 				require.Len(t, entered, 8)
-				require.Len(t, h.semaphore, 8)
+				requireFastAdmissionCounts(t, h, 8, 0, tc.sandbox, tc.wantSlots)
 
 				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 				defer cancel()
@@ -1151,17 +1244,7 @@ func TestResolveHandlerClearsAdmissionWaiters(t *testing.T) {
 				synctest.Wait()
 				require.Len(t, entered, 8)
 				require.Len(t, waiter, 0)
-				h.sandboxMu.Lock()
-				entry := h.sandboxSlots[tc.sandbox]
-				var refs, slots int
-				if entry != nil {
-					refs = entry.refs
-					slots = len(entry.semaphore)
-				}
-				h.sandboxMu.Unlock()
-				require.NotNil(t, entry)
-				require.Equal(t, tc.wantRefs, refs)
-				require.Equal(t, tc.wantSlots, slots)
+				requireFastAdmissionCounts(t, h, 8, 1, tc.sandbox, tc.wantSlots)
 
 				if tc.cancel {
 					cancel()
@@ -1170,20 +1253,16 @@ func TestResolveHandlerClearsAdmissionWaiters(t *testing.T) {
 				require.Equal(t, http.StatusGatewayTimeout, rec.Code)
 				require.Equal(t, "resolver timeout", strings.TrimSpace(rec.Body.String()))
 				synctest.Wait()
-				require.Len(t, h.semaphore, 8)
-				require.Equal(t, tc.wantRefs-1, entry.refs)
-				require.Len(t, h.sandboxSlots, 4)
+				requireFastAdmissionCounts(t, h, 8, 0, tc.sandbox, tc.wantSlots)
 
 				cancelHolders()
 				synctest.Wait()
-				require.Empty(t, h.sandboxSlots)
-				require.Empty(t, h.semaphore)
+				requireIdleFastAdmission(t, h)
 				release <- struct{}{}
 				rec = postLimitedResolve(context.Background(), h, tc.sandbox, validResolveBody())
 				require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 				require.Len(t, entered, 9, "the retry reached the resolver")
-				require.Empty(t, h.sandboxSlots)
-				require.Empty(t, h.semaphore)
+				requireIdleFastAdmission(t, h)
 			})
 		})
 	}
@@ -1218,7 +1297,7 @@ func TestResolveHandlerGroupFailureCause(t *testing.T) {
 						return nil, &ResolverError{Kind: tc.siblingKind}
 					}
 					return nil, &ResolverError{Kind: ResolverTimeout, err: ctx.Err()}
-				})
+				}, "8")
 				var outcomes []string
 				h.audit = func(event ResolveAuditEvent) { outcomes = append(outcomes, event.Resolution) }
 
@@ -1255,7 +1334,7 @@ func TestResolveHandlerGroupFailureCause(t *testing.T) {
 					case <-ctx.Done():
 						return nil, &ResolverError{Kind: ResolverTimeout, err: ctx.Err()}
 					}
-				})
+				}, "8")
 				var outcomes []string
 				h.audit = func(event ResolveAuditEvent) { outcomes = append(outcomes, event.Resolution) }
 
@@ -1280,8 +1359,7 @@ func TestResolveHandlerGroupFailureCause(t *testing.T) {
 				require.Len(t, done, 1, "the group finished at the current virtual time")
 				rec := <-done
 				require.Len(t, entered, 2, "the queued binding never reached the resolver")
-				require.Empty(t, h.sandboxSlots)
-				require.Empty(t, h.semaphore)
+				requireIdleFastAdmission(t, h)
 				retry := strings.Replace(validResolveBody(), "/v1/foo", "/v1/retry", 1)
 				require.Equal(t, tc.status, rec.Code, rec.Body.String())
 				require.Equal(t, tc.reason, strings.TrimSpace(rec.Body.String()))
@@ -1316,7 +1394,7 @@ func TestResolveHandlerClearsSandboxSlotsAfterResolverFailure(t *testing.T) {
 			default:
 				return &ResolverDecision{}, nil
 			}
-		})
+		}, "8")
 		ctx := context.Background()
 		for _, tc := range []struct {
 			body   string
@@ -1330,12 +1408,10 @@ func TestResolveHandlerClearsSandboxSlotsAfterResolverFailure(t *testing.T) {
 			rec := postLimitedResolve(ctx, h, "a", tc.body)
 			require.Equal(t, tc.status, rec.Code)
 			require.Equal(t, tc.reason, strings.TrimSpace(rec.Body.String()))
-			require.Empty(t, h.sandboxSlots)
-			require.Empty(t, h.semaphore)
+			requireIdleFastAdmission(t, h)
 			rec = postLimitedResolve(ctx, h, "a", validResolveBody())
 			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
-			require.Empty(t, h.sandboxSlots)
-			require.Empty(t, h.semaphore)
+			requireIdleFastAdmission(t, h)
 		}
 		select {
 		case <-siblingCanceled:

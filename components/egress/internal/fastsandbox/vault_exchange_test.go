@@ -21,7 +21,10 @@ package fastsandbox
 // isolation across IP takeover.
 
 import (
+	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -84,6 +87,13 @@ func activeSnapshotFor(t *testing.T, srv *fastSandboxPolicyServer, ip string) (i
 	return rec.Code, rec.Body.String()
 }
 
+func assertExchangeResolverKey(t *testing.T, snapshot, endpoint string) {
+	t.Helper()
+	key := fmt.Sprintf("%x", sha256.Sum256([]byte(endpoint)))
+	assert.Contains(t, snapshot, `"exchange":{"credential":"spi-signer","resolverKey":"`+key+`"}`)
+	assert.NotContains(t, snapshot, endpoint)
+}
+
 // Relay round-trip with an exchange source (headers:[] pin)
 
 // Null header arrays fail addon parsing; the unserved endpoint verifies writes perform no network I/O.
@@ -115,7 +125,7 @@ func TestVaultRelayExchangeRoundTripPinsEmptyHeadersArray(t *testing.T) {
 	// values, no redactions (nothing was ever resolved).
 	code, snapshot := activeSnapshotFor(t, srv, vaultTestIP)
 	require.Equal(t, http.StatusOK, code)
-	assert.Contains(t, snapshot, `"exchange":{"credential":"spi-signer"}`)
+	assertExchangeResolverKey(t, snapshot, deadResolverEndpoint)
 	assert.Contains(t, snapshot, `"headers":[]`)
 	assert.Contains(t, snapshot, `"substitutions":[]`)
 	assert.NotContains(t, snapshot, `"headers":null`)
@@ -235,7 +245,16 @@ func seedExchangeVaultFor(t *testing.T, srv *fastSandboxPolicyServer, s subject.
 // Compare completion ordering while the slow resolver is parked; wall-clock budgets flake under CI load.
 func TestVaultExchangeSlowResolveDoesNotBlockOtherSubjects(t *testing.T) {
 	srv, reg, _ := fastSandboxTestServer(t)
-	slow := startFakeResolverServer(t, 1500*time.Millisecond)
+	t.Setenv(constants.EnvCredentialResolverMaxConcurrency, "2")
+	t.Setenv(constants.EnvCredentialResolverTimeout, "10")
+	blocked, unblock := context.WithCancel(context.Background())
+	defer unblock()
+	slow := startFakeResolverServerWithWait(t, func(ctx context.Context, _ string) {
+		select {
+		case <-blocked.Done():
+		case <-ctx.Done():
+		}
+	})
 	fast := startFakeResolverServer(t, 0)
 
 	sA := bindExchangeSubject(t, srv, "iso-a", "fsb-iso-a", testIP, testFenceR, testFenceA, 1)
@@ -250,38 +269,33 @@ func TestVaultExchangeSlowResolveDoesNotBlockOtherSubjects(t *testing.T) {
 		handler.ServeHTTP(recorder, exchangeResolveRequest(testIP))
 		completed <- recorder
 	}()
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) && len(slow.requests) == 0 {
-		time.Sleep(10 * time.Millisecond)
-	}
-	require.Len(t, slow.requests, 1, "the slow subject's resolve must be parked at its resolver")
-	<-slow.requests
-	slowDone := func() bool {
-		select {
-		case <-completed:
-			return true
-		default:
-			return false
-		}
+	select {
+	case request := <-slow.requests:
+		require.Equal(t, resolveServerRequest{"fsb-iso-a", "spi-signer", "api", "api.example.com:443", "/v1/foo"}, request)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the slow subject's request did not reach its resolver")
 	}
 
-	// Another subject's resolve runs to completion WHILE the first is still
-	// parked — a shared lock held across the resolver call would serialize
-	// the two behind the 1.5s delay.
+	// B resolves while A is still blocked in the other resolver.
 	recorder := httptest.NewRecorder()
 	handler.ServeHTTP(recorder, exchangeResolveRequest("10.0.0.9"))
 	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
-	require.False(t, slowDone(), "the fast subject resolved only after the parked resolve returned — resolves were serialized")
+	require.Empty(t, completed, "B must resolve before X is released")
 	served := <-fast.requests
-	require.Equal(t, "fsb-iso-b", served.Subject)
+	require.Equal(t, resolveServerRequest{"fsb-iso-b", "spi-signer", "api", "api.example.com:443", "/v1/foo"}, served)
+	require.Contains(t, recorder.Body.String(), "Bearer test-spi-signer")
 
 	// The non-resolve vault surface (what non-bound hosts and snapshot
 	// fetches ride) answers while the slow resolve stays parked too.
 	code, snapshot := activeSnapshotFor(t, srv, testIP)
 	require.Equal(t, http.StatusOK, code)
-	assert.Contains(t, snapshot, `"exchange":{"credential":"spi-signer"}`)
-	require.False(t, slowDone(), "the active snapshot answered only after the parked resolve returned")
+	assertExchangeResolverKey(t, snapshot, slow.endpoint())
+	code, snapshot = activeSnapshotFor(t, srv, "10.0.0.9")
+	require.Equal(t, http.StatusOK, code)
+	assertExchangeResolverKey(t, snapshot, fast.endpoint())
+	require.Empty(t, completed, "the active snapshots must be available while X is blocked")
 
+	unblock()
 	select {
 	case recorder := <-completed:
 		require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
@@ -310,7 +324,7 @@ func TestVaultPersistExchangeReloadNeedsNoResolver(t *testing.T) {
 	// nothing was resolved at recovery, so nothing could be cached.
 	code, snapshot := activeSnapshotFor(t, h.srv, vaultTestIP)
 	require.Equal(t, http.StatusOK, code)
-	assert.Contains(t, snapshot, `"exchange":{"credential":"spi-signer"}`)
+	assertExchangeResolverKey(t, snapshot, deadResolverEndpoint)
 	assert.Contains(t, snapshot, `"headers":[]`)
 	assert.NotContains(t, snapshot, "Bearer")
 

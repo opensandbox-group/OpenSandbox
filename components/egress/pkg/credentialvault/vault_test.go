@@ -1068,7 +1068,8 @@ func TestCredentialVaultExchangeMarkerSnapshotSurvivesPrepareCommitClone(t *test
 	// The relay write path serves the snapshot pinned by CommitCandidate —
 	// a clone. Degrading the marker's empty arrays to null would fail the
 	// addon parser closed; passthrough pins the pre-existing null bytes.
-	store := testResolverReadyStore()
+	t.Setenv(constants.EnvCredentialResolverTimeout, "2")
+	store := NewSubjectStore()
 	request := testExchangeVaultRequest()
 	request.Bindings = append(request.Bindings, Binding{
 		Name:  "passthrough-api",
@@ -1081,7 +1082,7 @@ func TestCredentialVaultExchangeMarkerSnapshotSurvivesPrepareCommitClone(t *test
 	]}`)
 	candidate, err := store.PrepareCreate(request, pol)
 	require.NoError(t, err)
-	_, err = candidate.ActiveSnapshot(context.Background())
+	prepared, err := candidate.ActiveSnapshot(context.Background())
 	require.NoError(t, err)
 	_, err = store.CommitCandidate(candidate)
 	require.NoError(t, err)
@@ -1089,7 +1090,12 @@ func TestCredentialVaultExchangeMarkerSnapshotSurvivesPrepareCommitClone(t *test
 	served, err := store.ActiveSnapshot()
 	require.NoError(t, err)
 	encoded := string(mustMarshal(served))
-	require.Contains(t, encoded, `"headers":[],"substitutions":[],"exchange":{"credential":"spi-signer"}`)
+	require.Equal(t, prepared, served)
+	capture, err := store.CaptureResolve("internal-api")
+	require.NoError(t, err)
+	require.True(t, validResolveDigest(capture.resolverKey))
+	require.Contains(t, encoded, `"headers":[],"substitutions":[],"exchange":{"credential":"spi-signer","resolverKey":"`+capture.resolverKey+`"}`)
+	require.NotContains(t, encoded, capture.Endpoint)
 	require.Contains(t, encoded, `"headers":null`)
 	require.NotContains(t, encoded, `"exchange":null`)
 

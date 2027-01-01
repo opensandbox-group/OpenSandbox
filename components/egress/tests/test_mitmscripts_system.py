@@ -1448,6 +1448,16 @@ class SystemAddonActiveVaultStrictParseTest(unittest.TestCase):
                 with self.assertRaises(system.ActiveVaultLookupError):
                     system._parse_active_vault(payload)
 
+    def test_exchange_marker_accepts_optional_resolver_key(self) -> None:
+        system = _load_system_module()
+        payload = _static_binding_payload()
+        marker = {"credential": "spi-signer", "bodyDigest": "sha256"}
+        payload["bindings"][0].update(headers=[], substitutions=[], exchange=marker)
+        for optional in ({}, {"resolverKey": "ab" * 32}):
+            marker.update(optional)
+            vault = system._parse_active_vault(payload)
+            self.assertEqual(marker, vault.bindings[0]["exchange"])
+
     def test_exchange_marker_shape_rejects(self) -> None:
         markers = {
             "non-object": "spi-signer",
@@ -1457,6 +1467,11 @@ class SystemAddonActiveVaultStrictParseTest(unittest.TestCase):
             "missing-credential": {"endpoint": "unix:///run/x.sock"},
             "empty-credential": {"credential": "   "},
             "non-string-credential": {"credential": 7},
+            "null-resolver-key": {"credential": "spi-signer", "resolverKey": None},
+            "empty-resolver-key": {"credential": "spi-signer", "resolverKey": ""},
+            "short-resolver-key": {"credential": "spi-signer", "resolverKey": "a" * 63},
+            "uppercase-resolver-key": {"credential": "spi-signer", "resolverKey": "A" * 64},
+            "non-hex-resolver-key": {"credential": "spi-signer", "resolverKey": "g" * 64},
         }
         for name, marker in markers.items():
             with self.subTest(name=name):
@@ -1464,6 +1479,7 @@ class SystemAddonActiveVaultStrictParseTest(unittest.TestCase):
                 payload = _static_binding_payload()
                 payload["bindings"][0]["headers"] = []
                 payload["bindings"][0]["exchange"] = marker
+                payload["bindings"][0]["substitutions"] = []
 
                 with self.assertRaises(system.ActiveVaultLookupError):
                     system._parse_active_vault(payload)

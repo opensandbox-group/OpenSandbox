@@ -222,7 +222,7 @@ func (c *MutationCandidate) ActiveSnapshot(ctx context.Context) (ActiveSnapshot,
 	if c.snapshot != nil {
 		return cloneActiveSnapshot(*c.snapshot), nil
 	}
-	snapshot, err := renderActiveSnapshot(ctx, c.revision, c.credentials, c.bindings)
+	snapshot, err := renderActiveSnapshot(ctx, c.revision, c.credentials, c.bindings, c.owner.resolverKeys)
 	if err != nil {
 		return ActiveSnapshot{}, err
 	}
@@ -391,6 +391,7 @@ func renderActiveSnapshot(
 	revision int64,
 	credentials map[string]record,
 	bindings map[string]Binding,
+	resolverKeys bool,
 ) (ActiveSnapshot, error) {
 	snapshot := ActiveSnapshot{
 		Revision: revision,
@@ -405,13 +406,18 @@ func renderActiveSnapshot(
 	for _, name := range names {
 		binding := bindings[name]
 		if binding.Auth.Type == "" {
-			// Typeless exchange binding: marker-only, no rendering, no network.
+			marker := &ExchangeRef{Credential: binding.Auth.Credential, BodyDigest: binding.Auth.BodyDigest}
+			if resolverKeys {
+				if source, ok := credentials[marker.Credential].Source.(*exchangeSource); ok {
+					marker.ResolverKey = source.resolverKey
+				}
+			}
 			snapshot.Bindings = append(snapshot.Bindings, ActiveBinding{
 				Name:          binding.Name,
 				Match:         binding.Match,
 				Headers:       []InjectionHeader{},
 				Substitutions: &[]InjectionSubstitution{},
-				Exchange:      &ExchangeRef{Credential: binding.Auth.Credential, BodyDigest: binding.Auth.BodyDigest},
+				Exchange:      marker,
 			})
 			continue
 		}

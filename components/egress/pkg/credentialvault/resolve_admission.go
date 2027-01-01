@@ -4,9 +4,12 @@
 package credentialvault
 
 import (
+	"container/list"
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
+	"sync"
 
 	"github.com/alibaba/opensandbox/egress/pkg/mitm/revision"
 )
@@ -56,13 +59,137 @@ func ReadResolveAdmission(r *http.Request) (*ResolveAdmission, error) {
 		return nil, invalid
 	}
 	id := admission.Revision
-	if id.ControlGeneration == "" || id.SubjectGeneration == "" || id.DecisionEpoch <= 0 || id.VaultRevision <= 0 || id.PolicyEpoch < 0 || len(id.Digest) != 64 {
+	if id.ControlGeneration == "" || id.SubjectGeneration == "" || id.DecisionEpoch <= 0 || id.VaultRevision <= 0 || id.PolicyEpoch < 0 || !validResolveDigest(id.Digest) {
 		return nil, invalid
 	}
-	for _, c := range id.Digest {
+	return &admission, nil
+}
+
+func validResolveDigest(digest string) bool {
+	if len(digest) != 64 {
+		return false
+	}
+	for _, c := range digest {
 		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
-			return nil, invalid
+			return false
 		}
 	}
-	return &admission, nil
+	return true
+}
+
+type resolveSlots struct {
+	sandbox, resolver string
+}
+
+type resolveWaiter struct {
+	ctx     context.Context
+	slots   resolveSlots
+	ready   chan struct{}
+	element *list.Element
+	granted bool
+}
+
+type fastSandboxResolveAdmission struct {
+	mu            sync.Mutex
+	globalLimit   int
+	sandboxLimit  int
+	resolverLimit int
+	active        int
+	sandboxes     map[string]int
+	resolvers     map[string]int
+	waiters       list.List
+}
+
+func newFastSandboxResolveAdmission(limit int) *fastSandboxResolveAdmission {
+	return &fastSandboxResolveAdmission{
+		globalLimit:   limit,
+		sandboxLimit:  max(1, limit/4),
+		resolverLimit: max(1, limit-1),
+		sandboxes:     make(map[string]int),
+		resolvers:     make(map[string]int),
+	}
+}
+
+func (a *fastSandboxResolveAdmission) acquire(ctx context.Context, slots resolveSlots) func() {
+	if ctx.Err() != nil {
+		return nil
+	}
+	w := &resolveWaiter{ctx: ctx, slots: slots, ready: make(chan struct{})}
+	a.mu.Lock()
+	// Existing waiters have already been checked against the current capacity.
+	if a.canGrant(slots) {
+		a.grant(w)
+	} else {
+		w.element = a.waiters.PushBack(w)
+	}
+	a.mu.Unlock()
+
+	select {
+	case <-w.ready:
+	case <-ctx.Done():
+	}
+	if ctx.Err() == nil {
+		return func() {
+			a.mu.Lock()
+			defer a.mu.Unlock()
+			a.release(slots)
+			a.dispatch()
+		}
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if w.element != nil {
+		a.waiters.Remove(w.element)
+	}
+	if w.granted {
+		a.release(slots)
+	}
+	a.dispatch()
+	return nil
+}
+
+// dispatch runs under mu. A blocked waiter owns no capacity and can be
+// skipped in favor of the earliest waiter that fits all three limits.
+func (a *fastSandboxResolveAdmission) dispatch() {
+	for element := a.waiters.Front(); element != nil && a.active < a.globalLimit; {
+		w := element.Value.(*resolveWaiter)
+		element = element.Next()
+		if w.ctx.Err() != nil {
+			a.waiters.Remove(w.element)
+			w.element = nil
+			continue
+		}
+		if !a.canGrant(w.slots) {
+			continue
+		}
+		a.waiters.Remove(w.element)
+		w.element = nil
+		a.grant(w)
+	}
+}
+
+func (a *fastSandboxResolveAdmission) canGrant(slots resolveSlots) bool {
+	return a.active < a.globalLimit && a.sandboxes[slots.sandbox] < a.sandboxLimit &&
+		a.resolvers[slots.resolver] < a.resolverLimit
+}
+
+func (a *fastSandboxResolveAdmission) grant(w *resolveWaiter) {
+	a.active++
+	a.sandboxes[w.slots.sandbox]++
+	a.resolvers[w.slots.resolver]++
+	w.granted = true
+	close(w.ready)
+}
+
+func (a *fastSandboxResolveAdmission) release(slots resolveSlots) {
+	a.active--
+	a.sandboxes[slots.sandbox]--
+	if a.sandboxes[slots.sandbox] == 0 {
+		delete(a.sandboxes, slots.sandbox)
+	}
+	a.resolvers[slots.resolver]--
+	if a.resolvers[slots.resolver] == 0 {
+		delete(a.resolvers, slots.resolver)
+	}
 }
