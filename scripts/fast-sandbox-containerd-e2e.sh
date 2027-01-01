@@ -754,7 +754,10 @@ metadata:
     app: fast-sandbox-fastpath
     fast-sandbox.io/control-plane-role: fastpath
 spec:
-  replicas: 2
+  # Start at 1 replica so phase_ha deterministically pins opensandbox-server's
+  # cached FastPath gRPC channels to this exact pod before scaling to 2 and
+  # killing the active peer.
+  replicas: 1
   selector:
     matchLabels:
       app: fast-sandbox-fastpath

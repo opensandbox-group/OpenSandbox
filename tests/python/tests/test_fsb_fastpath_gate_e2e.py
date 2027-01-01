@@ -124,7 +124,13 @@ def _kubectl(*args: str, check: bool = True) -> str:
     return result.stdout.strip()
 
 
-async def _wait_until(operation, timeout_sec: float, description: str):
+async def _wait_until(
+    operation,
+    timeout_sec: float,
+    description: str,
+    *,
+    interval: float = 0.5,
+):
     deadline = time.monotonic() + timeout_sec
     last = None
     while time.monotonic() < deadline:
@@ -134,7 +140,7 @@ async def _wait_until(operation, timeout_sec: float, description: str):
         last = result
         if result:
             return result
-        await asyncio.sleep(0.5)
+        await asyncio.sleep(interval)
     raise AssertionError(
         f"Timed out after {timeout_sec}s waiting for {description}: last={last!r}"
     )
@@ -649,40 +655,141 @@ class TestFsbFastPathGateHeaderPhase:
         port = parsed.port or 80
         probe_tag = f"abort-{uuid.uuid4().hex[:10]}"
         tpl_a: str | None = None
+        fastlet_pod: str | None = None
+        hold_installed = False
+
+        def _release_egress_hold() -> None:
+            nonlocal hold_installed
+            if not hold_installed or not fastlet_pod:
+                return
+            _kubectl(
+                "-n",
+                TENANT_A_NS,
+                "exec",
+                fastlet_pod,
+                "-c",
+                "egress",
+                "--",
+                "nft",
+                "delete",
+                "table",
+                "inet",
+                "test_hold_create",
+                check=False,
+            )
+            hold_installed = False
+
+        def _find_inflight_sandbox_id() -> str | None:
+            raw = _kubectl(
+                "-n",
+                TENANT_A_NS,
+                "get",
+                "sandboxes",
+                "-o",
+                "json",
+                check=False,
+            )
+            if not raw:
+                return None
+            payload = json.loads(raw)
+            for item in payload.get("items", []):
+                meta = item.get("metadata") or {}
+                labels = meta.get("labels") or {}
+                annotations = meta.get("annotations") or {}
+                if any(v == probe_tag for v in labels.values()) or any(
+                    probe_tag in str(v) for v in annotations.values()
+                ):
+                    return meta.get("name")
+            return None
 
         try:
             tpl_a = await _create_ready_containerd_template(
                 TENANT_A_KEY, TENANT_A_NS
             )
+            fastlet_pods = _kubectl(
+                "-n",
+                TENANT_A_NS,
+                "get",
+                "pods",
+                "-l",
+                "app=sandbox-fastlet",
+                "--field-selector=status.phase=Running",
+                "-o",
+                "jsonpath={.items[*].metadata.name}",
+            ).split()
+            assert fastlet_pods, f"No Running fastlet pod in {TENANT_A_NS}"
+            fastlet_pod = fastlet_pods[0]
+
+            # Hold CreateSandbox at a deterministic post-admission checkpoint:
+            # FastPath persists the Sandbox CR in Kubernetes first, then fastlet
+            # starts the container and invokes the local egress action handler
+            # on TCP 18080 (defaultTimeout=5s). Dropping TCP 18080 in an
+            # isolated nftables table parks the create RPC in-flight until we
+            # confirm the CR exists and close the client socket.
+            _kubectl(
+                "-n",
+                TENANT_A_NS,
+                "exec",
+                fastlet_pod,
+                "-c",
+                "egress",
+                "--",
+                "sh",
+                "-ec",
+                "nft delete table inet test_hold_create >/dev/null 2>&1 || true; "
+                "nft add table inet test_hold_create; "
+                "nft 'add chain inet test_hold_create input { type filter hook input priority -10; policy accept; tcp dport 18080 drop; }'",
+            )
+            hold_installed = True
+
             body = json.dumps(
                 {
                     "templateId": tpl_a,
                     "timeout": 600,
                     "metadata": {"abort-probe": probe_tag},
+                    "networkPolicy": {
+                        "defaultAction": "deny",
+                        "egress": [],
+                    },
                 }
             ).encode()
 
             reader, writer = await asyncio.open_connection(host, port)
-            req = (
-                "POST /v1/sandboxes HTTP/1.1\r\n"
-                f"Host: {parsed.netloc}\r\n"
-                f"OPEN-SANDBOX-API-KEY: {TENANT_A_KEY}\r\n"
-                "Content-Type: application/json\r\n"
-                f"Content-Length: {len(body)}\r\n"
-                "Connection: close\r\n\r\n"
-            ).encode() + body
-            writer.write(req)
-            await writer.drain()
-            # Allow the request to enter FastSandboxService.create_sandbox before cutting the client socket.
-            await asyncio.sleep(0.03)
-            writer.close()
             try:
-                await writer.wait_closed()
-            except Exception:
-                pass
+                req = (
+                    "POST /v1/sandboxes HTTP/1.1\r\n"
+                    f"Host: {parsed.netloc}\r\n"
+                    f"OPEN-SANDBOX-API-KEY: {TENANT_A_KEY}\r\n"
+                    "Content-Type: application/json\r\n"
+                    f"Content-Length: {len(body)}\r\n"
+                    "Connection: close\r\n\r\n"
+                ).encode() + body
+                writer.write(req)
+                await writer.drain()
 
-            # Allow any in-flight CR creation to materialize before polling rollback quiescence.
-            await asyncio.sleep(1.5)
+                # Wait until FastPath has admitted the create and persisted the Sandbox CR.
+                observed_sandbox_id = await _wait_until(
+                    _find_inflight_sandbox_id,
+                    15.0,
+                    f"in-flight Sandbox CR persisted for abort-probe={probe_tag}",
+                    interval=0.1,
+                )
+                assert observed_sandbox_id.startswith("fsb-")
+
+                # Confirm the HTTP response has NOT been written yet (create is still in-flight).
+                with pytest.raises(asyncio.TimeoutError):
+                    await asyncio.wait_for(reader.read(1), timeout=0.05)
+            finally:
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                except Exception:
+                    pass
+
+            # Let uvicorn deliver http.disconnect and cancel work_task while the RPC is still parked,
+            # then immediately release the egress checkpoint so rollback DeleteSandbox completes cleanly.
+            await asyncio.sleep(0.15)
+            _release_egress_hold()
 
             async with httpx.AsyncClient(
                 base_url=_server_base_url(),
@@ -702,9 +809,13 @@ class TestFsbFastPathGateHeaderPhase:
                         params={"metadata": f"abort-probe={probe_tag}"},
                     )
                     assert listed.status_code == 200, listed.text
-                    leaked = [
+                    api_ids = [
                         item["id"] for item in listed.json().get("items", [])
                     ]
+                    cr_id = _find_inflight_sandbox_id()
+                    leaked = list(
+                        dict.fromkeys(api_ids + ([cr_id] if cr_id else []))
+                    )
                     if not leaked:
                         consecutive_empty += 1
                         if consecutive_empty >= 3:
@@ -716,9 +827,10 @@ class TestFsbFastPathGateHeaderPhase:
                 for sbx_id in leaked:
                     await http.delete(f"/v1/sandboxes/{sbx_id}")
                 assert not leaked, (
-                    f"Disconnected FastPath create leaked Sandbox CR(s): {leaked}"
+                    f"Disconnected FastPath create failed to roll back {observed_sandbox_id}: leaked={leaked}"
                 )
         finally:
+            _release_egress_hold()
             await _delete_template_best_effort(TENANT_A_KEY, tpl_a)
 
     async def test_phase_header_03_multi_tenant_template_and_sandbox_404_isolation(
@@ -1154,8 +1266,14 @@ class TestFsbFastPathGateHaPhase:
             res_before = await sbx_before.commands.run("echo ha-before-ok")
             assert res_before.error is None
             assert "ha-before-ok" in res_before.logs.stdout[0].text
+            # Also exercise opensandbox-server's sync FastPath gRPC channel
+            # (GetSandbox + UpdateExpiration) while only this single FastPath
+            # replica exists, pinning BOTH async (grpc.aio) and sync channels
+            # plus ingress-gateway's FastPath channel onto victim_fastpath_pod.
+            await sbx_before.renew(timedelta(minutes=16))
 
-            # 2) Identify current active Controller leader from Lease and one active FastPath replica.
+            # 2) Identify current active Controller leader and the sole pinned FastPath replica,
+            # then scale FastPath to 2 replicas so a standby peer is ready before killing the pinned peer.
             holder_before = _kubectl(
                 "-n",
                 SYSTEM_NS,
@@ -1169,7 +1287,7 @@ class TestFsbFastPathGateHaPhase:
             leader_pod = holder_before.split("_", 1)[0]
             assert leader_pod.startswith("fast-sandbox-controller-")
 
-            fastpath_pods = _kubectl(
+            initial_fastpath_pods = _kubectl(
                 "-n",
                 SYSTEM_NS,
                 "get",
@@ -1180,25 +1298,65 @@ class TestFsbFastPathGateHaPhase:
                 "-o",
                 "jsonpath={.items[*].metadata.name}",
             ).split()
-            assert len(fastpath_pods) >= 2, (
-                f"Expected >=2 Running fastpath pods, got {fastpath_pods}"
+            assert len(initial_fastpath_pods) == 1, (
+                f"Expected 1 initial FastPath pod to pin gRPC channels, got {initial_fastpath_pods}"
             )
-            victim_fastpath_pod = fastpath_pods[0]
+            victim_fastpath_pod = initial_fastpath_pods[0]
 
-            # 3) Force-kill BOTH the active Controller leader and one FastPath Pod while probing server APIs.
-            async def _continuous_reads() -> None:
-                for _ in range(12):
+            _kubectl(
+                "-n",
+                SYSTEM_NS,
+                "scale",
+                "deploy/fast-sandbox-fastpath",
+                "--replicas=2",
+            )
+            _kubectl(
+                "-n",
+                SYSTEM_NS,
+                "rollout",
+                "status",
+                "deploy/fast-sandbox-fastpath",
+                "--timeout=120s",
+            )
+            scaled_fastpath_pods = _kubectl(
+                "-n",
+                SYSTEM_NS,
+                "get",
+                "pods",
+                "-l",
+                "app=fast-sandbox-fastpath",
+                "--field-selector=status.phase=Running",
+                "-o",
+                "jsonpath={.items[*].metadata.name}",
+            ).split()
+            assert (
+                len(scaled_fastpath_pods) >= 2
+                and victim_fastpath_pod in scaled_fastpath_pods
+            ), f"Expected victim {victim_fastpath_pod} + standby in {scaled_fastpath_pods}"
+
+            # 3) Force-kill BOTH the active Controller leader and the pinned FastPath Pod
+            # while driving real FastPath gRPC RPCs (renew -> GetSandbox/UpdateExpiration)
+            # alongside control-plane CR reads.
+            renew_success_after_kill = 0
+
+            async def _continuous_probes() -> None:
+                nonlocal renew_success_after_kill
+                for idx in range(12):
                     try:
                         info = await mgr_a.get_sandbox_info(sbx_before.id)
                         assert info.id == sbx_before.id
+                        await sbx_before.renew(timedelta(minutes=17 + idx))
+                        if idx >= 2:
+                            renew_success_after_kill += 1
                     except SandboxApiException as exc:
-                        # Transient 503 during FastPath GOAWAY / channel reconnect is allowed; 500 is not.
+                        # Transient 503/429 during FastPath TCP reset / GOAWAY reconnect is expected; 500 is not.
                         assert exc.status_code in (429, 503), (
                             f"Unexpected error during HA failover: {exc}"
                         )
-                    await asyncio.sleep(0.25)
+                    await asyncio.sleep(0.35)
 
-            probe_task = asyncio.create_task(_continuous_reads())
+            probe_task = asyncio.create_task(_continuous_probes())
+            await asyncio.sleep(0.2)
             _kubectl(
                 "-n",
                 SYSTEM_NS,
@@ -1239,7 +1397,22 @@ class TestFsbFastPathGateHaPhase:
                 holder_after,
             )
 
-            # 5) Verify opensandbox-server's FastPath gRPC client recovers and creates/runs a new sandbox.
+            # 5) Verify BOTH sync FastPath gRPC (renew) and async grpc.aio (create_from_template)
+            # reconnected cleanly to the surviving FastPath replica.
+            renew_recovered = renew_success_after_kill > 0
+            if not renew_recovered:
+                deadline_renew = time.monotonic() + 30.0
+                while time.monotonic() < deadline_renew:
+                    try:
+                        await sbx_before.renew(timedelta(minutes=30))
+                        renew_recovered = True
+                        break
+                    except SandboxApiException as exc:
+                        assert exc.status_code in (429, 503), (
+                            f"Unexpected post-failover renew status {exc.status_code}: {exc}"
+                        )
+                        await asyncio.sleep(1.0)
+            assert renew_recovered, "Sync FastPath gRPC channel did not recover after active peer pod deletion"
             deadline = time.monotonic() + 60.0
             last_exc: Exception | None = None
             while time.monotonic() < deadline:
