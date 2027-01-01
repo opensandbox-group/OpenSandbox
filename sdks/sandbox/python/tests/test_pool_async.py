@@ -1415,6 +1415,146 @@ async def test_async_staged_warmup_runs_in_order() -> None:
         await pool.shutdown(False)
 
 
+@pytest.mark.parametrize(
+    ("post_prepare", "late_success"),
+    [(False, False), (True, False), (False, True)],
+    ids=["initial", "post-prepare", "late-success"],
+)
+async def test_async_warmup_times_out_stalled_health_probe(
+    post_prepare: bool, late_success: bool
+) -> None:
+    checking = asyncio.Event()
+    closed = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    class Candidate(FakeAsyncSandbox):
+        async def close(self) -> None:
+            await super().close()
+            closed.set()
+
+    async def stall(sandbox: Any) -> bool:
+        checking.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            if late_success:
+                return True
+            raise
+        return True
+
+    short = timedelta(milliseconds=100)
+    long = timedelta(seconds=5)
+    pool = SandboxPoolAsync(
+        pool_name="stalled-probe",
+        max_idle=1,
+        warmup_concurrency=1,
+        state_store=InMemoryAsyncPoolStateStore(),
+        connection_config=ConnectionConfig(),
+        creation_spec=PoolCreationSpec(image="ubuntu:22.04"),
+        warmup_health_check=None if post_prepare else stall,
+        warmup_ready_timeout=long if post_prepare else short,
+        warmup_post_prepare_health_check=stall if post_prepare else None,
+        warmup_post_prepare_health_check_timeout=short if post_prepare else long,
+        sandbox_manager_factory=lambda config: _manager_factory(FakeAsyncManager()),
+        sandbox_factory=Candidate,  # type: ignore[arg-type]
+    )
+    await pool.start()
+    try:
+        await asyncio.wait_for(checking.wait(), timeout=2)
+        await asyncio.wait_for(closed.wait(), timeout=1)
+        assert cancelled.is_set()
+        candidate = Candidate.last_created
+        assert candidate is not None and candidate.killed and candidate.closed
+        assert not candidate.renewed
+        snapshot = await pool.snapshot()
+        assert snapshot.idle_count == 0
+        assert snapshot.failure_count == 1
+        assert "timed out" in (snapshot.last_error or "")
+    finally:
+        await pool.shutdown(False)
+
+
+@pytest.mark.parametrize("post_prepare", [False, True], ids=["initial", "post-prepare"])
+async def test_async_warmup_cancellation_wins_over_completed_probe(
+    post_prepare: bool,
+) -> None:
+    checking = asyncio.Event()
+    probe: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
+    prepared = False
+
+    def check(sandbox: Any) -> asyncio.Future[bool]:
+        checking.set()
+        return probe
+
+    async def prepare(sandbox: Any) -> None:
+        nonlocal prepared
+        prepared = True
+
+    pool = SandboxPoolAsync(
+        pool_name="cancel-probe",
+        max_idle=1,
+        state_store=InMemoryAsyncPoolStateStore(),
+        connection_config=ConnectionConfig(),
+        creation_spec=PoolCreationSpec(image="ubuntu:22.04"),
+        warmup_skip_health_check=post_prepare,
+        warmup_health_check=None if post_prepare else check,
+        warmup_sandbox_preparer=prepare,
+        warmup_post_prepare_health_check=check if post_prepare else None,
+        sandbox_manager_factory=lambda config: _manager_factory(FakeAsyncManager()),
+        sandbox_factory=FakeAsyncSandbox,  # type: ignore[arg-type]
+    )
+    await pool.start()
+    try:
+        await asyncio.wait_for(checking.wait(), timeout=2)
+        (warmup,) = pool._warmup_tasks
+        # Complete the probe and cancel its caller in the same event loop turn.
+        probe.set_result(True)
+        pool._mark_primary_lost()
+        with pytest.raises(asyncio.CancelledError):
+            await warmup
+
+        assert prepared == post_prepare
+        candidate = FakeAsyncSandbox.last_created
+        assert candidate is not None and candidate.killed and candidate.closed
+        assert not candidate.renewed
+        snapshot = await pool.snapshot()
+        assert snapshot.idle_count == snapshot.in_flight_operations == 0
+        assert snapshot.failure_count == 0
+    finally:
+        await pool.shutdown(False)
+
+
+@pytest.mark.parametrize("initial_delay", [True, False], ids=["initial-delay", "polling"])
+async def test_async_warmup_keeps_final_health_probe(initial_delay: bool) -> None:
+    checks = 0
+
+    async def healthy(sandbox: Any) -> bool:
+        nonlocal checks
+        checks += 1
+        return initial_delay or checks == 2
+
+    pool = SandboxPoolAsync(
+        pool_name="final-probe",
+        max_idle=1,
+        state_store=InMemoryAsyncPoolStateStore(),
+        connection_config=ConnectionConfig(),
+        creation_spec=PoolCreationSpec(image="ubuntu:22.04"),
+        warmup_health_check=healthy,
+        warmup_ready_timeout=timedelta(milliseconds=100),
+        warmup_health_check_initial_delay=timedelta(seconds=5 if initial_delay else 0),
+        warmup_health_check_polling_interval=timedelta(seconds=5),
+        sandbox_manager_factory=lambda config: _manager_factory(FakeAsyncManager()),
+        sandbox_factory=FakeAsyncSandbox,  # type: ignore[arg-type]
+    )
+    await pool.start()
+    try:
+        await _eventually(lambda: _idle_count_equals(pool, 1))
+        assert checks == (1 if initial_delay else 2)
+    finally:
+        await pool.shutdown(False)
+
+
 async def test_async_warmup_polling_delay_does_not_hold_concurrency_slot() -> None:
     created = 0
     attempts: dict[str, int] = {}

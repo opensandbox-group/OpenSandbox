@@ -80,6 +80,22 @@ _RECONCILE_INTERVAL_SECONDS = 1.0
 _CREATE_EXECUTOR_HEADROOM = 1.5
 
 
+async def _wait_for_health_probe(probe: Awaitable[bool], timeout: float) -> bool:
+    # On Python 3.10/3.11, wait_for can swallow caller cancellation if the
+    # probe finishes in the same loop turn. Keep the two outcomes separate.
+    task = asyncio.ensure_future(probe)
+    try:
+        done, _ = await asyncio.wait({task}, timeout=timeout)
+        if not done:
+            raise asyncio.TimeoutError("Warmup health probe timed out")
+    except (asyncio.CancelledError, asyncio.TimeoutError):
+        # Finish probe cleanup before releasing the slot or closing the sandbox.
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        raise
+    return task.result()
+
+
 class SandboxPoolAsync:
     """Client-side asyncio sandbox pool aligned with Kotlin SandboxPool."""
 
@@ -708,6 +724,7 @@ class SandboxPoolAsync:
                         readiness_deadline,
                         "warmup readiness",
                         health_span,
+                        probe_timeout=self._config.warmup_ready_timeout,
                     )
             if self._config.warmup_sandbox_preparer is not None:
                 stage = "prepare"
@@ -724,6 +741,7 @@ class SandboxPoolAsync:
                         + self._config.warmup_post_prepare_health_check_timeout.total_seconds(),
                         "post-prepare readiness",
                         health_span,
+                        probe_timeout=self._config.warmup_post_prepare_health_check_timeout,
                     )
             async with self._post_create_semaphore:
                 stage = "renew"
@@ -771,20 +789,31 @@ class SandboxPoolAsync:
         deadline: float,
         stage: str,
         trace_span: object = None,
+        *,
+        probe_timeout: timedelta,
     ) -> None:
+        loop = asyncio.get_running_loop()
+        timeout = probe_timeout.total_seconds()
         last_error: Exception | None = None
         attempt_count = 0
         false_count = 0
         exception_count = 0
         while True:
             try:
-                attempt_count += 1
                 async with self._post_create_semaphore:
-                    healthy = (
-                        await health_check(sandbox)
+                    # The soft stage deadline allows a final check after queueing
+                    # or polling. Bound that check just like any other probe.
+                    attempt_count += 1
+                    probe_deadline = loop.time() + timeout
+                    probe = (
+                        health_check(sandbox)
                         if health_check is not None
-                        else await sandbox.is_healthy()
+                        else sandbox.is_healthy()
                     )
+                    healthy = await _wait_for_health_probe(probe, timeout)
+                    # The event loop itself may have been delayed past the deadline.
+                    if healthy and loop.time() >= probe_deadline:
+                        raise asyncio.TimeoutError("Warmup health probe timed out")
                 if healthy:
                     annotate_health_span(
                         trace_span,  # type: ignore[arg-type]
@@ -808,7 +837,7 @@ class SandboxPoolAsync:
                     raise
                 exception_count += 1
                 last_error = exc
-            remaining = deadline - asyncio.get_running_loop().time()
+            remaining = deadline - loop.time()
             if remaining <= 0:
                 annotate_health_span(
                     trace_span,  # type: ignore[arg-type]

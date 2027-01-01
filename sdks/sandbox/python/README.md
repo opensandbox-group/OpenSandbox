@@ -215,6 +215,7 @@ Notes:
 - `resize(max_idle)` can be called from any node. The call returns after the new idle target is stored in the shared state store; the current primary applies replenish or shrink work during periodic reconcile.
 - Use `resize(0)` and wait for `snapshot().idle_count == 0` to drain a distributed idle buffer. `release_all_idle()` is only a best-effort cleanup pass in distributed mode because another primary may put new idle sandboxes concurrently unless the shared target has already been reduced.
 - `release_all_idle()` preserves the original serial cleanup behavior. Use `release_all_idle_parallel(max_workers=50)` for bounded parallel cleanup. The parallel method requires a positive worker count and returns only after every ID drained from the store has received a best-effort kill attempt.
+- In `SandboxPoolAsync`, each running health check is limited by its stage's timeout (`warmup_ready_timeout` or `warmup_post_prepare_health_check_timeout`). An initial delay, polling interval, or wait for a slot can still leave one final check at the stage deadline. The total stage time can therefore exceed the configured timeout. Custom async checks should cooperate with cancellation.
 - Configure `primary_lock_ttl` greater than `warmup_ready_timeout` plus expected warmup preparer time and buffer.
 - Redis outages are surfaced as pool state store errors. The pool fails closed; it does not bypass shared state.
 
