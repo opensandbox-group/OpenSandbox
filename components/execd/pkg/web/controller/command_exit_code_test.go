@@ -102,7 +102,7 @@ func TestRunCommandThatRemovesItsOutputFiles(t *testing.T) {
 		codeRunner, flag.CommandOutputDir, flag.ApiGracefulShutdownTimeout = previousRunner, previousDir, previousTimeout
 	})
 
-	for _, exitCode := range []int{0, 7} {
+	for exitCode, wantTerminal := range map[int]string{0: `"execution_complete"`, 7: `"error"`} {
 		t.Run(strconv.Itoa(exitCode), func(t *testing.T) {
 			flag.CommandOutputDir = filepath.Join(t.TempDir(), "output")
 			codeRunner = runtime.NewController("", "")
@@ -117,6 +117,7 @@ func TestRunCommandThatRemovesItsOutputFiles(t *testing.T) {
 			NewCodeInterpretingController(ctx).RunCommand()
 
 			var id string
+			var terminal []string
 			events := map[string]string{}
 			for _, event := range commandWireEvents(t, w.Body.String()) {
 				switch string(event["type"]) {
@@ -125,8 +126,9 @@ func TestRunCommandThatRemovesItsOutputFiles(t *testing.T) {
 				case `"stdout"`, `"stderr"`:
 					events[string(event["type"])] = string(event["text"])
 				case `"execution_complete"`:
-					require.Zero(t, exitCode)
+					terminal = append(terminal, string(event["type"]))
 				case `"error"`:
+					terminal = append(terminal, string(event["type"]))
 					var failure execute.ErrorOutput
 					require.NoError(t, json.Unmarshal(event["error"], &failure))
 					require.Equal(t, "CommandExecError", failure.EName)
@@ -134,6 +136,7 @@ func TestRunCommandThatRemovesItsOutputFiles(t *testing.T) {
 				}
 			}
 			require.Equal(t, map[string]string{`"stdout"`: `"out"`, `"stderr"`: `"err"`}, events)
+			require.Equal(t, []string{wantTerminal}, terminal)
 			status, err := codeRunner.GetCommandStatus(id)
 			require.NoError(t, err)
 			require.Equal(t, &exitCode, status.ExitCode)
