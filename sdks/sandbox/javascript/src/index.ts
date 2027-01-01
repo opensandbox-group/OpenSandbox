@@ -192,6 +192,8 @@ export {
   PoolLifecycleState,
   PoolState,
   PooledSandboxCreateReason,
+  PooledSandboxDestroyReason,
+  PooledSandboxKillOutcome,
 } from "./poolTypes.js";
 export type {
   IdleEntry,
@@ -205,6 +207,8 @@ export type {
   PoolStateStore,
   PooledSandboxCreateContext,
   PooledSandboxCreator,
+  PooledSandboxDestroyContext,
+  PooledSandboxDestroyer,
   ReapResult,
   SandboxAcquireOptions,
   SandboxPoolOptions,

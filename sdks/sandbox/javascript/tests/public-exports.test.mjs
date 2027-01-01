@@ -105,11 +105,26 @@ test("public package exports client-side pool APIs", async () => {
   assert.equal(sdk.PoolDestroyState.ACTIVE, "ACTIVE");
   assert.equal(typeof sdk.SandboxPoolManager, "function");
   assert.equal(sdk.PooledSandboxCreateReason.WARMUP, "WARMUP");
+  assert.equal(sdk.PooledSandboxDestroyReason.RECONCILE_EXPIRED, "RECONCILE_EXPIRED");
+  assert.equal(sdk.PooledSandboxDestroyReason.RECONCILE_EXCESS, "RECONCILE_EXCESS");
+  assert.equal(sdk.PooledSandboxDestroyReason.ACQUIRE_STALE, "ACQUIRE_STALE");
+  assert.equal(sdk.PooledSandboxDestroyReason.ACQUIRE_UNHEALTHY, "ACQUIRE_UNHEALTHY");
+  assert.equal(sdk.PooledSandboxDestroyReason.ACQUIRE_ROLLBACK, "ACQUIRE_ROLLBACK");
+  assert.equal(sdk.PooledSandboxDestroyReason.WARMUP_ROLLBACK, "WARMUP_ROLLBACK");
+  assert.equal(sdk.PooledSandboxDestroyReason.RELEASE_ALL_IDLE, "RELEASE_ALL_IDLE");
+  assert.equal(sdk.PooledSandboxDestroyReason.POOL_DESTROY, "POOL_DESTROY");
+  assert.equal(sdk.PooledSandboxKillOutcome.KILLED, "KILLED");
+  assert.equal(sdk.PooledSandboxKillOutcome.NOT_FOUND, "NOT_FOUND");
+  assert.equal(sdk.PooledSandboxKillOutcome.FAILED, "FAILED");
   const exportedNames = exportedDeclarationNames(declarations);
   assert.equal(exportedNames.has("SandboxPoolOptions"), true);
   assert.equal(exportedNames.has("PoolStateStore"), true);
   assert.equal(exportedNames.has("PoolSnapshot"), true);
   assert.equal(exportedNames.has("PoolSandboxPreparer"), true);
+  assert.equal(exportedNames.has("PooledSandboxDestroyContext"), true);
+  assert.equal(exportedNames.has("PooledSandboxDestroyer"), true);
+  assert.equal(exportedNames.has("PooledSandboxDestroyReason"), true);
+  assert.equal(exportedNames.has("PooledSandboxKillOutcome"), true);
 });
 
 test("public package and resolver-auth subpath export ES512 caller auth APIs", async () => {
