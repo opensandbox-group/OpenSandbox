@@ -31,6 +31,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -1739,4 +1740,40 @@ func requireLinuxProcessReaped(t *testing.T, pid int) {
 	fields := strings.Fields(string(data[end+1:]))
 	require.NotEmpty(t, fields, "unexpected /proc stat format: %q", string(data))
 	require.NotEqual(t, "Z", fields[0], "process %d was left as an unreaped zombie", pid)
+}
+
+func TestScanLineFragments_AcrossReads(t *testing.T) {
+	input := "one\r\n\nprogress\r界tail"
+	var got []outputPiece
+	err := scanLineFragments(iotest.OneByteReader(strings.NewReader(input)), func(text string, complete bool) {
+		got = append(got, outputPiece{text, complete})
+	})
+	require.NoError(t, err)
+	require.Equal(t, []outputPiece{
+		{"one\r", true}, {"\n", true}, {"\n", true}, {"progress\r", true}, {"界tail", true},
+	}, got)
+}
+
+func BenchmarkScanLineFragments(b *testing.B) {
+	for _, tc := range []struct {
+		name, input string
+	}{
+		{"lines", strings.Repeat("building package\n", 4096)},
+		{"progress", strings.Repeat("10%\r20%\r\n", 8192)},
+		{"long", strings.Repeat("a", 1<<20)},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.SetBytes(int64(len(tc.input)))
+			b.ReportAllocs()
+			for b.Loop() {
+				total := 0
+				err := scanLineFragments(strings.NewReader(tc.input), func(text string, _ bool) {
+					total += len(text)
+				})
+				if err != nil || total != len(tc.input) {
+					b.Fatalf("read %d bytes, want %d, err %v", total, len(tc.input), err)
+				}
+			}
+		})
+	}
 }
