@@ -1784,6 +1784,7 @@ class TestSandboxE2E:
         start_time = time.time()
         poll_count = 0
         final_status = None
+        last_status = None
 
         logger.info("Polling for status change (timeout: 150s)...")
         while poll_count < 150:
@@ -1792,15 +1793,18 @@ class TestSandboxE2E:
 
             info = await sandbox.get_info()
             current_status = info.status
+            last_status = current_status
             logger.info(f"Poll {poll_count}: Status = {current_status.state}")
 
-            if current_status.state == "Pausing":
+            if current_status.state in {"Running", "Pausing"}:
                 continue
-            else:
-                final_status = current_status
-                break
+            final_status = current_status
+            break
 
-        assert final_status is not None, "Failed to get final status after pause operation"
+        assert final_status is not None, (
+            "Sandbox did not finish pausing within 150s "
+            f"(last={last_status.state if last_status else None})"
+        )
         assert final_status.state == "Paused", (
             f"Sandbox should be in Paused state, got {final_status.state} "
             f"(reason={final_status.reason}, message={final_status.message})"

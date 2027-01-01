@@ -65,13 +65,15 @@ pytestmark = [
 ]
 
 
-def _kubectl(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+def _kubectl(
+    *args: str, check: bool = True, timeout: float = 60.0
+) -> subprocess.CompletedProcess[str]:
     proc = subprocess.run(
         ["kubectl", *args],
         capture_output=True,
         text=True,
         check=False,
-        timeout=60,
+        timeout=timeout,
     )
     if check and proc.returncode != 0:
         raise AssertionError(
@@ -704,6 +706,7 @@ async def test_k8s_postgresql_store_persistence_conflict_and_restart_recovery() 
                 "-n",
                 SERVER_NAMESPACE,
                 "--timeout=180s",
+                timeout=210.0,
             )
             health_url = f"{TEST_PROTOCOL}://{TEST_DOMAIN}/health"
             async with httpx.AsyncClient(timeout=5.0, trust_env=False) as health_client:
