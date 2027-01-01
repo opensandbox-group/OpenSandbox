@@ -26,7 +26,6 @@ on:
 permissions:
   contents: read
   pull-requests: read
-  actions: write
 
 # PR pushes supersede each other. Dispatch runs key on client_payload.pr so a
 # new push to the same fast-sandbox PR cancels the in-flight KVM run (its
@@ -50,6 +49,8 @@ jobs:
     if: github.event_name != 'pull_request' || needs.changes.outputs.relevant == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -78,6 +79,8 @@ jobs:
       github.event.label.name == 'ok-to-test' ) )
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    permissions:
+      contents: read
     env:
       FSB_COMMIT_OVERRIDE: ${{ inputs.fsb_commit || github.event.client_payload.fsb_commit || '' }}
       WORK_DIR: /tmp/fast-sandbox-containerd-e2e
@@ -94,22 +97,29 @@ jobs:
         uses: actions/setup-go@v6
         with:
           go-version: '1.26.11'
+          cache: false
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v7
 
       - name: Set up kubectl
         uses: azure/setup-kubectl@v4
+        with:
+          version: v1.31.4
 
       - name: Set up Helm
         uses: azure/setup-helm@v4
+        with:
+          version: v3.16.4
 
       - name: Install Kind and configure Docker / sysctls
         env:
           KIND_VERSION: v0.27.0
+          KIND_SHA256: a6875aaea358acf0ac07786b1a6755d08fd640f4c79b7a2e46681cc13f49a04b
         run: |
           set -euo pipefail
-          curl -fsSL -o /tmp/kind "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-linux-amd64"
+          curl --retry 3 -fsSL -o /tmp/kind "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-linux-amd64"
+          echo "${KIND_SHA256}  /tmp/kind" | sha256sum -c -
           sudo install -m 0755 /tmp/kind /usr/local/bin/kind
           rm -f /tmp/kind
           sudo sysctl -w fs.inotify.max_user_instances=8192 fs.inotify.max_user_watches=524288
@@ -171,6 +181,8 @@ jobs:
   integration:
     name: Integration Env (self-hosted kvm)
     needs: changes
+    permissions:
+      contents: read
     if: >-
       github.event_name != 'pull_request' ||
       ( needs.changes.outputs.relevant == 'true' &&

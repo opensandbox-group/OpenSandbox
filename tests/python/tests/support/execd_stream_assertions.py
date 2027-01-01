@@ -20,6 +20,7 @@ import asyncio
 import base64
 import json
 import os
+import ssl
 import time
 from urllib.parse import urlsplit
 
@@ -74,14 +75,30 @@ async def _ws_read_frame(reader: asyncio.StreamReader) -> tuple[int, bytes]:
     return opcode, payload
 
 
+def _resolve_wss_ssl_context(
+    ssl_context: ssl.SSLContext | bool | None,
+) -> ssl.SSLContext:
+    if isinstance(ssl_context, ssl.SSLContext):
+        return ssl_context
+    ctx = ssl.create_default_context()
+    if ssl_context is False:
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    return ctx
+
+
 async def pty_websocket_roundtrip_async(
     ws_url: str,
     headers: dict[str, str],
     marker: str,
+    *,
+    ssl_context: ssl.SSLContext | bool | None = None,
 ) -> str:
     parsed = urlsplit(ws_url)
+    is_wss = parsed.scheme == "wss"
     host = parsed.hostname or "127.0.0.1"
-    port = parsed.port or (443 if parsed.scheme == "wss" else 80)
+    port = parsed.port or (443 if is_wss else 80)
+    tls_ctx = _resolve_wss_ssl_context(ssl_context) if is_wss else None
     base_target = parsed.path or "/"
     if parsed.query:
         base_target = f"{base_target}?{parsed.query}"
@@ -94,10 +111,15 @@ async def pty_websocket_roundtrip_async(
             target = f"{target}{sep}takeover=1"
         try:
             reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(host, port),
+                asyncio.open_connection(
+                    host,
+                    port,
+                    ssl=tls_ctx,
+                    server_hostname=host if is_wss else None,
+                ),
                 timeout=20.0,
             )
-        except (TimeoutError, OSError) as exc:
+        except (TimeoutError, OSError, ssl.SSLError) as exc:
             last_err = exc
             if attempt < 3:
                 await asyncio.sleep(1.0)
@@ -122,15 +144,28 @@ async def pty_websocket_roundtrip_async(
             writer.write(("\r\n".join(lines) + "\r\n\r\n").encode())
             await writer.drain()
 
-            status_line = (
-                await asyncio.wait_for(reader.readline(), timeout=20.0)
-            ).decode("latin-1")
+            raw_status = await asyncio.wait_for(reader.readline(), timeout=20.0)
+            if not raw_status:
+                raise EOFError(
+                    "Peer closed connection before WebSocket 101 status line"
+                )
+            status_line = raw_status.decode("latin-1")
+            if any(code in status_line for code in (" 502 ", " 503 ", " 504 ")):
+                raise OSError(
+                    f"Transient gateway error on WebSocket upgrade: {status_line!r}"
+                )
             assert " 101 " in status_line, (
                 f"Expected WebSocket 101 upgrade, got {status_line!r}"
             )
             while True:
-                hdr_line = await asyncio.wait_for(reader.readline(), timeout=20.0)
-                if hdr_line in (b"\r\n", b"\n", b""):
+                hdr_line = await asyncio.wait_for(
+                    reader.readline(), timeout=20.0
+                )
+                if not hdr_line:
+                    raise EOFError(
+                        "Peer closed connection before end of WebSocket upgrade headers"
+                    )
+                if hdr_line in (b"\r\n", b"\n"):
                     break
 
             resize_payload = json.dumps(
@@ -153,21 +188,29 @@ async def pty_websocket_roundtrip_async(
                     await writer.drain()
                     continue
                 if opcode == 0x8:
-                    break
+                    raise EOFError(
+                        f"WebSocket closed before observing PTY marker {marker!r}; "
+                        f"collected={''.join(collected)!r}"
+                    )
                 if opcode == 0x2 and payload:
                     if payload[0] in (0x01, 0x02):
-                        collected.append(payload[1:].decode("utf-8", errors="replace"))
+                        collected.append(
+                            payload[1:].decode("utf-8", errors="replace")
+                        )
                     elif payload[0] == 0x03 and len(payload) >= 9:
-                        collected.append(payload[9:].decode("utf-8", errors="replace"))
+                        collected.append(
+                            payload[9:].decode("utf-8", errors="replace")
+                        )
                     joined = "".join(collected)
                     if marker in joined:
                         writer.write(_ws_mask_frame(0x8, b""))
                         await writer.drain()
                         return joined
-            pytest.fail(
-                f"Did not observe PTY stdout marker {marker!r}; collected={''.join(collected)!r}"
+            raise TimeoutError(
+                f"Did not observe PTY stdout marker {marker!r}; "
+                f"collected={''.join(collected)!r}"
             )
-        except (TimeoutError, OSError) as exc:
+        except (TimeoutError, OSError, EOFError, ssl.SSLError) as exc:
             last_err = exc
             if attempt < 3:
                 await asyncio.sleep(1.0)
@@ -189,7 +232,11 @@ async def assert_pty_session_roundtrip_async(
     marker: str,
     protocol: str = "http",
     verify_unauthenticated_rejected: bool = True,
+    ssl_context: ssl.SSLContext | bool | None = None,
 ) -> None:
+    http_verify: ssl.SSLContext | bool = (
+        True if ssl_context is None else ssl_context
+    )
     if verify_unauthenticated_rejected:
         unauth_headers = {
             k: v
@@ -197,7 +244,9 @@ async def assert_pty_session_roundtrip_async(
             if k.lower()
             not in {"x-execd-access-token", "opensandbox-secure-access"}
         }
-        async with httpx.AsyncClient(timeout=15.0, trust_env=False) as unauth_client:
+        async with httpx.AsyncClient(
+            timeout=15.0, trust_env=False, verify=http_verify
+        ) as unauth_client:
             unauth_resp = await unauth_client.post(
                 endpoint_http_url(execd_ep, "/pty", protocol=protocol),
                 headers=unauth_headers,
@@ -206,7 +255,7 @@ async def assert_pty_session_roundtrip_async(
             assert unauth_resp.status_code in (401, 403), unauth_resp.text
 
     async with httpx.AsyncClient(
-        headers=headers, timeout=20.0, trust_env=False
+        headers=headers, timeout=20.0, trust_env=False, verify=http_verify
     ) as client:
         create_resp = await client.post(
             endpoint_http_url(execd_ep, "/pty", protocol=protocol),
@@ -233,7 +282,12 @@ async def assert_pty_session_roundtrip_async(
                 f"/pty/{session_id}/ws?since=0",
                 protocol=protocol,
             )
-            output = await pty_websocket_roundtrip_async(ws_url, headers, marker)
+            output = await pty_websocket_roundtrip_async(
+                ws_url,
+                headers,
+                marker,
+                ssl_context=ssl_context,
+            )
             assert marker in output
 
             status_after = await client.get(

@@ -269,6 +269,10 @@ class TestFsbIdlePauseE2E:
                 "            self.end_headers()\n"
                 "            self.wfile.write(b'ok')\n"
                 "            return\n"
+                "        if self.path != '/idle-probe':\n"
+                "            self.send_response(404)\n"
+                "            self.end_headers()\n"
+                "            return\n"
                 "        active = (time.monotonic() - STARTED) < HOLD\n"
                 "        skip = self.headers.get('OpenSandbox-Skip-Activity', '')\n"
                 "        with open('/tmp/idle-probe-hits.log', 'a', encoding='utf-8') as f:\n"
@@ -320,6 +324,9 @@ class TestFsbIdlePauseE2E:
             reattached = await Sandbox.connect(
                 sandbox.id, connection_config=connection_config
             )
+            # components/ingress strips OpenSandbox-Skip-Activity before forwarding
+            # upstream (activity_skip_test.go), so genuine sweeper probes record
+            # an empty header value ("True:\n" while busy, "False:\n" when drained).
             hits_log = await reattached.files.read_file("/tmp/idle-probe-hits.log")
             assert "True:\n" in hits_log, (
                 f"Expected sweeper activeProbe busy hit with stripped sentinel, got {hits_log!r}"

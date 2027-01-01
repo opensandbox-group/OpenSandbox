@@ -1142,7 +1142,7 @@ class TestFsbE2E:
         """Firecracker guest kernel ``/v1/isolated/*`` compatibility: verify the
         in-guest ``bwrap`` namespace probe & subreaper hardening report, and
         verify either full isolated-session execution (when ``opensandbox-session-gate``
-        is staged) or fail-closed ``501`` rejection when the gate helper is absent."""
+        is staged) or fail-closed ``503`` rejection when the gate helper is absent."""
         sandbox = await Sandbox.create_from_template(
             FSB_TEMPLATE_ID,
             timeout=timedelta(hours=1),
