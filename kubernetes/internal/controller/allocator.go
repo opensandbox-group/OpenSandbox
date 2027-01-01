@@ -300,6 +300,10 @@ func newAnnoAllocationSyncer(c client.Client, apiReader client.Reader) allocatio
 	return &annoAllocationSyncer{client: c, apiReader: apiReader}
 }
 
+// errNotWritten marks an allocation that the API server did not take. Without it, a failed write
+// can still have been committed.
+var errNotWritten = errors.New("allocation was not written")
+
 func (syncer *annoAllocationSyncer) SetAllocation(ctx context.Context, sandbox *sandboxv1alpha1.BatchSandbox, allocation *sandboxAllocation) error {
 	allocation.PoolRef = sandbox.Spec.PoolRef
 	allocation.Generation = sandbox.Generation
@@ -325,18 +329,18 @@ func (syncer *annoAllocationSyncer) SetAllocation(ctx context.Context, sandbox *
 		// finalizers, unless what this allocation was computed from has changed.
 		live := &sandboxv1alpha1.BatchSandbox{}
 		if getErr := syncer.apiReader.Get(ctx, client.ObjectKeyFromObject(sandbox), live); getErr != nil {
-			return getErr
+			return fmt.Errorf("%w: %w", errNotWritten, getErr)
 		}
 		if sandbox.UID != live.UID {
-			return fmt.Errorf("sandbox %s was replaced by another of the same name", client.ObjectKeyFromObject(sandbox))
+			return fmt.Errorf("%w: sandbox %s was replaced by another of the same name", errNotWritten, client.ObjectKeyFromObject(sandbox))
 		}
 		status := live.Annotations[annoAllocStatusKey] // an empty one was lost, and is what this write repairs
 		if (status != read && status != "") || live.Annotations[annoAllocReleasedKey] != anno[annoAllocReleasedKey] {
-			return fmt.Errorf("allocation of sandbox %s changed since it was read", client.ObjectKeyFromObject(sandbox))
+			return fmt.Errorf("%w: that of sandbox %s changed since it was read", errNotWritten, client.ObjectKeyFromObject(sandbox))
 		}
 		if live.Spec.PoolRef != sandbox.Spec.PoolRef || !ptr.Equal(live.Spec.Replicas, sandbox.Spec.Replicas) ||
 			live.DeletionTimestamp.IsZero() != sandbox.DeletionTimestamp.IsZero() {
-			return fmt.Errorf("sandbox %s needs other Pods since it was read", client.ObjectKeyFromObject(sandbox))
+			return fmt.Errorf("%w: sandbox %s needs other Pods since it was read", errNotWritten, client.ObjectKeyFromObject(sandbox))
 		}
 		sandbox.SetFinalizers(live.GetFinalizers())
 		sandbox.SetResourceVersion(live.GetResourceVersion())
@@ -834,24 +838,25 @@ func (allocator *defaultAllocator) SyncSandboxAllocation(ctx context.Context, sa
 	if err := allocator.syncer.SetAllocation(ctx, sandbox, allocation); err != nil {
 		// The caller can retry with this object, so it must not keep what was not written.
 		before.DeepCopyInto(sandbox)
-		// Rollback in-memory store to the previous state, or to what is live: a write can be
+		// Rollback in-memory store to the previous state and what is live: a write can be
 		// committed although it returned an error.
 		if allocator.apiReader != nil {
 			live := &sandboxv1alpha1.BatchSandbox{}
 			getErr := allocator.apiReader.Get(ctx, client.ObjectKeyFromObject(sandbox), live)
-			if getErr != nil || live.UID != sandbox.UID {
-				// Unknown, so the Pods stay reserved. The next reconcile compares them with the
-				// live sandbox, or recycles them if theirs is gone.
+			if getErr == nil && live.UID == sandbox.UID {
+				allocation, parseErr := parseSandboxAllocation(live)
+				if parseErr == nil {
+					previous, parseErr = activePods(live, sets.List(sets.New(oldState.Pods...).Insert(allocation.Pods...)))
+				}
+				if parseErr != nil {
+					return errors.Join(err, parseErr)
+				}
+				live.DeepCopyInto(sandbox)
+			} else if !errors.Is(err, errNotWritten) && !apierrors.IsConflict(err) && !apierrors.IsInvalid(err) && !apierrors.IsNotFound(err) {
+				// It may be written, so the Pods stay reserved. The next reconcile compares them
+				// with the live sandbox, or recycles them if theirs is gone.
 				return err
 			}
-			allocation, parseErr := parseSandboxAllocation(live)
-			if parseErr == nil && len(allocation.Pods) > 0 {
-				previous, parseErr = activePods(live, allocation.Pods)
-			}
-			if parseErr != nil {
-				return errors.Join(err, parseErr)
-			}
-			live.DeepCopyInto(sandbox)
 		}
 		log.Error(err, "Rollback sandbox allocation", "sandbox", sandbox.Name, "pods", previous)
 		allocator.store.UpdateAllocation(ctx, sandbox.Namespace, poolRef, sandbox.Name, sandbox.UID, previous)

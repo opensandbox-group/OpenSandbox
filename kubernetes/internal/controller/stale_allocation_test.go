@@ -175,6 +175,56 @@ func TestCommittedWriteThatReturnedAnErrorKeepsItsPod(t *testing.T) {
 	require.Equal(t, map[string]string{"pod-0": "sandbox", "pod-1": "sandbox"}, reserved)
 }
 
+// A Pod that the sandbox lost from its alloc-status is still in use when writing it again fails.
+func TestFailedRepairKeepsTheLostPodReserved(t *testing.T) {
+	r, failing, pool, sandbox, pods := staleListFixture(t)
+	live := liveSandbox(t, r, sandbox.Name)
+	live.Spec.Replicas = ptr.To[int32](2)
+	require.NoError(t, r.Update(t.Context(), live))
+	_, err := r.scheduleSandbox(t.Context(), pool, []*sandboxv1alpha1.BatchSandbox{live.DeepCopy()}, pods)
+	require.NoError(t, err)
+	live = liveSandbox(t, r, sandbox.Name)
+	live.Annotations[annoAllocStatusKey] = `{"pods":["pod-0"],"poolRef":"pool"}`
+	require.NoError(t, r.Update(t.Context(), live))
+
+	failing.on = true
+	_, err = r.scheduleSandbox(t.Context(), pool, []*sandboxv1alpha1.BatchSandbox{live.DeepCopy()}, pods)
+	require.Error(t, err)
+	reserved, err := r.Allocator.GetPoolAllocation(t.Context(), pool)
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{"pod-0": "sandbox", "pod-1": "sandbox"}, reserved)
+}
+
+// When the write was rejected, the new Pods are free again even if the sandbox cannot be read.
+// The next reconcile would otherwise write them as if their alloc-status had been lost.
+func TestRejectedWriteDoesNotKeepItsPods(t *testing.T) {
+	pool := &sandboxv1alpha1.Pool{ObjectMeta: metav1.ObjectMeta{Name: "pool", Namespace: "default", UID: "pool-uid"}}
+	r, pods := withPods(t, pool, []string{"pod-0"}, pooled("sandbox", 1))
+	listed := liveSandbox(t, r, "sandbox")
+	live := listed.DeepCopy()
+	live.Spec.Replicas = ptr.To[int32](0)
+	require.NoError(t, r.Update(t.Context(), live))
+	for _, readable := range []int{0, 1} { // reads of the sandbox that work after the conflict
+		reads := 0
+		c := interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*sandboxv1alpha1.BatchSandbox); ok {
+					if reads++; reads > readable {
+						return errors.New("API server unavailable")
+					}
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		})
+		r.Allocator = NewDefaultAllocator(c, c)
+		_, err := r.scheduleSandbox(t.Context(), pool, []*sandboxv1alpha1.BatchSandbox{listed.DeepCopy()}, pods)
+		require.Error(t, err)
+		reserved, err := r.Allocator.GetPoolAllocation(t.Context(), pool)
+		require.NoError(t, err)
+		require.Empty(t, reserved, "%d readable", readable)
+	}
+}
+
 // If the sandbox is gone right after such a write, its Pod is recycled and not idle as it is.
 func TestCommittedWriteOfADeletedSandboxRecyclesItsPod(t *testing.T) {
 	pool := &sandboxv1alpha1.Pool{ObjectMeta: metav1.ObjectMeta{Name: "pool", Namespace: "default", UID: "pool-uid"}}
