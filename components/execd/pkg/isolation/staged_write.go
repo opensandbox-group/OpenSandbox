@@ -431,15 +431,6 @@ func syncDir(fsys stagingFS, dir string) {
 	_ = d.Close()
 }
 
-// writeFileStaged replaces target with data, applying owner.
-func writeFileStaged(target string, data []byte, perm os.FileMode, followLink bool, owner fileOwner) error {
-	_, err := stagedWrite(osStagingFS{}, target, perm, followLink, owner, func(w io.Writer) (int64, error) {
-		n, err := w.Write(data)
-		return int64(n), err
-	})
-	return err
-}
-
 // writeReaderStaged replaces target with the bytes read from r, applying owner.
 func writeReaderStaged(target string, r io.Reader, perm os.FileMode, followLink bool, owner fileOwner) (int64, error) {
 	return stagedWrite(osStagingFS{}, target, perm, followLink, owner, func(w io.Writer) (int64, error) {
