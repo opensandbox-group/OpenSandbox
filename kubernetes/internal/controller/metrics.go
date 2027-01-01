@@ -23,6 +23,7 @@ import (
 
 	sandboxv1alpha1 "github.com/alibaba/OpenSandbox/sandbox-k8s/apis/sandbox/v1alpha1"
 	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/telemetry"
+	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/utils"
 )
 
 // Allocator-path metrics; see docs/telemetry.md for the signal specification.
@@ -64,7 +65,7 @@ func recordAllocatorScheduleDuration(ctx context.Context, pool *sandboxv1alpha1.
 func recordAllocatorPersistAllocStateDuration(ctx context.Context, sandbox *sandboxv1alpha1.BatchSandbox, duration time.Duration, err error) {
 	allocatorPersistAllocStateDurationHistogram.Record(ctx, duration.Seconds(), metric.WithAttributes(
 		attribute.String("namespace", sandbox.Namespace),
-		attribute.String("pool_name", sandbox.Spec.PoolRef),
+		attribute.String("pool_name", utils.EffectivePoolRef(sandbox)),
 		attribute.Bool(allocatorSuccessAttribute, err == nil),
 	))
 }
@@ -80,7 +81,7 @@ func recordAllocatorSyncAllocResultDuration(ctx context.Context, pool *sandboxv1
 func recordAllocatorSyncSingleAllocResultDuration(ctx context.Context, sandbox *sandboxv1alpha1.BatchSandbox, duration time.Duration, err error) {
 	allocatorSyncSingleAllocResultHistogram.Record(ctx, duration.Seconds(), metric.WithAttributes(
 		attribute.String("namespace", sandbox.Namespace),
-		attribute.String("pool_name", sandbox.Spec.PoolRef),
+		attribute.String("pool_name", utils.EffectivePoolRef(sandbox)),
 		attribute.Bool(allocatorSuccessAttribute, err == nil),
 	))
 }

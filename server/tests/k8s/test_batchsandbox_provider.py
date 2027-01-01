@@ -4046,7 +4046,55 @@ spec:
             "status": {"allocated": 1},
         }
         assert provider.get_allocation(workload).pool_ref == "pool-a"
+        mock_k8s_client.get_custom_object.assert_not_called()
+        mock_k8s_client.read_pod.assert_not_called()
         assert provider.get_allocated_pod_names(workload) == ["pod-1"]
+
+    @pytest.mark.parametrize("requested", ["pool-b", "*"])
+    def test_pool_edit_requires_current_source_ownership(self, mock_k8s_client, requested):
+        provider = BatchSandboxProvider(mock_k8s_client)
+        annotations = {
+            "sandbox.opensandbox.io/alloc-status": (
+                '{"pods":["pod-1","pod-2"],"poolRef":"pool-a","generation":1}'
+            )
+        }
+        workload = {
+            "metadata": {
+                "namespace": "test-ns",
+                "generation": 2,
+                "annotations": annotations,
+                "finalizers": ["pool.sandbox.opensandbox.io/pool-allocation"],
+            },
+            "spec": {"poolRef": requested},
+            "status": {"allocated": 2, "observedGeneration": 1},
+        }
+        assert provider.get_allocation(workload) is None
+        workload["status"]["observedGeneration"] = 2
+        annotations["sandbox.opensandbox.io/alloc-release"] = '{"pods":["pod-1"]}'
+        assert provider.get_allocation(workload) is None
+        mock_k8s_client.get_custom_object.assert_not_called()
+        del annotations["sandbox.opensandbox.io/alloc-release"]
+
+        owner = SimpleNamespace(
+            controller=True, api_version="sandbox.opensandbox.io/v1alpha1",
+            kind="Pool", name="pool-a", uid="uid-a",
+        )
+        pod = SimpleNamespace(
+            metadata=SimpleNamespace(owner_references=[owner], deletion_timestamp=None)
+        )
+        mock_k8s_client.get_custom_object.return_value = {"metadata": {"uid": "uid-a"}}
+        mock_k8s_client.read_pod.return_value = pod
+        allocation = provider.get_allocation(workload)
+        assert allocation is not None and allocation.pool_ref == "pool-a"
+        mock_k8s_client.read_pod.assert_called_with("test-ns", "pod-2")
+
+        mock_k8s_client.read_pod.side_effect = [pod, None]
+        assert provider.get_allocation(workload) is None
+        mock_k8s_client.read_pod.side_effect = None
+        mock_k8s_client.get_custom_object.return_value = {"metadata": {"uid": "recreated"}}
+        assert provider.get_allocation(workload) is None
+        mock_k8s_client.get_custom_object.side_effect = ApiException(status=403)
+        assert provider.get_allocation(workload) is None
 
     def test_validate_create_request_rejects_secure_access_with_pool_ref(
         self, mock_k8s_client

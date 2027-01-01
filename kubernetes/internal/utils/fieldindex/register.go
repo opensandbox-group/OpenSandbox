@@ -23,6 +23,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	sandboxv1alpha1 "github.com/alibaba/OpenSandbox/sandbox-k8s/apis/sandbox/v1alpha1"
+	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/utils"
 )
 
 const (
@@ -50,7 +51,7 @@ var OwnerIndexFunc = func(obj client.Object) []string {
 var PoolRefIndexFunc = func(obj client.Object) []string {
 	batchSandbox, ok := obj.(*sandboxv1alpha1.BatchSandbox)
 	if ok {
-		return []string{batchSandbox.Spec.PoolRef}
+		return []string{utils.EffectivePoolRef(batchSandbox)}
 	}
 	return nil
 }

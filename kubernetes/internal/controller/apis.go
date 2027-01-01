@@ -19,11 +19,12 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/utils"
 	pkgutils "github.com/alibaba/OpenSandbox/sandbox-k8s/pkg/utils"
 )
 
 const (
-	annoAllocStatusKey           = "sandbox.opensandbox.io/alloc-status"
+	annoAllocStatusKey           = utils.AnnotationAllocationStatus
 	annoAllocReleaseKey          = "sandbox.opensandbox.io/alloc-release"
 	annoAllocReleasedKey         = "sandbox.opensandbox.io/alloc-released"
 	labelBatchSandboxPodIndexKey = "batch-sandbox.sandbox.opensandbox.io/pod-index"
@@ -37,11 +38,7 @@ const (
 // annotationSandboxEndpoints Use the exported constant from pkg/utils
 var annotationSandboxEndpoints = pkgutils.AnnotationEndpoints
 
-type sandboxAllocation struct {
-	Pods       []string `json:"pods"`
-	PoolRef    string   `json:"poolRef"`
-	Generation int64    `json:"generation"`
-}
+type sandboxAllocation = utils.SandboxAllocation
 
 type allocationRelease struct {
 	Pods []string `json:"pods"`
@@ -56,13 +53,7 @@ type poolAllocation struct {
 }
 
 func parseSandboxAllocation(obj metav1.Object) (sandboxAllocation, error) {
-	ret := sandboxAllocation{}
-	if raw := obj.GetAnnotations()[annoAllocStatusKey]; raw != "" {
-		if err := json.Unmarshal([]byte(raw), &ret); err != nil {
-			return ret, err
-		}
-	}
-	return ret, nil
+	return utils.ParseSandboxAllocation(obj)
 }
 
 func parseSandboxReleased(obj metav1.Object) (allocationRelease, error) {

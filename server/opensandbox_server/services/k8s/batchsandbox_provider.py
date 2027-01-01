@@ -66,6 +66,7 @@ from opensandbox_server.services.k8s.client import (
     OPENSANDBOX_API_GROUP,
     OPENSANDBOX_API_VERSION,
     POOL_AUTO_ASSIGN_REF,
+    POOL_KIND,
     POOL_PLURAL,
 )
 from opensandbox_server.services.egress_signing import (
@@ -440,7 +441,41 @@ class BatchSandboxProvider(WorkloadProvider):
         return pool
 
     def get_allocation(self, workload: Any) -> Optional[AllocationSummary]:
-        return extract_confirmed_pool_allocation_from_workload(workload)
+        return extract_confirmed_pool_allocation_from_workload(
+            workload, verify_source=self._source_pool_owns_pods
+        )
+
+    def _source_pool_owns_pods(self, namespace: str, name: str, pods: list[str]) -> bool:
+        try:
+            pool = self.k8s_client.get_custom_object(
+                group=OPENSANDBOX_API_GROUP,
+                version=OPENSANDBOX_API_VERSION,
+                namespace=namespace,
+                plural=POOL_PLURAL,
+                name=name,
+                use_cache=False,
+            )
+            metadata = (pool or {}).get("metadata") or {}
+            uid = metadata.get("uid")
+            if not uid or metadata.get("deletionTimestamp"):
+                return False
+            for pod_name in pods:
+                pod = self.k8s_client.read_pod(namespace, pod_name)
+                if pod is None or pod.metadata.deletion_timestamp:
+                    return False
+                if not any(
+                    ref.controller
+                    and ref.api_version == f"{OPENSANDBOX_API_GROUP}/{OPENSANDBOX_API_VERSION}"
+                    and ref.kind == POOL_KIND
+                    and ref.name == name
+                    and ref.uid == uid
+                    for ref in pod.metadata.owner_references or []
+                ):
+                    return False
+            return True
+        except (ApiException, HTTPError):
+            logger.debug("Could not verify source Pool ownership", exc_info=True)
+            return False
 
     def get_allocated_pod_names(self, workload: Any) -> List[str]:
         return allocated_pod_names(workload)
