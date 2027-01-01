@@ -109,6 +109,9 @@ func staleListFixture(t *testing.T) (*PoolReconciler, *failingPatches, *sandboxv
 	failing := &failingPatches{}
 	c := fake.NewClientBuilder().WithScheme(testscheme).WithObjects(objects...).WithInterceptorFuncs(interceptor.Funcs{
 		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if failing.afterCommit {
+				return errors.Join(c.Patch(ctx, obj, patch, opts...), errors.New("timed out"))
+			}
 			if failing.on {
 				return errors.New("API server unavailable")
 			}
@@ -121,7 +124,7 @@ func staleListFixture(t *testing.T) (*PoolReconciler, *failingPatches, *sandboxv
 	return r, failing, pool, sandbox, pods
 }
 
-type failingPatches struct{ on bool }
+type failingPatches struct{ on, afterCommit bool }
 
 // An alloc-status that was really lost is written again instead of leaving the sandbox without its Pod.
 func TestLostAllocStatusIsRestoredFromTheStore(t *testing.T) {
@@ -153,6 +156,21 @@ func TestFailedWriteFromAStaleListKeepsTheReservation(t *testing.T) {
 	reserved, err := r.Allocator.GetPoolAllocation(t.Context(), pool)
 	require.NoError(t, err)
 	require.Equal(t, map[string]string{"pod-0": "sandbox"}, reserved)
+}
+
+// A write can be committed although it returned an error. Its Pod is in use then.
+func TestCommittedWriteThatReturnedAnErrorKeepsItsPod(t *testing.T) {
+	r, failing, pool, sandbox, pods := staleListFixture(t)
+	grown := liveSandbox(t, r, sandbox.Name)
+	grown.Spec.Replicas = ptr.To[int32](2)
+	require.NoError(t, r.Update(t.Context(), grown))
+
+	failing.afterCommit = true
+	_, err := r.scheduleSandbox(t.Context(), pool, []*sandboxv1alpha1.BatchSandbox{grown.DeepCopy()}, pods)
+	require.Error(t, err)
+	reserved, err := r.Allocator.GetPoolAllocation(t.Context(), pool)
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{"pod-0": "sandbox", "pod-1": "sandbox"}, reserved)
 }
 
 // A terminating sandbox hands back what it has; it must not be given its Pods again.

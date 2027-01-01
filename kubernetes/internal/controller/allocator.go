@@ -330,7 +330,8 @@ func (syncer *annoAllocationSyncer) SetAllocation(ctx context.Context, sandbox *
 		if sandbox.UID != live.UID {
 			return fmt.Errorf("sandbox %s was replaced by another of the same name", client.ObjectKeyFromObject(sandbox))
 		}
-		if live.Annotations[annoAllocStatusKey] != read || live.Annotations[annoAllocReleasedKey] != anno[annoAllocReleasedKey] {
+		status := live.Annotations[annoAllocStatusKey] // an empty one was lost, and is what this write repairs
+		if (status != read && status != "") || live.Annotations[annoAllocReleasedKey] != anno[annoAllocReleasedKey] {
 			return fmt.Errorf("allocation of sandbox %s changed since it was read", client.ObjectKeyFromObject(sandbox))
 		}
 		if live.Spec.PoolRef != sandbox.Spec.PoolRef || !ptr.Equal(live.Spec.Replicas, sandbox.Spec.Replicas) ||
@@ -815,28 +816,56 @@ func (allocator *defaultAllocator) SyncSandboxAllocation(ctx context.Context, sa
 
 	// alloc-status also lists Pods that were handed back, which can belong to another sandbox
 	// by now. Only the others are reservations.
-	released := allocationReleased{}
-	if raw := sandbox.Annotations[annoAllocReleasedKey]; raw != "" {
-		if err := json.Unmarshal([]byte(raw), &released); err != nil {
-			return fmt.Errorf("failed to read released pods of sandbox: %w", err)
-		}
+	reserve, err := activePods(sandbox, pods)
+	if err != nil {
+		return err
 	}
-	active := func(pods []string) []string {
-		return slices.DeleteFunc(slices.Clone(pods), func(podName string) bool { return slices.Contains(released.Pods, podName) })
+	previous, err := activePods(sandbox, oldState.Pods)
+	if err != nil {
+		return err
 	}
 
 	// Phase 1: update in-memory store optimistically.
-	allocator.store.UpdateAllocation(ctx, sandbox.Namespace, poolRef, sandbox.Name, sandbox.UID, active(pods))
+	allocator.store.UpdateAllocation(ctx, sandbox.Namespace, poolRef, sandbox.Name, sandbox.UID, reserve)
 
 	// Phase 2: persist to sandbox annotation.
 	allocation := &sandboxAllocation{Pods: pods}
 	if err := allocator.syncer.SetAllocation(ctx, sandbox, allocation); err != nil {
-		// Rollback in-memory store to the previous state.
-		log.Error(err, "Rollback sandbox allocation", "sandbox", sandbox.Name, "pods", oldState.Pods)
-		allocator.store.UpdateAllocation(ctx, sandbox.Namespace, poolRef, sandbox.Name, sandbox.UID, active(oldState.Pods))
+		// Rollback in-memory store to the previous state, or to what is live: a write can be
+		// committed although it returned an error.
+		if allocator.apiReader != nil {
+			live := &sandboxv1alpha1.BatchSandbox{}
+			getErr := allocator.apiReader.Get(ctx, client.ObjectKeyFromObject(sandbox), live)
+			if client.IgnoreNotFound(getErr) != nil {
+				// Unknown. Keep the Pods reserved; the next reconcile compares them with the live object.
+				return err
+			}
+			if getErr == nil && live.UID == sandbox.UID {
+				allocation, parseErr := parseSandboxAllocation(live)
+				if parseErr == nil && len(allocation.Pods) > 0 {
+					previous, parseErr = activePods(live, allocation.Pods)
+				}
+				if parseErr != nil {
+					return errors.Join(err, parseErr)
+				}
+			}
+		}
+		log.Error(err, "Rollback sandbox allocation", "sandbox", sandbox.Name, "pods", previous)
+		allocator.store.UpdateAllocation(ctx, sandbox.Namespace, poolRef, sandbox.Name, sandbox.UID, previous)
 		return err
 	}
 	return nil
+}
+
+// activePods leaves out the Pods that the sandbox has handed back.
+func activePods(sandbox *sandboxv1alpha1.BatchSandbox, pods []string) ([]string, error) {
+	released := allocationReleased{}
+	if raw := sandbox.Annotations[annoAllocReleasedKey]; raw != "" {
+		if err := json.Unmarshal([]byte(raw), &released); err != nil {
+			return nil, fmt.Errorf("failed to read released pods of sandbox: %w", err)
+		}
+	}
+	return slices.DeleteFunc(slices.Clone(pods), func(podName string) bool { return slices.Contains(released.Pods, podName) }), nil
 }
 
 // SyncSandboxReleased persists the released state to the sandbox annotation and then releases from the in-memory store.
