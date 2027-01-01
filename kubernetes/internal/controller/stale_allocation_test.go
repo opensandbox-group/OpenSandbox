@@ -173,6 +173,30 @@ func TestCommittedWriteThatReturnedAnErrorKeepsItsPod(t *testing.T) {
 	require.Equal(t, map[string]string{"pod-0": "sandbox", "pod-1": "sandbox"}, reserved)
 }
 
+// If the sandbox is gone right after such a write, its Pod is recycled and not idle as it is.
+func TestCommittedWriteOfADeletedSandboxRecyclesItsPod(t *testing.T) {
+	pool := &sandboxv1alpha1.Pool{ObjectMeta: metav1.ObjectMeta{Name: "pool", Namespace: "default", UID: "pool-uid"}}
+	r, pods := withPods(t, pool, []string{"pod-0"}, pooled("sandbox", 1))
+	listed := liveSandbox(t, r, "sandbox")
+	c := interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			require.NoError(t, c.Patch(ctx, obj, patch, opts...))
+			live := liveSandbox(t, r, "sandbox")
+			live.Finalizers = nil
+			require.NoError(t, c.Update(ctx, live))
+			require.NoError(t, c.Delete(ctx, live))
+			return errors.New("timed out")
+		},
+	})
+	r.Allocator = NewDefaultAllocator(c, c)
+	_, err := r.scheduleSandbox(t.Context(), pool, []*sandboxv1alpha1.BatchSandbox{listed}, pods)
+	require.Error(t, err)
+
+	result, err := r.scheduleSandbox(t.Context(), pool, nil, pods)
+	require.NoError(t, err)
+	require.Equal(t, []string{"pod-0"}, result.ToDelete)
+}
+
 // A terminating sandbox hands back what it has; it must not be given its Pods again.
 func TestTerminatingSandboxIsNotGivenUnseenPods(t *testing.T) {
 	r, _, pool, sandbox, pods := staleListFixture(t)

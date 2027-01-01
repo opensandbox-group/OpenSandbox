@@ -836,18 +836,17 @@ func (allocator *defaultAllocator) SyncSandboxAllocation(ctx context.Context, sa
 		if allocator.apiReader != nil {
 			live := &sandboxv1alpha1.BatchSandbox{}
 			getErr := allocator.apiReader.Get(ctx, client.ObjectKeyFromObject(sandbox), live)
-			if client.IgnoreNotFound(getErr) != nil {
-				// Unknown. Keep the Pods reserved; the next reconcile compares them with the live object.
+			if getErr != nil || live.UID != sandbox.UID {
+				// Unknown, so the Pods stay reserved. The next reconcile compares them with the
+				// live sandbox, or recycles them if theirs is gone.
 				return err
 			}
-			if getErr == nil && live.UID == sandbox.UID {
-				allocation, parseErr := parseSandboxAllocation(live)
-				if parseErr == nil && len(allocation.Pods) > 0 {
-					previous, parseErr = activePods(live, allocation.Pods)
-				}
-				if parseErr != nil {
-					return errors.Join(err, parseErr)
-				}
+			allocation, parseErr := parseSandboxAllocation(live)
+			if parseErr == nil && len(allocation.Pods) > 0 {
+				previous, parseErr = activePods(live, allocation.Pods)
+			}
+			if parseErr != nil {
+				return errors.Join(err, parseErr)
 			}
 		}
 		log.Error(err, "Rollback sandbox allocation", "sandbox", sandbox.Name, "pods", previous)
