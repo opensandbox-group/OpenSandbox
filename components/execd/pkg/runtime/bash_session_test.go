@@ -1683,6 +1683,8 @@ func TestScanLineFragments_DoesNotSplitRune(t *testing.T) {
 	fragments := collectLineFragments(t, long)
 	require.Len(t, fragments, 2)
 	require.Len(t, fragments[0].text, maxScanLineBytes-1)
+	require.False(t, fragments[0].complete)
+	require.True(t, fragments[1].complete)
 	require.Equal(t, long, fragments[0].text+fragments[1].text)
 }
 
