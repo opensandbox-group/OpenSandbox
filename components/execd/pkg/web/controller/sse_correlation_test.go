@@ -262,8 +262,12 @@ func TestSSEConcurrentRuntimeCompatibility(t *testing.T) {
 }
 
 func TestSSESummaryOnlyWhenLogged(t *testing.T) {
-	ctx, _ := newTestContext(http.MethodPost, "/command", nil)
-	controller := newBasicController(ctx)
+	path, child := captureSSECorrelationLog(t, 6)
+	if !child {
+		return
+	}
+	ctx, _ := newTestContext(http.MethodGet, "/files/watch", nil)
+	controller := NewFilesystemController(ctx)
 	calls := 0
 	summary := func() string {
 		calls++
@@ -277,4 +281,11 @@ func TestSSESummaryOnlyWhenLogged(t *testing.T) {
 	ctx.Writer = &correlationFailureWriter{ResponseWriter: ctx.Writer, short: true}
 	controller.writeSingleEvent("short", nil, false, summary)
 	require.Equal(t, 2, calls)
+	controller.writeWatchEvent(model.FilesystemWatchEvent{Type: "create", Path: "/work/file"})
+
+	records := correlationLogRecords(t, path)
+	require.Len(t, records, 3)
+	require.Equal(t, "sse: verbose write event summary", records[0]["msg"])
+	require.Equal(t, "sse: short write event summary: short write", records[1]["msg"])
+	require.Equal(t, "sse: Watch write create /work/file: short write", records[2]["msg"])
 }

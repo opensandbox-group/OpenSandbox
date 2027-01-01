@@ -287,6 +287,8 @@ func (c *CodeInterpretingController) writeExecutionComplete(executionTime time.D
 	c.writeSingleEvent("OnExecuteComplete", event.ToJSON(), true, event.Summary)
 }
 
+// writeSingleEvent calls summary under the chunkWriter lock when logging.
+// Supply a non-nil, cheap formatter that never writes to this stream.
 func (c *basicController) writeSingleEvent(handler string, data []byte, verbose bool, summary func() string) {
 	if c == nil || c.ctx == nil || c.ctx.Writer == nil {
 		return
