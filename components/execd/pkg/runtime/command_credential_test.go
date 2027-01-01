@@ -20,6 +20,8 @@ package runtime
 import (
 	"errors"
 	"os"
+	"os/user"
+	"strconv"
 	"syscall"
 	"testing"
 
@@ -48,27 +50,68 @@ func TestBuildCredential_SameIdentityReturnsNil(t *testing.T) {
 	cred, err = buildCredential(nil, &gid)
 	require.NoError(t, err)
 	assert.Nil(t, cred, "explicit current gid must not produce a credential")
+}
 
-	// uid-only: the switch is skipped only when the user entry resolves to
-	// the daemon's own groups; otherwise the credential machinery still runs
-	// (the request asks for that user's primary GID and supplemental groups).
-	cred, err = buildCredential(&uid, nil)
+func TestBuildCredential_CurrentUID(t *testing.T) {
+	uid := uint32(os.Getuid())
+	cred, err := buildCredential(&uid, nil)
 	require.NoError(t, err)
-	if sameProcessGroups(uid) {
+
+	// Distinguish inherited group differences from a missing account database.
+	account, lookupErr := user.LookupId(strconv.FormatUint(uint64(uid), 10))
+	if lookupErr == nil {
+		_, lookupErr = account.GroupIds()
+	}
+	if lookupErr == nil && sameProcessGroups(uid) {
 		assert.Nil(t, cred, "uid-only current identity with matching groups must not produce a credential")
-	} else {
-		require.NotNil(t, cred)
-		assert.Equal(t, uid, cred.Uid)
+		return
+	}
+	require.NotNil(t, cred)
+	require.Equal(t, uid, cred.Uid)
+	if lookupErr != nil {
+		t.Skipf("cannot check current account groups: %v", lookupErr)
 	}
 }
 
-func TestSameProcessGroupsCurrentUID(t *testing.T) {
-	// The daemon's own uid must resolve to its own primary GID in any sane
-	// environment (root container: root/0/0; dev laptop: the logged-in user).
-	assert.True(t, sameProcessGroups(uint32(os.Getuid())))
-
-	// An unknown uid never matches.
-	assert.False(t, sameProcessGroups(4294967294))
+func TestSameProcessGroups(t *testing.T) {
+	gid := uint32(os.Getgid())
+	primary := strconv.FormatUint(uint64(gid), 10)
+	for _, tc := range []struct {
+		name       string
+		primary    string
+		account    []string
+		process    []int
+		lookupErr  error
+		accountErr error
+		processErr error
+		want       bool
+	}{
+		{name: "unknown uid", primary: primary, lookupErr: user.UnknownUserIdError(1000)},
+		{name: "lookup failed", primary: primary, lookupErr: os.ErrPermission},
+		{name: "different primary group", primary: strconv.FormatUint(uint64(gid^1), 10)},
+		{name: "account groups unavailable", primary: primary, accountErr: os.ErrPermission},
+		{name: "process groups unavailable", primary: primary, processErr: syscall.EIO},
+		{name: "no supplementary groups", primary: primary, want: true},
+		{name: "same groups in different order", primary: primary, account: []string{"10", "20"}, process: []int{20, 10}, want: true},
+		{name: "extra process group", primary: primary, account: []string{"10"}, process: []int{10, 20}},
+		{name: "missing process group", primary: primary, account: []string{"10", "20"}, process: []int{10}},
+		{name: "same count different groups", primary: primary, account: []string{"10", "20"}, process: []int{10, 30}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := sameProcessGroupsWith(1000,
+				func(id string) (*user.User, error) {
+					require.Equal(t, "1000", id)
+					if tc.lookupErr != nil {
+						return nil, tc.lookupErr
+					}
+					return &user.User{Gid: tc.primary}, nil
+				},
+				func(*user.User) ([]string, error) { return tc.account, tc.accountErr },
+				func() ([]int, error) { return tc.process, tc.processErr },
+			)
+			assert.Equal(t, tc.want, got)
+		})
+	}
 }
 
 func TestBuildCredential_IdentitySwitchBuildsCredential(t *testing.T) {

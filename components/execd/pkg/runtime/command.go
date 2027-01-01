@@ -176,7 +176,16 @@ func credentialStartHint(err error, cred *syscall.Credential) error {
 // the primary GID and supplemental groups the daemon already runs with, i.e.
 // whether building a credential for that uid would be a no-op group-wise.
 func sameProcessGroups(uid uint32) bool {
-	u, err := user.LookupId(strconv.FormatUint(uint64(uid), 10))
+	return sameProcessGroupsWith(uid, user.LookupId, (*user.User).GroupIds, syscall.Getgroups)
+}
+
+func sameProcessGroupsWith(
+	uid uint32,
+	lookupUser func(string) (*user.User, error),
+	accountGroups func(*user.User) ([]string, error),
+	getProcessGroups func() ([]int, error),
+) bool {
+	u, err := lookupUser(strconv.FormatUint(uint64(uid), 10))
 	if err != nil {
 		return false
 	}
@@ -184,11 +193,11 @@ func sameProcessGroups(uid uint32) bool {
 	if err != nil || uint32(primaryGid) != uint32(os.Getgid()) {
 		return false
 	}
-	entryGroups, err := u.GroupIds()
+	entryGroups, err := accountGroups(u)
 	if err != nil {
 		return false
 	}
-	processGroups, err := syscall.Getgroups()
+	processGroups, err := getProcessGroups()
 	if err != nil || len(entryGroups) != len(processGroups) {
 		return false
 	}
