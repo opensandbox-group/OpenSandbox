@@ -33,7 +33,7 @@ func TestCommandRunsWithFIFOAtEnvFilePath(t *testing.T) {
 		writer bool
 	}{
 		{"no_writer", false},
-		{"silent_writer", true},
+		{"writer", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fifo := filepath.Join(t.TempDir(), "env")
@@ -44,10 +44,14 @@ func TestCommandRunsWithFIFOAtEnvFilePath(t *testing.T) {
 				w, err := os.OpenFile(fifo, os.O_RDWR, 0)
 				require.NoError(t, err)
 				defer w.Close()
+				_, err = w.WriteString("FOO=1\n") // fits in the pipe buffer
+				require.NoError(t, err)
+				// The close ends a read of the FIFO, so FOO=1 would show up below.
+				defer time.AfterFunc(time.Second, func() { w.Close() }).Stop()
 			}
 
 			var output string
-			req := &ExecuteCodeRequest{Language: Command, Code: "echo ok", Timeout: 5 * time.Second}
+			req := &ExecuteCodeRequest{Language: Command, Code: "echo [$FOO]", Timeout: 5 * time.Second}
 			req.SetDefaultHooks()
 			req.Hooks.OnExecuteStdout = func(s string) { output += s }
 			done := make(chan error, 1)
@@ -55,7 +59,7 @@ func TestCommandRunsWithFIFOAtEnvFilePath(t *testing.T) {
 			select {
 			case err := <-done:
 				require.NoError(t, err)
-				require.Equal(t, "ok", strings.TrimSpace(output))
+				require.Equal(t, "[]", strings.TrimSpace(output))
 			case <-time.After(10 * time.Second):
 				t.Fatal("command blocked on the env file")
 			}

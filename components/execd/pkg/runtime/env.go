@@ -15,7 +15,6 @@
 package runtime
 
 import (
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -51,7 +50,9 @@ func loadExtraEnvFromFile() map[string]string {
 
 // readEnvFile reads the env file, which sandbox code can replace. Every
 // command, session and PTY start reads it, so O_NONBLOCK keeps a FIFO in its
-// place from blocking the open, and only a regular file is read.
+// place from blocking the open, and only a regular file is read. Unlike
+// openRuntimeFileNoFollow, it follows symlinks on purpose: a symlinked env file
+// must keep working.
 func readEnvFile(path string) ([]byte, error) {
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
@@ -63,7 +64,7 @@ func readEnvFile(path string) ([]byte, error) {
 		return nil, err
 	}
 	if !info.Mode().IsRegular() {
-		return nil, errors.New("not a regular file")
+		return nil, fmt.Errorf("not a regular file (mode %s)", info.Mode())
 	}
 	return io.ReadAll(f)
 }
