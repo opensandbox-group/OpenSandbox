@@ -1092,3 +1092,82 @@ func TestPTYWS_ViewerExitSurvivesShellRestart(t *testing.T) {
 		require.Equal(t, 3, *frame.ExitCode)
 	}
 }
+
+func replayPair(tb testing.TB) (*websocket.Conn, *websocket.Conn) {
+	tb.Helper()
+	accepted := make(chan *websocket.Conn, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := wsUpgrader.Upgrade(w, r, nil)
+		if err == nil {
+			accepted <- conn
+		}
+	}))
+	defer srv.Close()
+	client, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+	require.NoError(tb, err)
+	server := <-accepted
+	tb.Cleanup(func() {
+		_ = client.Close()
+		_ = server.Close()
+	})
+	return server, client
+}
+
+func TestReplayMessageBoundaries(t *testing.T) {
+	server, client := replayPair(t)
+	const offset = int64(1<<33 + 17)
+	payload := strings.Repeat("界\x00", 256<<10)
+	done := make(chan error, 1)
+	go func() {
+		err := writeReplayFrame(server, []byte(payload), offset)
+		if err == nil {
+			err = writeReplayFrame(server, []byte("next"), offset+int64(len(payload)))
+		}
+		done <- err
+	}()
+	wantOffset := offset
+	for _, want := range []string{payload, "next"} {
+		frame, err := ptyReadFrame(client, 5*time.Second)
+		require.NoError(t, err)
+		require.Equal(t, "replay", frame.Type)
+		require.Equal(t, wantOffset, frame.Offset)
+		require.Equal(t, want, frame.Data)
+		wantOffset += int64(len(want))
+	}
+	require.NoError(t, <-done)
+}
+
+func BenchmarkPTYReplay(b *testing.B) {
+	for _, size := range []int{64, 32 << 10, 1 << 20} {
+		b.Run(fmt.Sprintf("%dB", size), func(b *testing.B) {
+			server, client := replayPair(b)
+			data := make([]byte, size)
+			b.SetBytes(int64(size))
+			b.ReportAllocs()
+			done := make(chan error, 1)
+			go func() {
+				for {
+					kind, reader, err := client.NextReader()
+					if err != nil {
+						done <- err
+						return
+					}
+					n, err := io.Copy(io.Discard, reader)
+					if err != nil || kind != websocket.BinaryMessage || n != int64(size+9) {
+						done <- fmt.Errorf("read type %d, %d bytes: %v", kind, n, err)
+						return
+					}
+					done <- nil
+				}
+			}()
+			for b.Loop() {
+				if err := writeReplayFrame(server, data, 123); err != nil {
+					b.Fatal(err)
+				}
+				if err := <-done; err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
