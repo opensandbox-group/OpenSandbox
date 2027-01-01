@@ -118,7 +118,13 @@ class PoolDestroyStrategy(Enum):
 
 @dataclass(frozen=True)
 class PoolDestroyOptions:
-    """Options for destroying a pool namespace."""
+    """Options for destroying a pool namespace.
+
+    ``drain_timeout`` bounds the wait for the entire idle drain, including
+    store reads and sandbox deletion. Zero disables the deadline. On timeout,
+    the pool stays DESTROYING for retry. A blocking synchronous operation
+    may finish in the background, including cleanup of an already claimed ID.
+    """
 
     strategy: PoolDestroyStrategy = PoolDestroyStrategy.FORCE
     tombstone_ttl: timedelta | None = timedelta(days=7)
