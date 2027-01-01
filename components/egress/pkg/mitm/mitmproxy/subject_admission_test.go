@@ -84,7 +84,7 @@ func TestSubjectAdmissionHTTP1OnlyAndDisabledExactArgs(t *testing.T) {
 	require.NoError(t, err)
 	expected := []string{"--mode", "transparent@127.0.0.1:18080", "--listen-port", "18080", "--set", "flow_detail=0", "-s", systemScriptPath, "-s", SubjectRevisionScriptPath}
 	require.Equal(t, expected, buildMitmdumpArgs(off))
-	expectedEnv := []string{"PATH=/bin", "KEEP=value", "HOME=/home",
+	expectedEnv := []string{"PATH=/bin", "KEEP=value", "HOME=/home", "PYTHONUNBUFFERED=1",
 		subjectRevisionEnvPrefix + "MODE=subject-v2", subjectRevisionEnvPrefix + "SOCKET=/private/receiver.sock",
 		subjectRevisionEnvPrefix + "TOKEN=" + strings.Repeat("a", 32), subjectRevisionEnvPrefix + "CONTROL_GENERATION=control",
 		subjectRevisionEnvPrefix + "MAX_SUBJECTS=4096", subjectRevisionEnvPrefix + "MAX_SNAPSHOT_BYTES=8388608",
@@ -122,13 +122,18 @@ func TestUnbufferedSubjectOutput(t *testing.T) {
 	inherited := []string{"PYTHONUNBUFFERED=", "PYTHONUNBUFFERED=0"}
 	subject := subjectLaunchHandoff()
 	cfg := Config{SubjectRevisionIPC: &subject}
-	require.Subset(t, buildMitmdumpChildEnv(inherited, "/home", Config{}), inherited)
-	require.Subset(t, buildMitmdumpChildEnv(inherited, "/home", cfg), inherited)
-	subject.TLSAdmission = true
-	env := buildMitmdumpChildEnv(inherited, "/home", cfg)
-	require.Contains(t, env, "PYTHONUNBUFFERED=1")
-	for _, entry := range inherited {
-		require.NotContains(t, env, entry)
+	for _, candidate := range []Config{{}, cfg, func() Config {
+		c := cfg
+		s := *c.SubjectRevisionIPC
+		s.TLSAdmission = true
+		c.SubjectRevisionIPC = &s
+		return c
+	}()} {
+		env := buildMitmdumpChildEnv(inherited, "/home", candidate)
+		require.Contains(t, env, "PYTHONUNBUFFERED=1")
+		for _, entry := range inherited {
+			require.NotContains(t, env, entry)
+		}
 	}
 }
 
