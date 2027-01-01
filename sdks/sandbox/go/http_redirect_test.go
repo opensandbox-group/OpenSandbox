@@ -435,3 +435,24 @@ func TestUnfollowedWriteRedirect(t *testing.T) {
 		})
 	}
 }
+
+func TestUnfollowedWriteRedirectDoesNotWaitForBody(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusTemporaryRedirect)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+	client := NewClient(server.URL, "", "")
+	for _, method := range []string{http.MethodPut, http.MethodPatch, http.MethodDelete} {
+		t.Run(method, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			err := client.doRequest(ctx, method, "/write", nil, nil)
+			var apiErr *APIError
+			require.ErrorAs(t, err, &apiErr)
+			require.Equal(t, http.StatusTemporaryRedirect, apiErr.StatusCode)
+			require.NoError(t, ctx.Err())
+		})
+	}
+}
