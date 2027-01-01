@@ -23,7 +23,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Callable
+from typing import Any, Callable, TypeVar
 
 from fastapi import BackgroundTasks, HTTPException
 
@@ -372,15 +372,16 @@ def schedule_lifecycle_history_delete(
         )
 
 
-# Renewal writes go through one thread, in the order the renewals were applied,
+# Expiration writes go through one thread, in the order the changes were applied,
 # so the HTTP route never waits on PostgreSQL (OSEP-0029 Goal 4). The expiry
 # update is last-write-wins, so only the newest pending deadline per sandbox is
-# kept: the backlog is bounded by the number of sandboxes, not renewals.
+# kept: the backlog is bounded by the number of sandboxes, not changes.
 _renew_writer: ThreadPoolExecutor | None = None
 _renew_writer_guard = threading.Lock()
 _pending_renewals: dict[str, datetime] = {}
 # Striped so the lock table stays a fixed size however many sandboxes renew.
 _renew_order_locks = tuple(threading.Lock() for _ in range(64))
+_ExpirationUpdateResult = TypeVar("_ExpirationUpdateResult")
 
 
 def _write_pending_renewal(sandbox_id: str) -> None:
@@ -397,33 +398,50 @@ def _submit_renew_write(sandbox_id: str, expires_at: datetime) -> None:
         _pending_renewals[sandbox_id] = expires_at
         if already_queued:
             return
-        if _renew_writer is None:
-            _renew_writer = ThreadPoolExecutor(
-                max_workers=1, thread_name_prefix="lifecycle-history-renew"
-            )
-        _renew_writer.submit(_write_pending_renewal, sandbox_id)
+        try:
+            if _renew_writer is None:
+                _renew_writer = ThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix="lifecycle-history-renew"
+                )
+            _renew_writer.submit(_write_pending_renewal, sandbox_id)
+        except Exception:
+            _pending_renewals.pop(sandbox_id, None)
+            raise
 
 
 def renew_with_lifecycle_history(
     sandbox_id: str,
     renew: Callable[[], RenewSandboxExpirationResponse],
 ) -> RenewSandboxExpirationResponse:
-    """Run ``renew`` and queue its deadline for lifecycle history (OSEP-0029 R10).
+    """Run ``renew`` and queue its deadline for lifecycle history (OSEP-0029 R10)."""
+    return update_expiration_with_lifecycle_history(
+        sandbox_id, renew, lambda result: result.expires_at
+    )
 
-    Renewals of one sandbox in this process, from the route or the renew-intent
-    worker, run and queue under the same lock, so the writer records them in
-    the order they were applied. Queueing never waits on PostgreSQL.
 
-    The lock is striped and held across ``renew()``, so a slow renewal can delay
-    renewals of other sandboxes that hash to the same stripe.
+def update_expiration_with_lifecycle_history(
+    sandbox_id: str,
+    update: Callable[[], _ExpirationUpdateResult],
+    confirmed_expiration: Callable[[_ExpirationUpdateResult], datetime | None],
+) -> _ExpirationUpdateResult:
+    """Run a deadline change and asynchronously record any confirmed expiration.
+
+    Expiration changes from resume and renewal share the same lock within this
+    process, so the writer observes them in the order they were applied.
+
+    The lock is striped and held across ``update()``, so a slow change can delay
+    updates for other sandboxes that hash to the same stripe.
     """
     if not lifecycle_history_enabled():
-        return renew()
+        return update()
     with _renew_order_locks[hash(sandbox_id) % len(_renew_order_locks)]:
-        result = renew()
-        expires_at = _ensure_utc(result.expires_at)
-        if expires_at is not None:
-            _submit_renew_write(sandbox_id, expires_at)
+        result = update()
+        try:
+            expires_at = _ensure_utc(confirmed_expiration(result))
+            if expires_at is not None:
+                _submit_renew_write(sandbox_id, expires_at)
+        except Exception:
+            logger.exception(f"could not queue lifecycle history expiration for sandbox {sandbox_id}")
     return result
 
 
