@@ -41,6 +41,9 @@ func (a *stubAllocator) Schedule(_ context.Context, _ *allocSpec) (*algorithm.Al
 func (a *stubAllocator) GetPoolAllocation(_ context.Context, _ *sandboxv1alpha1.Pool) (map[string]string, error) {
 	return a.podAllocation, nil
 }
+func (a *stubAllocator) GetReservedUIDs(_ context.Context, _ *sandboxv1alpha1.Pool) (map[string]types.UID, error) {
+	return nil, nil
+}
 func (a *stubAllocator) ClearPoolAllocation(_ context.Context, _ string, _ string) error {
 	return nil
 }

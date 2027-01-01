@@ -279,6 +279,21 @@ func (mr *MockAllocatorMockRecorder) GetPoolAllocation(ctx, pool interface{}) *g
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetPoolAllocation", reflect.TypeOf((*MockAllocator)(nil).GetPoolAllocation), ctx, pool)
 }
 
+// GetReservedUIDs mocks base method.
+func (m *MockAllocator) GetReservedUIDs(ctx context.Context, pool *v1alpha1.Pool) (map[string]types.UID, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetReservedUIDs", ctx, pool)
+	ret0, _ := ret[0].(map[string]types.UID)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// GetReservedUIDs indicates an expected call of GetReservedUIDs.
+func (mr *MockAllocatorMockRecorder) GetReservedUIDs(ctx, pool interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetReservedUIDs", reflect.TypeOf((*MockAllocator)(nil).GetReservedUIDs), ctx, pool)
+}
+
 // GetSandboxAllocation mocks base method.
 func (m *MockAllocator) GetSandboxAllocation(ctx context.Context, sandbox *v1alpha1.BatchSandbox) ([]string, error) {
 	m.ctrl.T.Helper()

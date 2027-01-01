@@ -897,6 +897,13 @@ func (r *PoolReconciler) doRecycle(ctx context.Context, pool *sandboxv1alpha1.Po
 		return outcome, fmt.Errorf("uncached API reader is not configured")
 	}
 
+	// A Pod whose sandbox is gone is recycled for the sandbox it was reserved for. Without
+	// that, a restart record that completed for one before it would pass as this one's.
+	reservedUIDs, err := r.Allocator.GetReservedUIDs(ctx, pool)
+	if err != nil {
+		return outcome, err
+	}
+
 	eligible := make(map[string][]string, len(toRecycle))
 	identities := make(map[recycleTask]string, len(toRecycle))
 	var errs []error
@@ -906,11 +913,11 @@ func (r *PoolReconciler) doRecycle(ctx context.Context, pool *sandboxv1alpha1.Po
 		err := r.APIReader.Get(ctx, key, latestSandbox)
 		if errors.IsNotFound(err) {
 			eligible[sandboxName] = podNames
-			// The sandbox is gone, so its instance identity is unknown. Leave the
-			// identity empty so handlers continue any record already stored on the
-			// Pod instead of treating the orphan cleanup as a new sandbox.
+			// The sandbox is gone. If its instance identity is unknown, leave it empty
+			// so handlers continue any record already stored on the Pod instead of
+			// treating the orphan cleanup as a new sandbox.
 			for _, podName := range podNames {
-				identities[recycleTask{sandboxName: sandboxName, podName: podName}] = ""
+				identities[recycleTask{sandboxName: sandboxName, podName: podName}] = string(reservedUIDs[podName])
 			}
 			continue
 		}
@@ -935,7 +942,7 @@ func (r *PoolReconciler) doRecycle(ctx context.Context, pool *sandboxv1alpha1.Po
 			// Orphan pods were left behind by an earlier sandbox of the same name,
 			// so the live sandbox's identity does not describe their stored record.
 			for _, podName := range orphans {
-				identities[recycleTask{sandboxName: sandboxName, podName: podName}] = ""
+				identities[recycleTask{sandboxName: sandboxName, podName: podName}] = string(reservedUIDs[podName])
 			}
 		}
 
