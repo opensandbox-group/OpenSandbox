@@ -40,7 +40,7 @@ level = "INFO"
 
 [runtime]
 type = "kubernetes"
-execd_image = "opensandbox/execd:release-1.3.1"
+execd_image = "opensandbox/execd:release-1.3.2"
 # Set to the mounted TOML path inside sandboxes to reserve EXECD_ISOLATION_CONFIG.
 # execd_isolation_config = "/etc/opensandbox/isolation.toml"
 
@@ -99,7 +99,7 @@ image_pull_policy = "IfNotPresent"
 mode = "direct"
 
 [egress]
-image = "opensandbox/egress:release-1.3.1"
+image = "opensandbox/egress:release-1.3.2"
 mode = "dns"
 # Default is true (recommended for dual-stack CNI). Set false only if you need IPv6 in the netns (see server/configuration.md).
 # disable_ipv6 = false
