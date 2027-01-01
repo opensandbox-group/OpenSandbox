@@ -3247,13 +3247,17 @@ path = "/var/lib/opensandbox-server/opensandbox.db"
 TOML
 	fi
 	if [[ "$IDLE_PAUSE" == "1" ]]; then
-		# Dotted keys nest the redis sub-table.
+		# Dotted keys nest the redis sub-table. Route server-originated
+		# activeProbe requests to the in-cluster ingress-gateway Service because
+		# server.gateway.host (127.0.0.1:$GATEWAY_HOST_PORT) is a host-side Kind
+		# port publish unreachable from inside the server pod.
 		cat >> "$GEN_DIR/osb-server-config.toml" <<TOML
 
 [automation.idle_pause]
 enabled = true
 sweep_interval_seconds = 5
 activity_ttl_seconds = 1800
+probe_gateway_address = "opensandbox-ingress-gateway.$OSB_NS.svc.cluster.local:80"
 redis.dsn = "$REDIS_DSN"
 redis.lock_ttl_seconds = 30
 TOML

@@ -98,9 +98,13 @@ jobs:
                 (path.startsWith("sdks/sandbox/python/") &&
                   !path.startsWith("sdks/sandbox/python/tests/") &&
                   !path.endsWith(".md")) ||
+                path === "scripts/fast-sandbox-containerd-e2e.sh" ||
+                path === "tests/python/Makefile" ||
                 path === "tests/python/tests/test_fsb_e2e.py" ||
+                path === "tests/python/tests/test_fsb_fastpath_gate_e2e.py" ||
                 path === "tests/python/tests/test_fsb_idle_pause_e2e.py" ||
                 path === "tests/python/tests/test_fsb_volumes_e2e.py" ||
+                path === "tests/python/tests/support/execd_stream_assertions.py" ||
                 path === "tests/python/tests/support/secure_access_assertions.py",
               egress: (path) =>
                 workflowChanged(path, "egress-test.yml") ||

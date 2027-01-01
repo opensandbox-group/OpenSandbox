@@ -379,6 +379,7 @@ Umbrella for lifecycle automation of fast sandboxes (kubernetes runtime only). O
 | `sweep_interval_seconds` | integer | `15` | Period between sweeps per replica (≥ 1). |
 | `sweep_concurrency` | integer | `16` | Concurrent candidate evaluations across namespaces within a sweep (≥ 1); also bounds the dedicated pause RPC thread pool. |
 | `activity_ttl_seconds` | integer | `1800` | TTL of per-sandbox activity keys (≥ 30). Must stay >= the largest accepted `idlePolicy.idleTimeoutSeconds` (30–86400). Keep the ingress `--activity-ttl-seconds` equal. |
+| `probe_gateway_address` | string \| omitted | `null` | Optional in-cluster gateway target (`host[:port]` or `http(s)://host[:port]`) used by the `idlePolicy.activeProbe` client when `ingress.gateway.address` is an external endpoint unreachable directly from the server pod. Defaults to `ingress.gateway.address`. |
 | `redis.dsn` | string \| omitted | `null` | Redis for activity keys and pause locks. **Required** when `enabled = true` (the sweeper cannot run without it). Must match the ingress `--activity-redis-dsn`. |
 | `redis.lock_ttl_seconds` | integer | `30` | TTL of the per-sandbox pause admission lock (SET NX EX, ≥ 1). |
 

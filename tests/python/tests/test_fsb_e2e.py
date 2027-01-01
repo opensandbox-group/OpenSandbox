@@ -49,10 +49,15 @@ import shlex
 import time
 from datetime import timedelta
 
+import httpx
 import pytest
 from opensandbox.config import ConnectionConfig
 from opensandbox.exceptions import SandboxApiException
 from opensandbox.manager import SandboxManager
+from opensandbox.models.isolated import (
+    CreateIsolatedSessionRequest,
+    IsolatedWorkspaceSpec,
+)
 from opensandbox.models.sandboxes import (
     NetworkPolicy,
     NetworkRule,
@@ -67,6 +72,11 @@ from opensandbox.models.templates import (
 from opensandbox.sandbox import Sandbox
 from pydantic import ValidationError
 
+from tests.support.execd_stream_assertions import (
+    assert_metrics_watch_sse_async,
+    assert_pty_session_roundtrip_async,
+    endpoint_http_url,
+)
 from tests.support.secure_access_assertions import (
     SECURE_ACCESS_HEADER,
     assert_secure_access_async,
@@ -709,7 +719,10 @@ class TestFsbE2E:
                         *(_reachable(sandbox, port) for port in expected)
                     )
                     return all(
-                        got == want for got, want in zip(results, expected.values())
+                        got == want
+                        for got, want in zip(
+                            results, expected.values(), strict=True
+                        )
                     )
 
                 await _wait_until(_matches, timedelta(minutes=2), stage)
@@ -1077,5 +1090,123 @@ class TestFsbE2E:
 
             policy = await attached.get_egress_policy()
             assert any(r.target == "example.com" for r in policy.egress or [])
+        finally:
+            await _kill_and_wait_gone(manager, sandbox.id)
+
+    @pytest.mark.timeout(1200)
+    async def test_06_two_hop_pty_websocket_and_metrics_watch_sse(
+        self, manager: SandboxManager, connection_config
+    ) -> None:
+        """Two-hop proxy data plane (ingress-gateway -> fastlet-proxy ->
+        Firecracker guest execd): WebSocket PTY upgrade/framing and 1-second
+        ``/metrics/watch`` SSE streaming survive end to end without wedging."""
+        sandbox = await Sandbox.create_from_template(
+            FSB_TEMPLATE_ID,
+            timeout=timedelta(hours=1),
+            secure_access=FSB_SECURE_ACCESS,
+            ready_timeout=COLD_READY_TIMEOUT,
+            connection_config=connection_config,
+            metadata={"origin": "fast-sandbox-env-streams"},
+        )
+        try:
+            execd_ep = await sandbox.get_endpoint(44772)
+            req_headers = execd_ep.build_request_headers(connection_config)
+
+            await assert_pty_session_roundtrip_async(
+                execd_ep,
+                req_headers,
+                marker="fsb-microvm-pty-ok",
+                protocol=FSB_PROTOCOL,
+                verify_unauthenticated_rejected=FSB_SECURE_ACCESS,
+            )
+
+            samples = await assert_metrics_watch_sse_async(
+                execd_ep,
+                req_headers,
+                protocol=FSB_PROTOCOL,
+                min_samples=2,
+            )
+            assert len(samples) >= 2
+
+            # Confirm the guest execd connection remains responsive after closing SSE.
+            post_check = await sandbox.commands.run("echo streams-clean-ok")
+            assert post_check.error is None
+            assert "streams-clean-ok" in post_check.logs.stdout[0].text
+        finally:
+            await _kill_and_wait_gone(manager, sandbox.id)
+
+    @pytest.mark.timeout(1200)
+    async def test_07_guest_kernel_isolated_session_capabilities_and_fail_closed_gate(
+        self, manager: SandboxManager, connection_config
+    ) -> None:
+        """Firecracker guest kernel ``/v1/isolated/*`` compatibility: verify the
+        in-guest ``bwrap`` namespace probe & subreaper hardening report, and
+        verify either full isolated-session execution (when ``opensandbox-session-gate``
+        is staged) or fail-closed ``503`` rejection when the gate helper is absent."""
+        sandbox = await Sandbox.create_from_template(
+            FSB_TEMPLATE_ID,
+            timeout=timedelta(hours=1),
+            secure_access=FSB_SECURE_ACCESS,
+            ready_timeout=COLD_READY_TIMEOUT,
+            connection_config=connection_config,
+            metadata={"origin": "fast-sandbox-env-isolated"},
+        )
+        try:
+            execd_ep = await sandbox.get_endpoint(44772)
+            req_headers = execd_ep.build_request_headers(connection_config)
+            async with httpx.AsyncClient(
+                headers=req_headers, timeout=30.0, trust_env=False
+            ) as client:
+                cap_resp = await client.get(
+                    endpoint_http_url(
+                        execd_ep,
+                        "/v1/isolated/capabilities",
+                        protocol=FSB_PROTOCOL,
+                    )
+                )
+                assert cap_resp.status_code == 200, cap_resp.text
+                caps = cap_resp.json()
+                assert caps.get("isolator") == "bwrap", caps
+                assert caps.get("version"), caps
+                assert (
+                    caps.get("setpriv_available") is True
+                    or caps.get("userns_available") is True
+                ), f"Guest kernel failed bwrap namespace smoke probe: {caps}"
+                hardening = caps.get("hardening") or {}
+                assert hardening.get("init_mode") == "subreaper", hardening
+                assert hardening.get("signal_shield") is False, hardening
+
+                if caps.get("available") is True:
+                    session = await sandbox.isolation.create(
+                        CreateIsolatedSessionRequest(
+                            workspace=IsolatedWorkspaceSpec(
+                                path="/tmp", mode="rw"
+                            )
+                        )
+                    )
+                    try:
+                        run_res = await session.run("echo fsb-bwrap-guest-ok")
+                        assert "fsb-bwrap-guest-ok" in run_res.text
+                        await session.files.write_file(
+                            "guest-iso.txt", "iso-ok"
+                        )
+                        assert (
+                            await session.files.read_file("guest-iso.txt")
+                            == "iso-ok"
+                        )
+                    finally:
+                        await session.delete()
+                else:
+                    # Without /opt/opensandbox/opensandbox-session-gate staged by
+                    # sandboxtemplate-builder, execd must fail closed with 503.
+                    create_resp = await client.post(
+                        endpoint_http_url(
+                            execd_ep,
+                            "/v1/isolated/session",
+                            protocol=FSB_PROTOCOL,
+                        ),
+                        json={"workspace": {"path": "/tmp", "mode": "rw"}},
+                    )
+                    assert create_resp.status_code == 503, create_resp.text
         finally:
             await _kill_and_wait_gone(manager, sandbox.id)
