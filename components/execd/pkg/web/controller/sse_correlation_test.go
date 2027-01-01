@@ -260,3 +260,21 @@ func TestSSEConcurrentRuntimeCompatibility(t *testing.T) {
 		require.NotContains(t, message, "private-sse-stderr-payload")
 	}
 }
+
+func TestSSESummaryOnlyWhenLogged(t *testing.T) {
+	ctx, _ := newTestContext(http.MethodPost, "/command", nil)
+	controller := newBasicController(ctx)
+	calls := 0
+	summary := func() string {
+		calls++
+		return "event summary"
+	}
+
+	controller.writeSingleEvent("silent", nil, false, summary)
+	require.Zero(t, calls)
+	controller.writeSingleEvent("verbose", nil, true, summary)
+	require.Equal(t, 1, calls)
+	ctx.Writer = &correlationFailureWriter{ResponseWriter: ctx.Writer, short: true}
+	controller.writeSingleEvent("short", nil, false, summary)
+	require.Equal(t, 2, calls)
+}
