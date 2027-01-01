@@ -32,9 +32,15 @@ func TestCreateEndpointReadiness(t *testing.T) {
 		name     string
 		template bool
 		skip     bool
+		state    SandboxState
 	}{
-		{name: "image"},
-		{name: "template", template: true, skip: true},
+		{name: "pending image", state: StatePending},
+		{name: "pending template", state: StatePending, template: true, skip: true},
+		{name: "unknown state", skip: true},
+		{name: "running image", state: StateRunning},
+		{name: "running image without health check", state: StateRunning, skip: true},
+		{name: "running template", state: StateRunning, template: true},
+		{name: "running template without health check", state: StateRunning, template: true, skip: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const endpoint = "GET /v1/sandboxes/sb/endpoints/44772"
@@ -44,7 +50,7 @@ func TestCreateEndpointReadiness(t *testing.T) {
 				request := r.Method + " " + r.URL.Path
 				switch request {
 				case "POST /v1/sandboxes":
-					jsonResponse(w, http.StatusAccepted, running)
+					jsonResponse(w, http.StatusAccepted, SandboxInfo{ID: "sb", Status: SandboxStatus{State: tc.state}})
 				case "GET /v1/sandboxes/sb":
 					jsonResponse(w, http.StatusOK, running)
 				case endpoint:
@@ -100,13 +106,22 @@ func TestCreateEndpointReadiness(t *testing.T) {
 					SkipHealthCheck:     tc.skip,
 				})
 			}
-			want := []string{"POST /v1/sandboxes", "GET /v1/sandboxes/sb", endpoint, endpoint}
+			want := []string{"POST /v1/sandboxes"}
+			if tc.state != StateRunning {
+				want = append(want, "GET /v1/sandboxes/sb")
+			}
+			want = append(want, endpoint, endpoint)
 			if !tc.skip {
 				want = append(want, "GET /ping")
 			}
 			require.NoErrorf(t, err, "requests: %v", requests)
 			require.Equal(t, want, requests)
-			require.True(t, readyDeadline.After(runningDeadline))
+			require.True(t, !readyDeadline.IsZero())
+			if tc.state == StateRunning {
+				require.True(t, runningDeadline.IsZero())
+			} else {
+				require.True(t, readyDeadline.After(runningDeadline))
+			}
 			require.NotNil(t, sb.execd)
 			if tc.template {
 				require.Equal(t, SandboxOriginTemplate, sb.Origin())
