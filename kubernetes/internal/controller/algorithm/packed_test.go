@@ -41,6 +41,17 @@ func TestPackedSchedule(t *testing.T) {
 			wantSupplement: 0,
 		},
 		{
+			name:          "SkipsAPodTheSandboxHandedBack",
+			availablePods: []string{"pod1", "pod2"},
+			allRequest: []*SandboxRequest{
+				{SandboxName: "sbx1", PodSupplement: 2, CurReleased: []string{"pod1"}},
+				{SandboxName: "sbx2", PodSupplement: 1},
+			},
+			wantAllocate:   map[string][]string{"sbx1": {"pod2"}, "sbx2": {"pod1"}},
+			wantRelease:    map[string][]string{},
+			wantSupplement: 1,
+		},
+		{
 			name:          "NotEnoughPods",
 			availablePods: []string{"pod1"},
 			allRequest: []*SandboxRequest{

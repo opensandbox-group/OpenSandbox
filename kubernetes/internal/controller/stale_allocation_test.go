@@ -323,3 +323,38 @@ func TestStaleListOfAnEarlierSandboxDoesNotRecycleTheLiveOne(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, map[string]string{"pod-0": "sandbox"}, reserved)
 }
+
+// The list can miss that a Pod was handed back, and given to another sandbox.
+func TestStaleListDoesNotTakeAHandedBackPodAgain(t *testing.T) {
+	pool := &sandboxv1alpha1.Pool{ObjectMeta: metav1.ObjectMeta{Name: "pool", Namespace: "default", UID: "pool-uid"}}
+	first, second := pooled("first", 2), pooled("second", 1)
+	first.Annotations = map[string]string{annoAllocStatusKey: `{"pods":["pod-0"]}`, annoAllocReleasedKey: `{"pods":["pod-0"]}`}
+	second.Annotations = map[string]string{annoAllocStatusKey: `{"pods":["pod-0"]}`}
+	r, pods := withPods(t, pool, []string{"pod-0", "pod-1"}, first, second)
+	listed := liveSandbox(t, r, "first")
+	delete(listed.Annotations, annoAllocReleasedKey)
+
+	_, err := r.scheduleSandbox(t.Context(), pool, []*sandboxv1alpha1.BatchSandbox{listed, liveSandbox(t, r, "second")}, pods)
+	require.NoError(t, err)
+	reserved, err := r.Allocator.GetPoolAllocation(t.Context(), pool)
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{"pod-0": "second", "pod-1": "first"}, reserved)
+}
+
+// When the list misses both the allocation and the handback, the store has nothing to compare it
+// with. The write then has to fail, so that a finished sandbox does not get another Pod.
+func TestAllocationComputedFromAnOutdatedStatusIsNotWritten(t *testing.T) {
+	pool := &sandboxv1alpha1.Pool{ObjectMeta: metav1.ObjectMeta{Name: "pool", Namespace: "default", UID: "pool-uid"}}
+	r, pods := withPods(t, pool, []string{"pod-0", "pod-1"}, pooled("sandbox", 1))
+	listed := liveSandbox(t, r, "sandbox")
+	live := listed.DeepCopy()
+	live.Annotations = map[string]string{annoAllocStatusKey: `{"pods":["pod-0"]}`, annoAllocReleasedKey: `{"pods":["pod-0"]}`}
+	require.NoError(t, r.Update(t.Context(), live))
+
+	_, err := r.scheduleSandbox(t.Context(), pool, []*sandboxv1alpha1.BatchSandbox{listed}, pods)
+	require.ErrorContains(t, err, "changed since it was read")
+	require.Equal(t, live.Annotations, liveSandbox(t, r, "sandbox").Annotations)
+	reserved, err := r.Allocator.GetPoolAllocation(t.Context(), pool)
+	require.NoError(t, err)
+	require.Empty(t, reserved)
+}

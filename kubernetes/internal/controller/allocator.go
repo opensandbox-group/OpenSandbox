@@ -216,6 +216,9 @@ func (store *inMemoryAllocationStore) UpdateAllocation(ctx context.Context, ns s
 	}
 
 	for _, podName := range pods {
+		if _, taken := entry.data[podName]; taken {
+			continue // never take a Pod over from another sandbox
+		}
 		entry.data[podName] = sandboxName
 		entry.uids[podName] = sandboxUID
 	}
@@ -307,6 +310,7 @@ func (syncer *annoAllocationSyncer) SetAllocation(ctx context.Context, sandbox *
 	if anno == nil {
 		anno = make(map[string]string)
 	}
+	read := anno[annoAllocStatusKey]
 	anno[annoAllocStatusKey] = string(js)
 	sandbox.SetAnnotations(anno)
 
@@ -316,14 +320,17 @@ func (syncer *annoAllocationSyncer) SetAllocation(ctx context.Context, sandbox *
 		if !apierrors.IsConflict(err) || syncer.apiReader == nil {
 			return err
 		}
-		// Somebody else changed the sandbox since it was listed. Only the finalizers matter
-		// here, as they are written as a whole.
+		// Somebody else changed the sandbox since it was read. Write again with its current
+		// finalizers, unless what this allocation was computed from has changed.
 		live := &sandboxv1alpha1.BatchSandbox{}
 		if getErr := syncer.apiReader.Get(ctx, client.ObjectKeyFromObject(sandbox), live); getErr != nil {
 			return getErr
 		}
 		if sandbox.UID != live.UID {
 			return fmt.Errorf("sandbox %s was replaced by another of the same name", client.ObjectKeyFromObject(sandbox))
+		}
+		if live.Annotations[annoAllocStatusKey] != read || live.Annotations[annoAllocReleasedKey] != anno[annoAllocReleasedKey] {
+			return fmt.Errorf("allocation of sandbox %s changed since it was read", client.ObjectKeyFromObject(sandbox))
 		}
 		sandbox.SetFinalizers(live.GetFinalizers())
 		sandbox.SetResourceVersion(live.GetResourceVersion())
@@ -343,12 +350,11 @@ func (syncer *annoAllocationSyncer) patchAllocation(ctx context.Context, sandbox
 		// The API server rejects the patch if the name belongs to another sandbox by now.
 		meta["uid"] = sandbox.UID
 	}
+	if sandbox.ResourceVersion != "" {
+		meta["resourceVersion"] = sandbox.ResourceVersion
+	}
 	if !controllerutil.ContainsFinalizer(sandbox, finalizerPoolAllocation) {
-		// A merge patch replaces the whole list, so it must be based on the current one.
 		meta["finalizers"] = append(slices.Clone(sandbox.GetFinalizers()), finalizerPoolAllocation)
-		if sandbox.ResourceVersion != "" {
-			meta["resourceVersion"] = sandbox.ResourceVersion
-		}
 	}
 	patchData, err := json.Marshal(map[string]any{"metadata": meta})
 	if err != nil {
@@ -590,7 +596,12 @@ func (allocator *defaultAllocator) refreshStaleSandboxes(ctx context.Context, sa
 		if request == nil {
 			continue
 		}
-		if missing, others := unaccounted(sandbox, request); len(missing) == 0 && len(others) == 0 {
+		// A listed Pod that is not reserved has been handed back since. It only matters when
+		// more Pods are needed, as the whole allocation is then written.
+		handedBack := request.PodSupplement > 0 && slices.ContainsFunc(request.CurAllocation, func(podName string) bool {
+			return !slices.Contains(request.CurReleased, podName) && allocation.PodAllocation[podName] != sandbox.Name
+		})
+		if missing, others := unaccounted(sandbox, request); len(missing) == 0 && len(others) == 0 && !handedBack {
 			continue
 		}
 		live := &sandboxv1alpha1.BatchSandbox{}
