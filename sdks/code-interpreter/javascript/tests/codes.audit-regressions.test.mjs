@@ -174,6 +174,47 @@ test("cancelOnDisconnect maps to cancel_on_disconnect only when opted in", async
   }
 });
 
+function codesWithStream(frames, options) {
+  const response = sseResponse(frames, options);
+  const codes = makeCodes({
+    fetchImpl: async () => new Response("unused", { status: 404 }),
+    sseFetchImpl: async () => response,
+  });
+  return { codes, body: response.body };
+}
+
+test("run() rejects an NDJSON stream ending with a payload-less error", async () => {
+  const { codes, body } = codesWithStream(
+    ['{"type":"init","text":"exec-cut","timestamp":1}\n', '{"type":"error","timestamp":2}\n'],
+    { contentType: "application/x-ndjson" },
+  );
+
+  await assert.rejects(codes.run("long_job()"), (err) => err?.error?.code === "COMMAND_STREAM_INCOMPLETE");
+  assert.equal(body.locked, false);
+});
+
+test("run() accepts an init-only stream for a background command", async () => {
+  const { codes, body } = codesWithStream(['data: {"type":"init","text":"exec-bg","timestamp":1}\n\n']);
+
+  const execution = await codes.run("long_job()", { context: { language: "background-command" } });
+
+  assert.equal(execution.id, "exec-bg");
+  assert.equal(execution.exitCode, null);
+  assert.equal(body.locked, false);
+});
+
+test("runStream() yields partial output through EOF without a terminal event", async () => {
+  const chunk = { type: "stdout", text: "partial", timestamp: 1 };
+  const { codes, body } = codesWithStream(["data: " + JSON.stringify(chunk) + "\n\n"]);
+
+  const events = [];
+  for await (const event of codes.runStream({ code: "long_job()", context: { language: "python" } })) {
+    events.push(event);
+  }
+  assert.deepEqual(events, [chunk]);
+  assert.equal(body.locked, false);
+});
+
 test("runStream maps public cancelOnDisconnect onto the wire field", async () => {
   for (const [req, expected] of [
     [{ code: "print('hi')", context: { language: "python" } }, undefined],
