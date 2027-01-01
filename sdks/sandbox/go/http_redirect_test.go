@@ -399,12 +399,17 @@ func TestUploadFileRejectsRedirectThatDowngradesMethod(t *testing.T) {
 }
 
 func TestUnfollowedWriteRedirect(t *testing.T) {
-	for _, status := range []int{http.StatusFound, http.StatusTemporaryRedirect} {
+	for _, tc := range []struct {
+		status int
+		delay  int
+	}{{http.StatusFound, 0}, {http.StatusTemporaryRedirect, 5}} {
+		status := tc.status
 		t.Run(http.StatusText(status), func(t *testing.T) {
 			var calls atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				calls.Add(1)
 				w.Header().Set("Location", "/other")
+				w.Header().Set("Retry-After", fmt.Sprint(tc.delay))
 				w.Header().Set("X-Request-ID", "unfollowed")
 				w.WriteHeader(status)
 				_, _ = io.WriteString(w, "{}")
@@ -420,6 +425,8 @@ func TestUnfollowedWriteRedirect(t *testing.T) {
 				require.ErrorAs(t, err, &apiErr)
 				require.Equal(t, status, apiErr.StatusCode)
 				require.Equal(t, "unfollowed", apiErr.RequestID)
+				require.True(t, apiErr.RetryAfterPresent)
+				require.Equal(t, time.Duration(tc.delay)*time.Second, apiErr.RetryAfter)
 			}
 			check(client.CreateDirectory(ctx, "/work", 755))
 			_, err := client.CreateSession(ctx)

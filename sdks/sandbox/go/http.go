@@ -490,14 +490,12 @@ func (c *Client) doRequestOnce(ctx context.Context, method, path string, body an
 	// A missing Location or ErrUseLastResponse can leave a redirect as
 	// the final response. Its body cannot confirm that the write succeeded.
 	if resp.StatusCode >= 300 && method != http.MethodGet && method != http.MethodHead {
-		return &APIError{
-			StatusCode: resp.StatusCode,
-			RequestID:  resp.Header.Get("X-Request-Id"),
-			Response: ErrorResponse{
-				Code:    http.StatusText(resp.StatusCode),
-				Message: fmt.Sprintf("unexpected HTTP %d response to %s", resp.StatusCode, method),
-			},
+		apiErr := apiErrorFromHeaders(resp)
+		apiErr.Response = ErrorResponse{
+			Code:    http.StatusText(resp.StatusCode),
+			Message: fmt.Sprintf("unexpected HTTP %d response to %s", resp.StatusCode, method),
 		}
+		return apiErr
 	}
 
 	// A JSON call answered with an event stream reached a server that does not
@@ -590,10 +588,9 @@ func (c *Client) doStreamRequest(ctx context.Context, method, path string, body 
 	return streamSSE(ctx, resp, handler)
 }
 
-// handleError reads the response body and returns an *APIError.
-// It captures the Retry-After header for use by the retry loop and the
-// gateway-owned OSEP-0024 wake marker for the wake retry contract.
-func handleError(resp *http.Response) error {
+// apiErrorFromHeaders captures Retry-After and the OSEP-0024 wake marker
+// without waiting for the response body.
+func apiErrorFromHeaders(resp *http.Response) *APIError {
 	retryAfter, retryAfterPresent := parseRetryAfterValue(resp.Header.Get("Retry-After"))
 	// Accept 429 alongside 503 when the gateway-owned wake marker is present so
 	// deployments behind L7 gateways that intercept 503 can still wake-retry.
@@ -607,13 +604,18 @@ func handleError(resp *http.Response) error {
 	if wakeExpired && resp.Request != nil && resp.Request.Response != nil {
 		wakeExpired = false
 	}
-	apiErr := &APIError{
+	return &APIError{
 		StatusCode:        resp.StatusCode,
 		RequestID:         resp.Header.Get("X-Request-Id"),
 		RetryAfter:        retryAfter,
 		RetryAfterPresent: retryAfterPresent,
 		WakeExpired:       wakeExpired,
 	}
+}
+
+// handleError reads the response body and returns an *APIError.
+func handleError(resp *http.Response) error {
+	apiErr := apiErrorFromHeaders(resp)
 	data, readErr := io.ReadAll(resp.Body)
 	if readErr != nil {
 		apiErr.Response = ErrorResponse{
