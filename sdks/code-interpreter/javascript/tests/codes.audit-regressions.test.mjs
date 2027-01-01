@@ -22,7 +22,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { DefaultAdapterFactory, SupportedLanguages } from "../dist/index.js";
-import { InvalidArgumentException } from "@alibaba-group/opensandbox";
+import { InvalidArgumentException, SandboxException } from "@alibaba-group/opensandbox";
 
 function sseResponse(frames, { contentType = "text/event-stream" } = {}) {
   const encoder = new TextEncoder();
@@ -197,5 +197,42 @@ test("runStream maps public cancelOnDisconnect onto the wire field", async () =>
     assert.equal(body.cancel_on_disconnect, expected);
     assert.equal(Object.hasOwn(body, "cancel_on_disconnect"), expected !== undefined);
     assert.equal(Object.hasOwn(body, "cancelOnDisconnect"), false);
+  }
+});
+
+test("run() rejects foreground streams that end without a terminal event", async () => {
+  for (const [label, frames, expectedStdout] of [
+    ["empty-body", [], []],
+    ["after-init", ['data: {"type":"init","text":"exec-cut","timestamp":1}\n\n'], []],
+    [
+      "after-partial-output",
+      [
+        'data: {"type":"init","text":"exec-cut","timestamp":1}\n\n',
+        'data: {"type":"stdout","text":"step 1\\n","timestamp":2}\n\n',
+      ],
+      ["step 1\n"],
+    ],
+  ]) {
+    const seen = [];
+    const codes = makeCodes({
+      fetchImpl: async () => new Response("unused", { status: 404 }),
+      sseFetchImpl: async () => sseResponse(frames),
+    });
+
+    await assert.rejects(
+      codes.run("long_job()", {
+        handlers: {
+          onStdout: (msg) => {
+            seen.push(msg.text);
+          },
+        },
+      }),
+      (err) => {
+        assert.ok(err instanceof SandboxException, label);
+        assert.equal(err.error.code, "COMMAND_STREAM_INCOMPLETE", label);
+        return true;
+      },
+    );
+    assert.deepEqual(seen, expectedStdout, label);
   }
 });

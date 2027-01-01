@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-"""Asynchronous Docker snapshot lifecycle and negative-path E2E coverage."""
+"""Asynchronous Docker and Kubernetes snapshot lifecycle and negative-path E2E coverage."""
 
 from __future__ import annotations
 
@@ -31,18 +31,12 @@ from tests.base_e2e_test import (
     create_connection_config,
     get_e2e_sandbox_resource,
     get_sandbox_image,
-    is_kubernetes_runtime,
+    is_secure_access_verifiable,
 )
 
-pytestmark = [
-    pytest.mark.e2e,
-    pytest.mark.skipif(
-        is_kubernetes_runtime(),
-        reason="Docker snapshot lifecycle E2E runs on the Docker backend",
-    ),
-]
+pytestmark = [pytest.mark.e2e]
 
-SNAPSHOT_DIR = "/tmp/opensandbox-py-snapshot-e2e"
+SNAPSHOT_DIR = "/var/tmp/opensandbox-py-snapshot-e2e"
 SNAPSHOT_FILE = f"{SNAPSHOT_DIR}/marker.txt"
 
 
@@ -104,9 +98,10 @@ async def test_snapshot_lifecycle_filters_restore_and_negative_paths() -> None:
             resource=get_e2e_sandbox_resource(),
             connection_config=config,
             timeout=timedelta(minutes=5),
-            ready_timeout=timedelta(seconds=60),
+            ready_timeout=timedelta(seconds=120),
             metadata={"tag": tag, "role": "source"},
             env={"E2E_TEST": "true"},
+            secure_access=is_secure_access_verifiable(),
         )
         assert await source.is_healthy()
 
@@ -156,9 +151,10 @@ async def test_snapshot_lifecycle_filters_restore_and_negative_paths() -> None:
             resource=get_e2e_sandbox_resource(),
             connection_config=config,
             timeout=timedelta(minutes=5),
-            ready_timeout=timedelta(seconds=60),
+            ready_timeout=timedelta(seconds=120),
             metadata={"tag": tag, "role": "restored"},
             env={"E2E_TEST": "true"},
+            secure_access=is_secure_access_verifiable(),
         )
         assert await restored.is_healthy()
         read_exec = await restored.commands.run(

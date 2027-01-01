@@ -279,6 +279,72 @@ func TestCodeInterpreter_ShellExitCode(t *testing.T) {
 	require.Equal(t, 0, *foreground.ExitCode)
 }
 
+func TestCodeInterpreter_Execute_RejectsIncompleteStream(t *testing.T) {
+	cases := []struct {
+		name       string
+		body       string
+		wantStdout []string
+	}{
+		{
+			name:       "empty-body",
+			body:       "",
+			wantStdout: nil,
+		},
+		{
+			name:       "after-init",
+			body:       "data: {\"type\":\"init\",\"text\":\"exec-cut\",\"timestamp\":1}\n\n",
+			wantStdout: nil,
+		},
+		{
+			name: "after-partial-output",
+			body: strings.Join([]string{
+				`data: {"type":"init","text":"exec-cut","timestamp":1}`,
+				`data: {"type":"stdout","text":"step 1\n","timestamp":2}`,
+				"",
+			}, "\n\n"),
+			wantStdout: []string{"step 1\n"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			t.Cleanup(srv.Close)
+
+			ci := newTestCodeInterpreter(t, srv.URL)
+			var callbackStdout []string
+			handlers := &ExecutionHandlers{
+				OnStdout: func(msg OutputMessage) error {
+					callbackStdout = append(callbackStdout, msg.Text)
+					return nil
+				},
+			}
+
+			exec, err := ci.Execute(context.Background(), "python", "print('cut')", handlers)
+			require.ErrorIs(t, err, ErrIncompleteCommand)
+			require.NotNil(t, exec)
+			require.Equal(t, tc.wantStdout, outputTexts(exec.Stdout))
+			require.Equal(t, tc.wantStdout, callbackStdout)
+
+			inCtxExec, inCtxErr := ci.ExecuteInContext(context.Background(), "ctx-1", "python", "print('cut')", nil)
+			require.ErrorIs(t, inCtxErr, ErrIncompleteCommand)
+			require.NotNil(t, inCtxExec)
+
+			bgExec, bgErr := ci.Execute(context.Background(), "background-command", "sleep 10", nil)
+			if tc.body == "" {
+				require.ErrorIs(t, bgErr, errEmptySSEStream)
+			} else {
+				require.NoError(t, bgErr)
+				require.NotNil(t, bgExec)
+				require.True(t, bgExec.ExitCode == nil)
+			}
+		})
+	}
+}
+
 func TestCodeInterpreter_ShellModesKeepLineSeparators(t *testing.T) {
 	ctx := context.Background()
 	tests := []struct {

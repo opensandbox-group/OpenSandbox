@@ -27,7 +27,7 @@ from uuid import uuid4
 
 import httpx
 import pytest
-from opensandbox import Sandbox
+from opensandbox import Sandbox, SandboxManager
 from opensandbox.exceptions import SandboxApiException
 from opensandbox.models.sandboxes import (
     PVC,
@@ -36,6 +36,8 @@ from opensandbox.models.sandboxes import (
     RenewalPolicy,
     SandboxImageSpec,
     SandboxLifecycle,
+    SnapshotFilter,
+    SnapshotInfo,
     Volume,
 )
 
@@ -377,3 +379,377 @@ async def test_k8s_renewal_policy_extends_expiration_on_access() -> None:
         )
     finally:
         await sandbox.destroy()
+
+
+async def _wait_for_snapshot_ready(
+    manager: SandboxManager, snapshot_id: str, *, timeout_seconds: float = 180.0
+) -> SnapshotInfo:
+    deadline = time.monotonic() + timeout_seconds
+    last: SnapshotInfo | None = None
+    while time.monotonic() < deadline:
+        last = await manager.get_snapshot(snapshot_id)
+        if last.status.state == "Ready":
+            return last
+        if last.status.state == "Failed":
+            pytest.fail(
+                f"Snapshot {snapshot_id} failed: "
+                f"reason={last.status.reason} message={last.status.message}"
+            )
+        await asyncio.sleep(1.0)
+    pytest.fail(
+        f"Snapshot {snapshot_id} did not reach Ready within {timeout_seconds}s "
+        f"(last={last.status.state if last else None})"
+    )
+
+
+def _psql_scalar(sql_query: str) -> str:
+    proc = _kubectl(
+        "exec",
+        "-n",
+        SERVER_NAMESPACE,
+        "deployment/opensandbox-postgres",
+        "--",
+        "psql",
+        "-U",
+        "opensandbox",
+        "-d",
+        "opensandbox",
+        "-tAc",
+        sql_query,
+    )
+    return proc.stdout.strip()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(360)
+async def test_k8s_pause_resume_with_egress_and_resume_failed_retry() -> None:
+    """Verify Server K8s pause/resume with egress sidecar exclusion, ResumeFailed retry bridge, and signing rotation."""
+    target_host = f"opensandbox-server.{SERVER_NAMESPACE}.svc.cluster.local"
+    marker_path = "/var/tmp/k8s-pause-egress-marker.txt"
+    marker_value = f"k8s-pause-egress-{uuid4().hex}"
+    config = create_connection_config()
+    sandbox: Sandbox | None = None
+    internal_snap_name: str | None = None
+    saved_containers_json: str | None = None
+
+    try:
+        sandbox = await Sandbox.create(
+            image=SandboxImageSpec(get_sandbox_image()),
+            resource=get_e2e_sandbox_resource(),
+            connection_config=config,
+            timeout=timedelta(minutes=8),
+            ready_timeout=timedelta(seconds=90),
+            network_policy=NetworkPolicy(
+                defaultAction="deny",
+                egress=[NetworkRule(action="allow", target=target_host)],
+            ),
+            secure_access=is_secure_access_verifiable(),
+        )
+        internal_snap_name = f"{sandbox.id}-pause"
+
+        assert await _probe_in_cluster_http(sandbox, target_host), (
+            "Allowed in-cluster target should be reachable before pause"
+        )
+        write_res = await sandbox.commands.run(
+            f"printf '%s' '{marker_value}' > {marker_path}"
+        )
+        assert write_res.error is None
+
+        await sandbox.pause()
+        deadline = time.monotonic() + 150.0
+        paused = False
+        while time.monotonic() < deadline:
+            info = await sandbox.get_info()
+            if info.status.state == "Paused":
+                paused = True
+                break
+            assert info.status.state == "Pausing", (
+                f"Unexpected state during K8s pause: {info.status}"
+            )
+            await asyncio.sleep(1.0)
+        assert paused, f"Sandbox {sandbox.id} did not reach Paused state within 150s"
+
+        snap_cr = json.loads(
+            _kubectl(
+                "get",
+                "sandboxsnapshot",
+                internal_snap_name,
+                "-n",
+                E2E_NAMESPACE,
+                "-o",
+                "json",
+            ).stdout
+        )
+        original_containers = (snap_cr.get("status") or {}).get("containers") or []
+        assert len(original_containers) == 1, (
+            f"Expected --snapshot-exclude-containers=egress to commit only main sandbox container, got {original_containers}"
+        )
+        saved_containers_json = json.dumps({"status": {"containers": original_containers}})
+
+        corrupted_containers = [dict(original_containers[0], imageDigest="invalid-digest")]
+        _kubectl(
+            "patch",
+            "sandboxsnapshot",
+            internal_snap_name,
+            "-n",
+            E2E_NAMESPACE,
+            "--subresource=status",
+            "--type=merge",
+            "-p",
+            json.dumps({"status": {"containers": corrupted_containers}}),
+        )
+
+        headers = {"OPEN-SANDBOX-API-KEY": TEST_API_KEY} if TEST_API_KEY else {}
+        async with httpx.AsyncClient(
+            base_url=f"{TEST_PROTOCOL}://{TEST_DOMAIN}",
+            headers=headers,
+            timeout=30.0,
+            trust_env=False,
+        ) as client:
+            first_resume = await client.post(f"/v1/sandboxes/{sandbox.id}/resume")
+            assert first_resume.status_code == 202, first_resume.text
+
+        deadline = time.monotonic() + 30.0
+        resume_failed_observed = False
+        while time.monotonic() < deadline:
+            bs_cr = json.loads(
+                _kubectl(
+                    "get",
+                    "batchsandbox",
+                    sandbox.id,
+                    "-n",
+                    E2E_NAMESPACE,
+                    "-o",
+                    "json",
+                ).stdout
+            )
+            spec_pause = (bs_cr.get("spec") or {}).get("pause")
+            conditions = (bs_cr.get("status") or {}).get("conditions") or []
+            if spec_pause is False and any(
+                c.get("type") == "ResumeFailed" and c.get("status") == "True"
+                for c in conditions
+            ):
+                resume_failed_observed = True
+                break
+            await asyncio.sleep(0.5)
+        assert resume_failed_observed, (
+            f"Expected BatchSandbox {sandbox.id} to record ResumeFailed=True with spec.pause=false"
+        )
+
+        _kubectl(
+            "patch",
+            "sandboxsnapshot",
+            internal_snap_name,
+            "-n",
+            E2E_NAMESPACE,
+            "--subresource=status",
+            "--type=merge",
+            "-p",
+            saved_containers_json,
+        )
+        saved_containers_json = None
+
+        resumed = await Sandbox.resume(
+            sandbox_id=sandbox.id,
+            connection_config=config,
+            resume_timeout=timedelta(seconds=150),
+        )
+        await sandbox.close()
+        sandbox = resumed
+
+        read_res = await sandbox.commands.run(f"cat {marker_path}")
+        assert read_res.error is None
+        assert "".join(m.text for m in read_res.logs.stdout) == marker_value
+        assert await _probe_in_cluster_http(sandbox, target_host), (
+            "Allowed in-cluster target should remain reachable after ResumeFailed retry recovery"
+        )
+    finally:
+        if internal_snap_name and saved_containers_json:
+            _kubectl(
+                "patch",
+                "sandboxsnapshot",
+                internal_snap_name,
+                "-n",
+                E2E_NAMESPACE,
+                "--subresource=status",
+                "--type=merge",
+                "-p",
+                saved_containers_json,
+                check=False,
+            )
+        if sandbox is not None:
+            try:
+                await sandbox.destroy()
+            except Exception:
+                pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(360)
+async def test_k8s_postgresql_store_persistence_conflict_and_restart_recovery() -> None:
+    """Verify PostgreSQL snapshot store, Creating-state 409 delete guard, lifecycle_history, and Server rollout durability."""
+    if os.getenv("OPENSANDBOX_E2E_STORE_BACKEND") != "postgresql":
+        pytest.skip("PostgreSQL persistence E2E requires OPENSANDBOX_E2E_STORE_BACKEND=postgresql")
+
+    config = create_connection_config()
+    manager = await SandboxManager.create(connection_config=config)
+    source: Sandbox | None = None
+    restored: Sandbox | None = None
+    snapshot_id: str | None = None
+    marker_path = "/var/tmp/pg-ha-snapshot-marker.txt"
+    marker_value = f"pg-ha-marker-{uuid4().hex}"
+    snap_name = f"pg-ha-snap-{uuid4().hex[:8]}"
+
+    try:
+        source = await Sandbox.create(
+            image=SandboxImageSpec(get_sandbox_image()),
+            resource=get_e2e_sandbox_resource(),
+            connection_config=config,
+            timeout=timedelta(minutes=8),
+            ready_timeout=timedelta(seconds=90),
+            metadata={"suite": "pg-ha"},
+            secure_access=is_secure_access_verifiable(),
+        )
+        source_id = source.id
+
+        # Concurrent PATCH /metadata calls against K8s BatchSandbox must not fail with 500.
+        patch_results = await asyncio.gather(
+            manager.patch_sandbox_metadata(source_id, {"concurrent_a": "1"}),
+            manager.patch_sandbox_metadata(source_id, {"concurrent_b": "2"}),
+            return_exceptions=True,
+        )
+        for item in patch_results:
+            if isinstance(item, SandboxApiException):
+                assert item.status_code == 409
+            elif isinstance(item, BaseException):
+                raise item
+
+        write_res = await source.commands.run(
+            f"printf '%s' '{marker_value}' > {marker_path}"
+        )
+        assert write_res.error is None
+
+        accepted = await source.create_snapshot(name=snap_name)
+        snapshot_id = accepted.id
+        if accepted.status.state == "Creating":
+            with pytest.raises(SandboxApiException) as delete_conflict:
+                await manager.delete_snapshot(snapshot_id)
+            assert delete_conflict.value.status_code == 409
+
+        ready = await _wait_for_snapshot_ready(manager, snapshot_id)
+        assert ready.status.state == "Ready"
+
+        assert (
+            _psql_scalar(f"SELECT state FROM snapshots WHERE id = '{snapshot_id}';")
+            == "Ready"
+        )
+
+        deadline = time.monotonic() + 20.0
+        history_created = False
+        while time.monotonic() < deadline:
+            if (
+                _psql_scalar(
+                    f"SELECT backend_type FROM sandbox_lifecycle_history WHERE sandbox_id = '{source_id}';"
+                )
+                == "kubernetes"
+            ):
+                history_created = True
+                break
+            await asyncio.sleep(0.5)
+        assert history_created, (
+            f"Expected sandbox_lifecycle_history row for {source_id} in PostgreSQL"
+        )
+
+        await source.destroy()
+        source = None
+
+        deadline = time.monotonic() + 20.0
+        history_deleted = False
+        while time.monotonic() < deadline:
+            if (
+                _psql_scalar(
+                    f"SELECT deleted_at IS NOT NULL FROM sandbox_lifecycle_history WHERE sandbox_id = '{source_id}';"
+                )
+                == "t"
+            ):
+                history_deleted = True
+                break
+            await asyncio.sleep(0.5)
+        assert history_deleted, (
+            f"Expected deleted_at to be recorded in sandbox_lifecycle_history for {source_id}"
+        )
+
+        # When routed via direct Kind NodePort (standard on Linux CI), replace the
+        # opensandbox-server Pod to prove snapshot metadata survives full Pod replacement via PostgreSQL.
+        if not TEST_DOMAIN.startswith(("localhost:", "127.0.0.1:")):
+            _kubectl(
+                "rollout",
+                "restart",
+                "deployment/opensandbox-server",
+                "-n",
+                SERVER_NAMESPACE,
+            )
+            _kubectl(
+                "rollout",
+                "status",
+                "deployment/opensandbox-server",
+                "-n",
+                SERVER_NAMESPACE,
+                "--timeout=180s",
+            )
+            health_url = f"{TEST_PROTOCOL}://{TEST_DOMAIN}/health"
+            async with httpx.AsyncClient(timeout=5.0, trust_env=False) as health_client:
+                deadline = time.monotonic() + 60.0
+                healthy = False
+                while time.monotonic() < deadline:
+                    try:
+                        resp = await health_client.get(health_url)
+                        if resp.status_code == 200:
+                            healthy = True
+                            break
+                    except httpx.HTTPError:
+                        pass
+                    await asyncio.sleep(1.0)
+                assert healthy, "Restarted opensandbox-server did not report /health 200"
+
+        persisted = await manager.get_snapshot(snapshot_id)
+        assert persisted.id == snapshot_id
+        assert persisted.status.state == "Ready"
+        listed = await manager.list_snapshots(
+            SnapshotFilter(name=snap_name, states=["Ready"], page=1, page_size=10)
+        )
+        assert [s.id for s in listed.snapshot_infos] == [snapshot_id]
+
+        restored = await Sandbox.create(
+            snapshot_id=snapshot_id,
+            resource=get_e2e_sandbox_resource(),
+            connection_config=config,
+            timeout=timedelta(minutes=5),
+            ready_timeout=timedelta(seconds=150),
+            secure_access=is_secure_access_verifiable(),
+        )
+        read_res = await restored.commands.run(f"cat {marker_path}")
+        assert read_res.error is None
+        assert "".join(m.text for m in read_res.logs.stdout) == marker_value
+        await restored.destroy()
+        restored = None
+
+        await manager.delete_snapshot(snapshot_id)
+        snapshot_id = None
+    finally:
+        if restored is not None:
+            try:
+                await restored.destroy()
+            except Exception:
+                pass
+        if source is not None:
+            try:
+                await source.destroy()
+            except Exception:
+                pass
+        if snapshot_id is not None:
+            try:
+                await manager.delete_snapshot(snapshot_id)
+            except Exception:
+                pass
+        await manager.close()

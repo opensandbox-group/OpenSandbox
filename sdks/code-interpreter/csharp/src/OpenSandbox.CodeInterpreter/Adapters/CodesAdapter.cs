@@ -252,6 +252,14 @@ internal sealed class CodesAdapter : ICodes, IExecdHealth
             await dispatcher.DispatchAsync(ev).ConfigureAwait(false);
         }
 
+        var isBackground = string.Equals(context.Language, "background-command", StringComparison.Ordinal);
+        if (!isBackground && execution.Complete == null && execution.Error == null)
+        {
+            throw new SandboxException(
+                "Code execution stream ended without a terminal event",
+                error: new SandboxError(SandboxErrorCodes.CommandStreamIncomplete));
+        }
+
         // Infer the exit code the same way CommandsAdapter does.
         if (execution.Error != null)
         {

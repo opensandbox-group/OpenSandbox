@@ -343,6 +343,44 @@ public class CodesAdapterTests
         });
     }
 
+    [Theory]
+    [InlineData("", new string[0])]
+    [InlineData("data: {\"type\":\"init\",\"text\":\"exec-cut\",\"timestamp\":1}\n\n", new string[0])]
+    [InlineData("data: {\"type\":\"init\",\"text\":\"exec-cut\",\"timestamp\":1}\n\ndata: {\"type\":\"stdout\",\"text\":\"step 1\\n\",\"timestamp\":2}\n\n", new[] { "step 1\n" })]
+    public async Task RunAsync_RejectsStreamWithoutTerminalEvent(string sseBody, string[] expectedStdout)
+    {
+        var seenStdout = new List<string>();
+        var sseHandler = new StubHttpMessageHandler((_, _) =>
+        {
+            var response = new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(sseBody, Encoding.UTF8, "text/event-stream")
+            };
+            return Task.FromResult(response);
+        });
+
+        var adapter = CreateAdapter(
+            new StubHttpMessageHandler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK))),
+            sseHandler);
+
+        var ex = await Assert.ThrowsAsync<SandboxException>(() => adapter.RunAsync(
+            "long_job()",
+            new RunCodeOptions
+            {
+                Handlers = new ExecutionHandlers
+                {
+                    OnStdout = msg =>
+                    {
+                        seenStdout.Add(msg.Text);
+                        return Task.CompletedTask;
+                    }
+                }
+            }));
+
+        Assert.Equal(SandboxErrorCodes.CommandStreamIncomplete, ex.Error.Code);
+        Assert.Equal(expectedStdout, seenStdout);
+    }
+
     private static async Task DrainAsync<T>(IAsyncEnumerable<T> source)
     {
         await foreach (var _ in source)

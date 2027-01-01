@@ -18,6 +18,8 @@ package com.alibaba.opensandbox.sandbox.infrastructure.adapters.service
 
 import com.alibaba.opensandbox.sandbox.HttpClientProvider
 import com.alibaba.opensandbox.sandbox.api.models.execd.EventNode
+import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxError
+import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxException
 import com.alibaba.opensandbox.sandbox.domain.models.execd.executions.Execution
 import com.alibaba.opensandbox.sandbox.domain.models.execd.isolated.BindMount
 import com.alibaba.opensandbox.sandbox.domain.models.execd.isolated.CreateIsolatedSessionRequest
@@ -430,6 +432,13 @@ internal class IsolatedSessionsAdapter(
                         decodeEvent(payload)?.let(dispatcher::dispatch)
                     }
                 }
+            }
+
+            if (execution.complete == null && execution.error == null) {
+                throw SandboxException(
+                    message = "Foreground command stream ended without a terminal event",
+                    error = SandboxError(SandboxError.COMMAND_STREAM_INCOMPLETE),
+                )
             }
 
             execution.exitCode = inferExitCode(execution)
