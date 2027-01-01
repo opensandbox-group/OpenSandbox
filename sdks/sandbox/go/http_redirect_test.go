@@ -397,3 +397,34 @@ func TestUploadFileRejectsRedirectThatDowngradesMethod(t *testing.T) {
 	require.True(t, strings.Contains(err.Error(), "refusing 302 redirect that would change POST to GET"), err.Error())
 	require.Equal(t, int32(0), targetCalls.Load())
 }
+
+func TestUnfollowedWriteRedirect(t *testing.T) {
+	for _, status := range []int{http.StatusFound, http.StatusTemporaryRedirect} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				w.Header().Set("Location", "/other")
+				w.Header().Set("X-Request-ID", "unfollowed")
+				w.WriteHeader(status)
+				_, _ = io.WriteString(w, "{}")
+			}))
+			defer server.Close()
+			client := NewExecdClient(server.URL, "", WithHTTPClient(&http.Client{
+				CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+			}))
+			ctx := context.Background()
+			check := func(err error) {
+				t.Helper()
+				var apiErr *APIError
+				require.ErrorAs(t, err, &apiErr)
+				require.Equal(t, status, apiErr.StatusCode)
+				require.Equal(t, "unfollowed", apiErr.RequestID)
+			}
+			check(client.CreateDirectory(ctx, "/work", 755))
+			_, err := client.CreateSession(ctx)
+			check(err)
+			require.Equal(t, int32(2), calls.Load())
+		})
+	}
+}

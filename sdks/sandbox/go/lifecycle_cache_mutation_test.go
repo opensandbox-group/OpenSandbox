@@ -25,7 +25,7 @@ import (
 
 func TestLifecycleMutationInvalidatesEndpointCache(t *testing.T) {
 	for _, operation := range []string{"pause", "resume", "delete"} {
-		for _, status := range []int{http.StatusNoContent, http.StatusInternalServerError} {
+		for _, status := range []int{http.StatusNoContent, http.StatusTemporaryRedirect, http.StatusInternalServerError} {
 			t.Run(fmt.Sprintf("%s/%d", operation, status), func(t *testing.T) {
 				reads := 0
 				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -57,21 +57,22 @@ func TestLifecycleMutationInvalidatesEndpointCache(t *testing.T) {
 				case "delete":
 					err = client.DeleteSandbox(ctx, "sandbox")
 				}
-				if (err != nil) != (status >= 400) {
+				failed := status != http.StatusNoContent
+				if (err != nil) != failed {
 					t.Fatalf("mutation error = %v", err)
 				}
 				after, err := client.GetEndpoint(ctx, "sandbox", 8080, nil)
 				if err != nil {
 					t.Fatal(err)
 				}
-				if status < 400 && before.Endpoint == after.Endpoint {
+				if !failed && before.Endpoint == after.Endpoint {
 					t.Errorf("successful mutation retained stale endpoint %q", after.Endpoint)
 				}
-				if status >= 400 && (before.Endpoint != after.Endpoint || reads != 1) {
+				if failed && (before.Endpoint != after.Endpoint || reads != 1) {
 					t.Errorf("failed mutation evicted endpoint: reads=%d", reads)
 				}
 				for _, key := range variants {
-					if _, ok := client.cache.Get(key); ok != (status >= 400) {
+					if _, ok := client.cache.Get(key); ok != failed {
 						t.Errorf("cache presence for %+v = %v", key, ok)
 					}
 				}

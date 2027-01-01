@@ -487,6 +487,19 @@ func (c *Client) doRequestOnce(ctx context.Context, method, path string, body an
 		return handleError(resp)
 	}
 
+	// A missing Location or ErrUseLastResponse can leave a redirect as
+	// the final response. Its body cannot confirm that the write succeeded.
+	if resp.StatusCode >= 300 && method != http.MethodGet && method != http.MethodHead {
+		return &APIError{
+			StatusCode: resp.StatusCode,
+			RequestID:  resp.Header.Get("X-Request-Id"),
+			Response: ErrorResponse{
+				Code:    http.StatusText(resp.StatusCode),
+				Message: fmt.Sprintf("unexpected HTTP %d response to %s", resp.StatusCode, method),
+			},
+		}
+	}
+
 	// A JSON call answered with an event stream reached a server that does not
 	// support it, such as an execd that predates isolated background runs and
 	// runs the code in the foreground. Reading on would wait for the stream to
