@@ -58,6 +58,8 @@ func (s *Sandbox) RunCommandWithOpts(ctx context.Context, req RunCommandRequest,
 }
 
 // ExecuteCode executes code in a context and streams output via SSE.
+// If a foreground stream ends normally without a completion or execution error
+// event, it returns the result collected so far and [ErrIncompleteCommand].
 func (s *Sandbox) ExecuteCode(ctx context.Context, req RunCodeRequest, handlers *ExecutionHandlers) (*Execution, error) {
 	if s.execd == nil {
 		return nil, fmt.Errorf("opensandbox: execd client not initialized")
@@ -81,6 +83,8 @@ func (s *Sandbox) ExecuteCode(ctx context.Context, req RunCodeRequest, handlers 
 	if background {
 		// Always clear the fallback because neither background startup nor launch failure carries an exit status.
 		exec.ExitCode = nil
+	} else if isIncompleteCommandStream(exec, err) {
+		err = ErrIncompleteCommand
 	}
 	return exec, err
 }

@@ -24,7 +24,7 @@ import pytest
 from opensandbox import Sandbox
 from opensandbox.config import ConnectionConfig
 from opensandbox.constants import DEFAULT_EGRESS_PORT
-from opensandbox.exceptions import SandboxApiException
+from opensandbox.exceptions import SandboxApiException, SandboxException
 from opensandbox.models.execd import (
     ExecutionComplete,
     ExecutionError,
@@ -1763,13 +1763,10 @@ class TestSandboxE2E:
             assert execution.error.value
             _assert_recent_timestamp_ms(execution.error.timestamp, tolerance_ms=180_000)
 
-    @pytest.mark.timeout(120)
+    @pytest.mark.timeout(240)
     @pytest.mark.order(6)
     async def test_05_sandbox_pause(self):
         """Test sandbox pause operation and duplicate-pause conflict handling."""
-        if is_kubernetes_runtime():
-            pytest.skip("Pause is not supported by the default Kubernetes runtime setup")
-
         await self._ensure_sandbox_created()
         sandbox = TestSandboxE2E.sandbox
 
@@ -1787,24 +1784,31 @@ class TestSandboxE2E:
         start_time = time.time()
         poll_count = 0
         final_status = None
+        last_status = None
 
-        logger.info("Polling for status change (timeout: 30s)...")
-        while poll_count < 30:
+        logger.info("Polling for status change (timeout: 150s)...")
+        while poll_count < 150:
             await asyncio.sleep(1)
             poll_count += 1
 
             info = await sandbox.get_info()
             current_status = info.status
+            last_status = current_status
             logger.info(f"Poll {poll_count}: Status = {current_status.state}")
 
-            if current_status.state == "Pausing":
+            if current_status.state in {"Running", "Pausing"}:
                 continue
-            else:
-                final_status = current_status
-                break
+            final_status = current_status
+            break
 
-        assert final_status is not None, "Failed to get final status after pause operation"
-        assert final_status.state == "Paused", "Sandbox should be in Paused state"
+        assert final_status is not None, (
+            "Sandbox did not finish pausing within 150s "
+            f"(last={last_status.state if last_status else None})"
+        )
+        assert final_status.state == "Paused", (
+            f"Sandbox should be in Paused state, got {final_status.state} "
+            f"(reason={final_status.reason}, message={final_status.message})"
+        )
 
         # Pausing an already paused sandbox must return 409 Conflict.
         with pytest.raises(SandboxApiException) as conflict_err:
@@ -1814,20 +1818,17 @@ class TestSandboxE2E:
         # Verify pause semantics: execd should be unreachable.
         try:
             healthy = await asyncio.wait_for(sandbox.is_healthy(), timeout=15)
-        except asyncio.TimeoutError:
+        except (asyncio.TimeoutError, SandboxException):
             healthy = False
         assert healthy is False, "Sandbox should be unhealthy after pause"
 
         elapsed_time = (time.time() - start_time) * 1000
         logger.info(f"✓ Sandbox pause confirmed in {elapsed_time:.2f} ms")
 
-    @pytest.mark.timeout(120)
+    @pytest.mark.timeout(240)
     @pytest.mark.order(7)
     async def test_06_sandbox_resume(self):
         """Test sandbox resume operation and duplicate-resume conflict handling."""
-        if is_kubernetes_runtime():
-            pytest.skip("Resume is not supported by the default Kubernetes runtime setup")
-
         await self._ensure_sandbox_created()
         sandbox = TestSandboxE2E.sandbox
 
@@ -1839,6 +1840,7 @@ class TestSandboxE2E:
         resumed = await Sandbox.resume(
             sandbox_id=sandbox.id,
             connection_config=TestSandboxE2E.connection_config,
+            resume_timeout=timedelta(seconds=150),
         )
         # Replace the class-held instance so subsequent operations/teardown use the resumed instance.
         TestSandboxE2E.sandbox = resumed
@@ -1848,8 +1850,8 @@ class TestSandboxE2E:
         poll_count = 0
         final_status = None
 
-        logger.info("Polling for status change (timeout: 1 minute)...")
-        while poll_count < 60:
+        logger.info("Polling for status change (timeout: 150s)...")
+        while poll_count < 150:
             await asyncio.sleep(1)
             poll_count += 1
 

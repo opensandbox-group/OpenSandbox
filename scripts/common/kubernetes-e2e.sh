@@ -46,6 +46,142 @@ k8s_e2e_resolve_routable_kind_node_ip() {
   return 1
 }
 
+k8s_e2e_configure_kind_snapshot_registry() {
+  local namespace="$1"
+  local registry_host="$2"
+  local registry_addr="$3"
+  local cluster_ip
+  cluster_ip="$(kubectl get service docker-registry -n "${namespace}" -o jsonpath='{.spec.clusterIP}')"
+  if [ -z "${cluster_ip}" ] || [ "${cluster_ip}" = "None" ]; then
+    echo "docker-registry Service in ${namespace} has no ClusterIP: ${cluster_ip}" >&2
+    return 1
+  fi
+
+  local node
+  for node in $(kind get nodes --name "${KIND_CLUSTER}"); do
+    docker exec "${node}" sh -c 'set -eu
+config=/etc/containerd/config.toml
+dump=$(containerd config dump)
+hosts_dir=$(printf "%s\n" "$dump" | awk -F "[\"\047]" '\''
+  /^[[:space:]]*\[/ { registry = /\.registry\]/ }
+  registry && /^[[:space:]]*config_path[[:space:]]*=/ { print $2; exit }
+'\'')
+restart=false
+if [ -z "$hosts_dir" ]; then
+  hosts_dir=/etc/containerd/certs.d
+  plugin=io.containerd.grpc.v1.cri
+  if grep -Eq "^[[:space:]]*version[[:space:]]*=[[:space:]]*3([[:space:]]|$)" "$config"; then
+    plugin=io.containerd.cri.v1.images
+  fi
+  tmp=$(mktemp)
+  trap "rm -f \"$tmp\"" EXIT
+  awk -v plugin="$plugin" -v dir="$hosts_dir" '\''
+    /^[[:space:]]*\[/ {
+      header = $0
+      sub(/#.*/, "", header)
+      gsub(/[[:space:]"\047]/, "", header)
+      registry = (header == "[plugins." plugin ".registry]")
+      if (registry) {
+        print
+        print "  config_path = \"" dir "\""
+        found = 1
+        next
+      }
+    }
+    registry && /^[[:space:]]*["\047]?config_path["\047]?[[:space:]]*=/ { next }
+    { print }
+    END {
+      if (!found) {
+        print "[plugins.\"" plugin "\".registry]"
+        print "  config_path = \"" dir "\""
+      }
+    }
+  '\'' "$config" > "$tmp"
+  containerd --config "$tmp" config dump >/dev/null
+  cat "$tmp" > "$config"
+  restart=true
+fi
+hosts_dir=${hosts_dir%%:*}/$2
+mkdir -p "$hosts_dir"
+cat > "$hosts_dir/hosts.toml" <<EOF
+server = "http://$2"
+
+[host."http://$2"]
+  capabilities = ["pull", "resolve"]
+EOF
+awk -v host="$1" '\''$2 != host'\'' /etc/hosts > /tmp/pause-resume-hosts
+printf "%s %s\n" "$3" "$1" >> /tmp/pause-resume-hosts
+cat /tmp/pause-resume-hosts > /etc/hosts
+rm -f /tmp/pause-resume-hosts
+if [ "$restart" = true ]; then
+  systemctl restart containerd
+fi
+' sh "${registry_host}" "${registry_addr}" "${cluster_ip}"
+  done
+}
+
+k8s_e2e_deploy_snapshot_registry() {
+  local registry_host="docker-registry.${E2E_NAMESPACE}.svc.cluster.local"
+  local registry_addr="${registry_host}:5000"
+  kubectl get namespace "${E2E_NAMESPACE}" >/dev/null 2>&1 || kubectl create namespace "${E2E_NAMESPACE}"
+
+  local secret_name
+  for secret_name in registry-snapshot-push-secret registry-pull-secret; do
+    kubectl delete secret "${secret_name}" -n "${E2E_NAMESPACE}" --ignore-not-found=true >/dev/null 2>&1 || true
+    kubectl create secret docker-registry "${secret_name}" \
+      --docker-server="${registry_addr}" \
+      --docker-username=e2e-user \
+      --docker-password=e2e-pass \
+      -n "${E2E_NAMESPACE}"
+  done
+
+  kubectl patch serviceaccount default -n "${E2E_NAMESPACE}" \
+    -p '{"imagePullSecrets":[{"name":"registry-pull-secret"}]}'
+
+  cat <<EOF | kubectl apply -n "${E2E_NAMESPACE}" -f -
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: docker-registry
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: docker-registry
+  template:
+    metadata:
+      labels:
+        app: docker-registry
+    spec:
+      containers:
+        - name: registry
+          image: ${SNAPSHOT_REGISTRY_LOCAL_IMG:-opensandbox/e2e-registry:e2e-local}
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 5000
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/registry
+      volumes:
+        - name: data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: docker-registry
+spec:
+  type: ClusterIP
+  selector:
+    app: docker-registry
+  ports:
+    - port: 5000
+      targetPort: 5000
+EOF
+  kubectl wait --for=condition=available --timeout=120s deployment/docker-registry -n "${E2E_NAMESPACE}"
+  k8s_e2e_configure_kind_snapshot_registry "${E2E_NAMESPACE}" "${registry_host}" "${registry_addr}"
+}
+
 k8s_e2e_setup_kind_and_controller() {
   cd "${REPO_ROOT}/kubernetes"
   make setup-test-e2e KIND_CLUSTER="${KIND_CLUSTER}" KIND_K8S_VERSION="${KIND_K8S_VERSION}"
@@ -59,9 +195,31 @@ k8s_e2e_setup_kind_and_controller() {
     kind load docker-image --name "${KIND_CLUSTER}" "${TASK_EXECUTOR_IMG}"
     export OPENSANDBOX_TEST_TASK_EXECUTOR_IMAGE="${TASK_EXECUTOR_IMG}"
   fi
+  if [ "${E2E_K8S_SNAPSHOT_ENABLED:-false}" = "true" ]; then
+    IMAGE_COMMITTER_IMG="${IMAGE_COMMITTER_IMG:-opensandbox/image-committer:e2e-local}"
+    SNAPSHOT_REGISTRY="docker-registry.${E2E_NAMESPACE}.svc.cluster.local:5000"
+    make docker-build-image-committer IMAGE_COMMITTER_IMG="${IMAGE_COMMITTER_IMG}"
+    kind load docker-image --name "${KIND_CLUSTER}" "${IMAGE_COMMITTER_IMG}"
+    printf 'FROM %s\nLABEL opensandbox.e2e="snapshot-registry"\n' "${SNAPSHOT_REGISTRY_IMAGE:-registry:2}" \
+      | docker build -t "${SNAPSHOT_REGISTRY_LOCAL_IMG:-opensandbox/e2e-registry:e2e-local}" -
+    kind load docker-image --name "${KIND_CLUSTER}" "${SNAPSHOT_REGISTRY_LOCAL_IMG:-opensandbox/e2e-registry:e2e-local}"
+  fi
   make install
-  make deploy CONTROLLER_IMG="${CONTROLLER_IMG}"
-  kubectl wait --for=condition=available --timeout=180s deployment/opensandbox-controller-manager -n opensandbox-system
+  if [ "${E2E_K8S_SNAPSHOT_ENABLED:-false}" = "true" ]; then
+    make deploy \
+      CONTROLLER_IMG="${CONTROLLER_IMG}" \
+      SNAPSHOT_REGISTRY="${SNAPSHOT_REGISTRY}" \
+      IMAGE_COMMITTER_IMG="${IMAGE_COMMITTER_IMG}"
+    kubectl patch deployment opensandbox-controller-manager -n opensandbox-system \
+      --type='json' \
+      -p='[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--snapshot-exclude-containers=egress"}]'
+  else
+    make deploy CONTROLLER_IMG="${CONTROLLER_IMG}"
+  fi
+  kubectl rollout status deployment/opensandbox-controller-manager -n opensandbox-system --timeout=180s
+  if [ "${E2E_K8S_SNAPSHOT_ENABLED:-false}" = "true" ]; then
+    k8s_e2e_deploy_snapshot_registry
+  fi
   cd "${REPO_ROOT}"
 }
 
@@ -74,6 +232,10 @@ k8s_e2e_build_runtime_images() {
     printf 'FROM %s\nLABEL opensandbox.e2e="renew-redis"\n' "${RENEW_REDIS_IMAGE:-redis:7-alpine}" \
       | docker build -t "${RENEW_REDIS_LOCAL_IMG:-opensandbox/renew-redis:e2e-local}" -
   fi
+  if [ "${E2E_STORE_BACKEND:-sqlite}" = "postgresql" ]; then
+    printf 'FROM %s\nLABEL opensandbox.e2e="postgres"\n' "${POSTGRES_IMAGE:-postgres:16-alpine}" \
+      | docker build -t "${POSTGRES_LOCAL_IMG:-opensandbox/e2e-postgres:e2e-local}" -
+  fi
   docker pull "${SANDBOX_TEST_IMAGE}"
 }
 
@@ -84,6 +246,9 @@ k8s_e2e_kind_load_runtime_images() {
   if [ "${E2E_SERVER_GATEWAY_ENABLED:-false}" = "true" ]; then
     kind load docker-image --name "${KIND_CLUSTER}" "${INGRESS_IMG}"
     kind load docker-image --name "${KIND_CLUSTER}" "${RENEW_REDIS_LOCAL_IMG:-opensandbox/renew-redis:e2e-local}"
+  fi
+  if [ "${E2E_STORE_BACKEND:-sqlite}" = "postgresql" ]; then
+    kind load docker-image --name "${KIND_CLUSTER}" "${POSTGRES_LOCAL_IMG:-opensandbox/e2e-postgres:e2e-local}"
   fi
   # Load the multi-arch test image without kind load: it runs
   # "ctr images import --all-platforms", which fails with "content digest ...
@@ -273,6 +438,24 @@ EOF
 
   [storage]
   allowed_host_paths = []
+EOF
+    if [ "${E2E_STORE_BACKEND:-sqlite}" = "postgresql" ]; then
+      cat <<EOF
+
+  [store]
+  type = "postgresql"
+
+  [store.postgresql]
+  dsn = "postgresql://opensandbox:opensandbox@opensandbox-postgres.${SERVER_NAMESPACE}.svc.cluster.local:5432/opensandbox"
+  min_pool_size = 1
+  max_pool_size = 5
+  snapshot_recovery_interval_seconds = 2.0
+
+  [store.lifecycle_history]
+  enabled = true
+EOF
+    fi
+    cat <<EOF
 
   [renew_intent]
   enabled = true
@@ -411,8 +594,67 @@ EOF
   kubectl wait --for=condition=available --timeout=120s deployment/opensandbox-renew-redis -n "${SERVER_NAMESPACE}"
 }
 
+k8s_e2e_deploy_postgres() {
+  cat <<EOF | kubectl apply -n "${SERVER_NAMESPACE}" -f -
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: opensandbox-postgres
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: opensandbox-postgres
+  template:
+    metadata:
+      labels:
+        app: opensandbox-postgres
+    spec:
+      containers:
+        - name: postgres
+          image: ${POSTGRES_LOCAL_IMG:-opensandbox/e2e-postgres:e2e-local}
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: POSTGRES_USER
+              value: opensandbox
+            - name: POSTGRES_PASSWORD
+              value: opensandbox
+            - name: POSTGRES_DB
+              value: opensandbox
+          ports:
+            - containerPort: 5432
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "opensandbox", "-d", "opensandbox"]
+            initialDelaySeconds: 2
+            periodSeconds: 2
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: opensandbox-postgres
+spec:
+  selector:
+    app: opensandbox-postgres
+  ports:
+    - port: 5432
+      targetPort: 5432
+EOF
+  kubectl wait --for=condition=available --timeout=120s deployment/opensandbox-postgres -n "${SERVER_NAMESPACE}"
+}
+
 k8s_e2e_helm_install_server() {
   kubectl get namespace "${SERVER_NAMESPACE}" >/dev/null 2>&1 || kubectl create namespace "${SERVER_NAMESPACE}"
+  if [ "${E2E_STORE_BACKEND:-sqlite}" = "postgresql" ]; then
+    k8s_e2e_deploy_postgres
+  fi
   if [ "${E2E_SERVER_GATEWAY_ENABLED:-false}" = "true" ]; then
     k8s_e2e_deploy_renew_redis
   fi
@@ -459,6 +701,7 @@ k8s_e2e_wait_http_ok() {
 k8s_e2e_export_sandbox_resource_env() {
   export OPENSANDBOX_E2E_SANDBOX_CPU="${OPENSANDBOX_E2E_SANDBOX_CPU:-250m}"
   export OPENSANDBOX_E2E_SANDBOX_MEMORY="${OPENSANDBOX_E2E_SANDBOX_MEMORY:-512Mi}"
+  export OPENSANDBOX_E2E_STORE_BACKEND="${E2E_STORE_BACKEND:-sqlite}"
 }
 
 k8s_e2e_generate_sdk_and_run_kubernetes_mini() {

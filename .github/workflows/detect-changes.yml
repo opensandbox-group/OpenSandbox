@@ -138,6 +138,7 @@ jobs:
                 path === "tests/python/tests/test_sandbox_e2e_sync.py" ||
                 path === "tests/python/tests/test_sandbox_manager_e2e.py" ||
                 path === "tests/python/tests/test_sandbox_manager_e2e_sync.py" ||
+                path === "tests/python/tests/test_snapshot_e2e.py" ||
                 path === "tests/python/tests/support/credential_vault_echo_server.py" ||
                 path === "tests/python/tests/support/secure_access_assertions.py" ||
                 path === "tests/python/tests/support/server-pool.yaml" ||
