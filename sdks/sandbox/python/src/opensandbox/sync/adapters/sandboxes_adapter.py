@@ -414,6 +414,14 @@ class SandboxesAdapterSync(SandboxesSync):
     def resume_sandbox(
         self, sandbox_id: str, *, timeout: timedelta | None = None
     ) -> None:
+        """Resume a previously paused sandbox.
+
+        Invalidates cached endpoints for ``sandbox_id`` once the server accepts
+        the resume request (consistent with ``pause_sandbox`` and
+        ``kill_sandbox``). Lookups started after this call and before the server
+        publishes the resumed route reflect whatever endpoint the server returns
+        at that time.
+        """
         try:
             from opensandbox.api.lifecycle.api.sandboxes import (
                 post_sandboxes_sandbox_id_resume,
@@ -424,6 +432,7 @@ class SandboxesAdapterSync(SandboxesSync):
                 body=SandboxModelConverter.to_api_resume_request(timeout),
             )
             handle_api_error(response_obj, f"Resume sandbox {sandbox_id}")
+            self.invalidate_endpoint_cache(sandbox_id)
         except Exception as e:
             logger.warning(f"Failed to resume sandbox {sandbox_id}: {e}")
             raise ExceptionConverter.to_sandbox_exception(e) from e

@@ -15,9 +15,11 @@
 #
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
+import httpx
 import pytest
 
 from opensandbox.adapters.sandboxes_adapter import SandboxesAdapter
@@ -28,6 +30,7 @@ from opensandbox.models.sandboxes import (
     CreateSnapshotRequest,
     NetworkPolicy,
     NetworkRule,
+    SandboxEndpoint,
     SandboxFilter,
     SandboxImageSpec,
     SnapshotFilter,
@@ -711,3 +714,108 @@ async def test_resume_sandbox_logs_warning_and_not_error_on_failure(
         for msg in debug_messages
     )
     assert all(r.exc_info is None for r in caplog.records if r.levelname == "WARNING")
+
+
+@pytest.mark.asyncio
+async def test_resume_sandbox_invalidates_cached_and_overlapping_endpoints() -> None:
+    resumed = False
+    get_count = 0
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal get_count
+        if request.url.path.endswith("/sandboxes/sbx-1/endpoints/8080"):
+            get_count += 1
+            endpoint = "resumed:8080" if resumed else "stale:8080"
+            return httpx.Response(200, json={"endpoint": endpoint})
+        if request.url.path.endswith("/sandboxes/sbx-2/endpoints/8080"):
+            return httpx.Response(200, json={"endpoint": "other:8080"})
+        if request.url.path.endswith("/sandboxes/sbx-1/resume"):
+            return httpx.Response(202)
+        if request.url.path.endswith("/sandboxes/sbx-fail/resume"):
+            return httpx.Response(500, json={"code": "Internal", "message": "boom"})
+        raise AssertionError(f"unexpected request: {request.method} {request.url}")
+
+    adapter = SandboxesAdapter(
+        ConnectionConfig(
+            domain="sandbox.test",
+            protocol="http",
+            transport=httpx.MockTransport(handle),
+        )
+    )
+    try:
+        assert await adapter.get_sandbox_endpoint("sbx-1", 8080) == SandboxEndpoint(
+            endpoint="stale:8080"
+        )
+        assert await adapter.get_sandbox_endpoint("sbx-2", 8080) == SandboxEndpoint(
+            endpoint="other:8080"
+        )
+
+        # A failed resume must leave cached endpoints intact.
+        with pytest.raises(SandboxApiException):
+            await adapter.resume_sandbox("sbx-fail")
+        assert await adapter.get_sandbox_endpoint("sbx-1", 8080) == SandboxEndpoint(
+            endpoint="stale:8080"
+        )
+        assert get_count == 1
+
+        # A successful resume must evict sbx-1's cached route without affecting sbx-2.
+        resumed = True
+        await adapter.resume_sandbox("sbx-1")
+        assert await adapter.get_sandbox_endpoint("sbx-1", 8080) == SandboxEndpoint(
+            endpoint="resumed:8080"
+        )
+        assert get_count == 2
+        assert await adapter.get_sandbox_endpoint("sbx-2", 8080) == SandboxEndpoint(
+            endpoint="other:8080"
+        )
+    finally:
+        await adapter.aclose()
+
+
+@pytest.mark.asyncio
+async def test_late_endpoint_lookup_during_resume_cannot_repopulate_cache() -> None:
+    resume_started = asyncio.Event()
+    lookup_started = asyncio.Event()
+    resume_finished = asyncio.Event()
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/sandboxes/sbx-1/resume"):
+            resume_started.set()
+            await lookup_started.wait()
+            return httpx.Response(202)
+        if request.url.path.endswith("/sandboxes/sbx-1/endpoints/8080"):
+            if resume_finished.is_set():
+                return httpx.Response(200, json={"endpoint": "resumed:8080"})
+            if resume_started.is_set():
+                lookup_started.set()
+                await resume_finished.wait()
+            return httpx.Response(200, json={"endpoint": "stale:8080"})
+        raise AssertionError(f"unexpected request: {request.method} {request.url}")
+
+    adapter = SandboxesAdapter(
+        ConnectionConfig(
+            domain="sandbox.test",
+            protocol="http",
+            transport=httpx.MockTransport(handle),
+        )
+    )
+    try:
+
+        async def do_resume() -> None:
+            await adapter.resume_sandbox("sbx-1")
+            resume_finished.set()
+
+        async def overlapping_lookup() -> SandboxEndpoint:
+            await resume_started.wait()
+            return await adapter.get_sandbox_endpoint("sbx-1", 8080)
+
+        _, late = await asyncio.wait_for(
+            asyncio.gather(do_resume(), overlapping_lookup()), timeout=5
+        )
+        assert late == SandboxEndpoint(endpoint="stale:8080")
+
+        fresh = await adapter.get_sandbox_endpoint("sbx-1", 8080)
+        assert fresh == SandboxEndpoint(endpoint="resumed:8080")
+    finally:
+        resume_finished.set()
+        await adapter.aclose()
