@@ -418,6 +418,7 @@ Runtime notes:
 
 - In browsers, the SDK uses the global `fetch` implementation.
 - `requestTimeoutSeconds` bounds the wait for a response: it stops applying once the response headers arrive (streaming responses are not cut off). It never caps a healthy file upload body, which can legitimately take longer than the timeout; on Node.js a stalled upload, or an upload that gets no response headers within the timeout once the body has been sent, is aborted instead of hanging (the Go SDK's `ResponseHeaderTimeout` contract).
+- Failed requests are retried under `retryPolicy` (OSEP-0017, the same rules as the Python, Go and Kotlin SDKs). `GET`/`HEAD`/`PUT`/`DELETE`/`OPTIONS` retry on connection failures, timeouts and `429`/`502`/`503`, up to 3 retries with decorrelated-jitter backoff, honoring `Retry-After` up to 60 seconds. `POST`/`PATCH` retry only when the connection was never established (refused, DNS, connect timeout), unless you list statuses in `retryableStatusCodesNonIdempotent`. Streaming request bodies are not replayed, and SSE streams and file uploads are never retried. Pass `RetryPolicy.disabled()` to fail fast; the wake retry below has its own switch, `wakeRetryEnabled`.
 - In Node.js, every `Sandbox` and `SandboxManager` gets its own transport via `withTransportIfMissing()` unless you pass an already-initialized `ConnectionConfig`; shared configs are reused, and the SDK only closes transports it allocated itself. Call `sandbox.close()` or `manager.close()` when you are done so the SDK can release the agent it owns.
 
 | Parameter               | Description                                                                                                  | Default          | Environment Variable   |
@@ -434,6 +435,7 @@ Runtime notes:
 | `endpointCacheDisabled` | Disable endpoint caching entirely                                                                            | `false`          | -                      |
 | `disableMetrics`        | Opt out of create-latency telemetry                                                                          | `false`          | `OPENSANDBOX_DISABLE_METRICS=1` |
 | `enableTracing`         | Emit pool trace context headers                                                                              | `false`          | -                      |
+| `retryPolicy`           | General request retry (OSEP-0017); see below                                                                 | `new RetryPolicy()` | -                   |
 
 ```ts
 import { ConnectionConfig } from "@alibaba-group/opensandbox";

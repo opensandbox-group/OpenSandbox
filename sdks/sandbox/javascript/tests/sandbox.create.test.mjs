@@ -252,7 +252,7 @@ for (const [name, options] of [
     }).withTransportIfMissing();
     t.after(() => config.closeTransport());
     let body;
-    Object.defineProperty(config, "fetch", {
+    Object.defineProperty(config, "transportFetch", {
       value: async (input, init) => {
         const request = new Request(input, init);
         const path = new URL(request.url).pathname;
@@ -297,7 +297,7 @@ for (const [name, options, expectedLimits] of [
     }).withTransportIfMissing();
     t.after(() => config.closeTransport());
     let body;
-    Object.defineProperty(config, "fetch", {
+    Object.defineProperty(config, "transportFetch", {
       value: async (input, init) => {
         const request = new Request(input, init);
         const path = new URL(request.url).pathname;
@@ -382,7 +382,7 @@ for (const [name, poolRef, extraOptions, expectedFields] of [
     }).withTransportIfMissing();
     t.after(() => config.closeTransport());
     const requests = [];
-    Object.defineProperty(config, "fetch", {
+    Object.defineProperty(config, "transportFetch", {
       value: async (input, init) => {
         const request = new Request(input, init);
         const path = new URL(request.url).pathname;
@@ -465,7 +465,7 @@ for (const [name, createCall, missingField] of [
       disableMetrics: true,
     }).withTransportIfMissing();
     t.after(() => config.closeTransport());
-    Object.defineProperty(config, "fetch", {
+    Object.defineProperty(config, "transportFetch", {
       value: async (input, init) => {
         const request = new Request(input, init);
         const path = new URL(request.url).pathname;
