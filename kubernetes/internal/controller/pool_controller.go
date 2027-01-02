@@ -372,6 +372,7 @@ func (r *PoolReconciler) removePoolAllocationFinalizerIfUnavailable(
 func (r *PoolReconciler) reconcilePool(ctx context.Context, pool *sandboxv1alpha1.Pool, batchSandboxes []*sandboxv1alpha1.BatchSandbox, pods []*corev1.Pod, totalPodCnt int32) (ctrl.Result, error) {
 	var result ctrl.Result
 	var writesStarted bool
+	attempt := 0
 
 	err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
 		// 1. Get latest Pool CR
@@ -385,6 +386,19 @@ func (r *PoolReconciler) reconcilePool(ctx context.Context, pool *sandboxv1alpha
 			result = ctrl.Result{RequeueAfter: defaultRetryTime}
 			return nil
 		}
+
+		// A conflict can mean a sandbox changed between scheduling and writing
+		// its first allocation (for example a raised minAvailable). Re-read the
+		// sandboxes so the retry schedules against the latest specs and
+		// resourceVersions instead of replaying the stale decision.
+		if attempt > 0 {
+			var err error
+			batchSandboxes, err = r.refreshBatchSandboxes(ctx, latestPool.Name, batchSandboxes)
+			if err != nil {
+				return err
+			}
+		}
+		attempt++
 
 		// 2. Handle pod eviction
 		schedulePods, evictionErr := r.handleEviction(ctx, latestPool, pods)
@@ -475,6 +489,32 @@ func (r *PoolReconciler) reconcilePool(ctx context.Context, pool *sandboxv1alpha
 	})
 
 	return result, err
+}
+
+// refreshBatchSandboxes re-reads the listed BatchSandboxes from the API server
+// (bypassing the informer cache when available) so a conflict retry schedules
+// against fresh specs and resourceVersions. Sandboxes that no longer belong to
+// the pool or were deleted are dropped.
+func (r *PoolReconciler) refreshBatchSandboxes(ctx context.Context, poolName string, sandboxes []*sandboxv1alpha1.BatchSandbox) ([]*sandboxv1alpha1.BatchSandbox, error) {
+	reader := r.APIReader
+	if reader == nil {
+		reader = r.Client
+	}
+	refreshed := make([]*sandboxv1alpha1.BatchSandbox, 0, len(sandboxes))
+	for _, sandbox := range sandboxes {
+		latest := &sandboxv1alpha1.BatchSandbox{}
+		if err := reader.Get(ctx, client.ObjectKeyFromObject(sandbox), latest); err != nil {
+			if errors.IsNotFound(err) {
+				continue
+			}
+			return nil, err
+		}
+		if latest.Spec.Template != nil || latest.Spec.PoolRef != poolName {
+			continue
+		}
+		refreshed = append(refreshed, latest)
+	}
+	return refreshed, nil
 }
 
 // backfillLegacyPoolAllocation adds PoolRef and Generation to a verified legacy

@@ -273,22 +273,22 @@ func newAnnoAllocationSyncer(c client.Client, apiReader client.Reader) allocatio
 }
 
 func (syncer *annoAllocationSyncer) SetAllocation(ctx context.Context, sandbox *sandboxv1alpha1.BatchSandbox, allocation *sandboxAllocation) error {
+	existing, err := syncer.GetAllocation(ctx, sandbox)
+	if err != nil {
+		return err
+	}
+	firstAllocation := len(existing.Pods) == 0
+
 	allocation.PoolRef = sandbox.Spec.PoolRef
 	allocation.Generation = sandbox.Generation
 	js, err := json.Marshal(allocation)
 	if err != nil {
 		return err
 	}
-	anno := sandbox.GetAnnotations()
-	if anno == nil {
-		anno = make(map[string]string)
-	}
-	anno[annoAllocStatusKey] = string(js)
-	sandbox.SetAnnotations(anno)
-
+	finalizers := sandbox.GetFinalizers()
 	needAddFinalizer := !controllerutil.ContainsFinalizer(sandbox, finalizerPoolAllocation)
 	if needAddFinalizer {
-		sandbox.SetFinalizers(append(sandbox.GetFinalizers(), finalizerPoolAllocation))
+		finalizers = append(append([]string(nil), finalizers...), finalizerPoolAllocation)
 	}
 
 	meta := map[string]any{
@@ -297,7 +297,13 @@ func (syncer *annoAllocationSyncer) SetAllocation(ctx context.Context, sandbox *
 		},
 	}
 	if needAddFinalizer {
-		meta["finalizers"] = sandbox.GetFinalizers()
+		meta["finalizers"] = finalizers
+	}
+	if firstAllocation && sandbox.ResourceVersion != "" {
+		// Guard the first allocation with the resourceVersion the schedule was
+		// computed from, so a concurrent spec change (for example a raised
+		// minAvailable) conflicts and the reconcile retries from fresh inputs.
+		meta["resourceVersion"] = sandbox.ResourceVersion
 	}
 	patchData, err := json.Marshal(map[string]any{"metadata": meta})
 	if err != nil {
@@ -309,7 +315,11 @@ func (syncer *annoAllocationSyncer) SetAllocation(ctx context.Context, sandbox *
 	persistStart := time.Now()
 	patchErr := syncer.client.Patch(ctx, obj, client.RawPatch(types.MergePatchType, patchData))
 	recordAllocatorPersistAllocStateDuration(ctx, sandbox, time.Since(persistStart), patchErr)
-	return patchErr
+	if patchErr != nil {
+		return patchErr
+	}
+	sandbox.ObjectMeta = obj.ObjectMeta
+	return nil
 }
 
 func (syncer *annoAllocationSyncer) GetAllocation(ctx context.Context, sandbox *sandboxv1alpha1.BatchSandbox) (*sandboxAllocation, error) {
@@ -568,6 +578,9 @@ func (allocator *defaultAllocator) getSandboxRequest(ctx context.Context, sandbo
 
 	if !deleting && sandbox.Spec.Replicas != nil {
 		request.PodSupplement = max(*sandbox.Spec.Replicas-int32(len(allocated)), 0)
+	}
+	if sandbox.Spec.AllocationPolicy != nil && sandbox.Spec.AllocationPolicy.MinAvailable != nil {
+		request.MinAvailable = *sandbox.Spec.AllocationPolicy.MinAvailable
 	}
 	return request, nil
 }

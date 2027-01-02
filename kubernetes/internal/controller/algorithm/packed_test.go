@@ -103,6 +103,78 @@ func TestPackedSchedule(t *testing.T) {
 			wantRelease:    map[string][]string{},
 			wantSupplement: 3, // 1 remaining for sbx2 + 2 for sbx3
 		},
+		{
+			name:          "GangAllocationDeferred",
+			availablePods: []string{"pod1", "pod2"},
+			allRequest: []*SandboxRequest{
+				{SandboxName: "sbx1", PodSupplement: 4, MinAvailable: 4},
+				{SandboxName: "sbx2", PodSupplement: 2},
+			},
+			wantAllocate:   map[string][]string{"sbx2": {"pod1", "pod2"}},
+			wantRelease:    map[string][]string{},
+			wantSupplement: 4, // sbx1 keeps its full pending demand
+		},
+		{
+			name:          "GangAllocationStartsWhenEnoughPodsAvailable",
+			availablePods: []string{"pod1", "pod2", "pod3", "pod4"},
+			allRequest: []*SandboxRequest{
+				{SandboxName: "sbx1", PodSupplement: 4, MinAvailable: 4},
+			},
+			wantAllocate:   map[string][]string{"sbx1": {"pod1", "pod2", "pod3", "pod4"}},
+			wantRelease:    map[string][]string{},
+			wantSupplement: 0,
+		},
+		{
+			name:          "GangAllocationStartsAboveMinAvailable",
+			availablePods: []string{"pod1", "pod2", "pod3"},
+			allRequest: []*SandboxRequest{
+				{SandboxName: "sbx1", PodSupplement: 4, MinAvailable: 2},
+			},
+			wantAllocate:   map[string][]string{"sbx1": {"pod1", "pod2", "pod3"}},
+			wantRelease:    map[string][]string{},
+			wantSupplement: 1,
+		},
+		{
+			name:          "GangAllocationDeferredKeepsFullDemand",
+			availablePods: []string{"pod1"},
+			allRequest: []*SandboxRequest{
+				{SandboxName: "sbx1", PodSupplement: 4, MinAvailable: 4},
+			},
+			wantAllocate:   map[string][]string{},
+			wantRelease:    map[string][]string{},
+			wantSupplement: 4,
+		},
+		{
+			name:          "GangAllocationDoesNotDeferAfterInitialAllocation",
+			availablePods: []string{"pod1"},
+			allRequest: []*SandboxRequest{
+				{SandboxName: "sbx1", CurAllocation: []string{"pod0"}, PodSupplement: 3, MinAvailable: 4},
+			},
+			wantAllocate:   map[string][]string{"sbx1": {"pod1"}},
+			wantRelease:    map[string][]string{},
+			wantSupplement: 2,
+		},
+		{
+			name:          "GangAllocationClampsMinAvailableToNeed",
+			availablePods: []string{"pod1", "pod2"},
+			allRequest: []*SandboxRequest{
+				{SandboxName: "sbx1", PodSupplement: 2, MinAvailable: 4},
+			},
+			wantAllocate:   map[string][]string{"sbx1": {"pod1", "pod2"}},
+			wantRelease:    map[string][]string{},
+			wantSupplement: 0,
+		},
+		{
+			name:          "GangAllocationDeferredLeavesPodsForLaterGang",
+			availablePods: []string{"pod1", "pod2"},
+			allRequest: []*SandboxRequest{
+				{SandboxName: "sbx1", PodSupplement: 3, MinAvailable: 3},
+				{SandboxName: "sbx2", PodSupplement: 2, MinAvailable: 2},
+			},
+			wantAllocate:   map[string][]string{"sbx2": {"pod1", "pod2"}},
+			wantRelease:    map[string][]string{},
+			wantSupplement: 3,
+		},
 	}
 
 	for _, tt := range tests {

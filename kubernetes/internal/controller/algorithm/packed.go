@@ -34,6 +34,15 @@ func (p *PackedSchedule) Schedule(availablePods []string, allRequest []*SandboxR
 		if need <= 0 {
 			continue
 		}
+		if len(req.CurAllocation) == 0 && req.MinAvailable > 0 {
+			threshold := min(req.MinAvailable, need)
+			if int32(len(availablePods)) < threshold {
+				// Defer the initial allocation and keep the full demand so the Pool
+				// still scales up; other requests may use the remaining Pods.
+				action.PodSupplement += need
+				continue
+			}
+		}
 		if int32(len(availablePods)) >= need {
 			action.ToAllocate[req.SandboxName] = availablePods[:need]
 			availablePods = availablePods[need:]

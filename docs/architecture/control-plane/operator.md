@@ -26,6 +26,7 @@ The controller manager runs three independent, level-triggered reconcilers that 
 `BatchSandbox` declaratively defines one or more sandboxes (`replicas`, default `1`):
 
 - **Provisioning source**: Either a dedicated Pod `template` (with optional per-replica `shardPatches`) or a `poolRef` naming a pre-warmed `Pool` (or automatic pool selection when configured).
+- **Pooled gang allocation**: For pooled sandboxes, `allocationPolicy.minAvailable` defers the initial allocation until at least that many Pods are available together, while other sandboxes may use the remaining available Pods. The first allocation write is guarded by the sandbox's `resourceVersion`, so a policy change made before it lands is respected and the schedule is recomputed from fresh state. Omitted or unset keeps the default per-Pod allocation.
 - **Lifecycle controls**: `expireTime` sets an absolute deletion timestamp; `pause: true|false` drives snapshot-based pause and resume for single-replica sandboxes.
 - **Task orchestration**: Optional `taskTemplate` (and `shardTaskPatches`) instructs an in-pod task executor to run structured workloads with `preStart`/`postStop` hooks and configurable post-completion retention (`Retain` or `Release`).
 - **Status reporting**: Separates infrastructure health (`Pending`, `Succeed` when Pods are running and ready, `Pausing`, `Paused`, `Resuming`, `Completed`, `Failed` with structured `PodFailed` conditions) from task execution counters.
