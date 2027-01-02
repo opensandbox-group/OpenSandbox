@@ -55,7 +55,12 @@ import type {
   Volume,
 } from "./models/sandboxes.js";
 import { SandboxOrigin } from "./models/sandboxes.js";
-import { isReadinessAuthError, ReadinessBudget, validatePollingInterval } from "./internal/readiness.js";
+import {
+  isReadinessAuthError,
+  ReadinessBudget,
+  validatePollingInterval,
+  validateReadyTimeout,
+} from "./internal/readiness.js";
 import { validateIdlePolicy } from "./internal/idlePolicy.js";
 import { validateRenewalPolicy } from "./internal/renewalPolicy.js";
 
@@ -235,6 +240,9 @@ export interface SandboxCreateOptions {
    * using the default `execd` ping check.
    */
   healthCheck?: (sbx: Sandbox) => boolean | Promise<boolean>;
+  /**
+   * Positive, finite budget for endpoint publication and health checks after creation.
+   */
   readyTimeoutSeconds?: number;
   healthCheckPollingInterval?: number;
 }
@@ -345,6 +353,9 @@ export interface SandboxCreateFromTemplateOptions {
    * using the default `execd` ping check.
    */
   healthCheck?: (sbx: Sandbox) => boolean | Promise<boolean>;
+  /**
+   * Positive, finite budget for endpoint publication and health checks after creation.
+   */
   readyTimeoutSeconds?: number;
   healthCheckPollingInterval?: number;
 }
@@ -551,6 +562,7 @@ export class Sandbox {
     if (opts.inheritSnapshotResources && !snapshotId) {
       throw new Error("inheritSnapshotResources requires a snapshot ID");
     }
+    validateReadyTimeout(opts.readyTimeoutSeconds);
     if (!(opts.skipHealthCheck ?? false) && opts.healthCheckPollingInterval !== undefined) {
       validatePollingInterval(opts.healthCheckPollingInterval);
     }
@@ -806,6 +818,7 @@ export class Sandbox {
         `timeoutSeconds must be a finite number, got ${opts.timeoutSeconds}`
       );
     }
+    validateReadyTimeout(opts.readyTimeoutSeconds);
     if (!(opts.skipHealthCheck ?? false) && opts.healthCheckPollingInterval !== undefined) {
       validatePollingInterval(opts.healthCheckPollingInterval);
     }
