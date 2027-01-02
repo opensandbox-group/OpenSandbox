@@ -36,12 +36,12 @@ type httpProxy struct {
 func (hp *httpProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	targetURL := *r.URL
 
-	proxy := hp.newReverseProxy(&targetURL)
+	proxy := hp.newReverseProxy(&targetURL, r)
 
 	proxy.ServeHTTP(w, r)
 }
 
-func (hp *httpProxy) newReverseProxy(targetURL *url.URL) *httputil.ReverseProxy {
+func (hp *httpProxy) newReverseProxy(targetURL *url.URL, r *http.Request) *httputil.ReverseProxy {
 	proxy := &httputil.ReverseProxy{
 		Director: func(req *http.Request) {
 			rewriteRequestURL(req, targetURL)
@@ -57,6 +57,10 @@ func (hp *httpProxy) newReverseProxy(targetURL *url.URL) *httputil.ReverseProxy 
 		proxy.Transport = hp.transport
 	}
 	proxy.ModifyResponse = func(response *http.Response) error {
+		// Before the observers, because one of them may close the body.
+		if isGRPCRequest(r) {
+			closeRequestWithResponse(r, response)
+		}
 		for _, observe := range hp.responseObservers {
 			if observe != nil {
 				observe(response)
