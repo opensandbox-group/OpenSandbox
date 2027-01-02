@@ -14,6 +14,9 @@
 
 import threading
 from datetime import datetime, timedelta, timezone
+from unittest.mock import Mock
+
+import pytest
 
 from opensandbox_server.api.schema import RenewSandboxExpirationResponse
 from opensandbox_server.services import lifecycle_history as history_module
@@ -116,3 +119,36 @@ def test_failed_renewal_queues_no_history_write(monkeypatch) -> None:
     history_module.drain_lifecycle_history_renewals()
 
     assert written == []
+
+
+@pytest.mark.parametrize("fail_creation", [True, False], ids=["create-writer", "submit-write"])
+def test_queue_failure_allows_next_renewal_to_be_recorded(monkeypatch, fail_creation) -> None:
+    sandbox_id = "sbx-retry"
+    first = datetime(2026, 12, 27, 12, tzinfo=timezone.utc)
+    second = first + timedelta(hours=1)
+    writer = Mock()
+    make_writer = Mock(return_value=writer)
+    repository = Mock()
+    if fail_creation:
+        make_writer.side_effect = [RuntimeError("cannot create writer"), writer]
+    else:
+        writer.submit.side_effect = [RuntimeError("cannot submit write"), None]
+    monkeypatch.setattr(history_module, "ThreadPoolExecutor", make_writer)
+    monkeypatch.setattr(history_module, "_renew_writer", None)
+    monkeypatch.setattr(history_module, "_pending_renewals", {})
+    monkeypatch.setattr(history_module, "lifecycle_history_enabled", lambda: True)
+    monkeypatch.setattr(history_module, "get_lifecycle_history_repository", lambda: repository)
+
+    try:
+        for deadline in (first, second):
+            result = history_module.renew_with_lifecycle_history(
+                sandbox_id, lambda: RenewSandboxExpirationResponse(expires_at=deadline)
+            )
+            assert result.expires_at == deadline
+
+        assert writer.submit.call_count == (1 if fail_creation else 2)
+        callback, key = writer.submit.call_args.args
+        callback(key)
+        repository.update_expiration.assert_called_once_with(sandbox_id, second)
+    finally:
+        history_module.drain_lifecycle_history_renewals()

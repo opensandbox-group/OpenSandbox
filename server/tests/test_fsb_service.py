@@ -132,6 +132,7 @@ class _FakeFastPathService(pb2_grpc.FastPathServiceServicer):
         self.abort_pause_with: grpc.StatusCode | None = None
         self.abort_resume_with: grpc.StatusCode | None = None
         self.abort_resume_message: str = "scripted resume failure"
+        self.resume_expires_at_unix_seconds = 0
         self.pause_requests: list[pb2.PauseSandboxRequest] = []
         self.resume_requests: list[pb2.ResumeSandboxRequest] = []
         self.create_pending = False
@@ -495,6 +496,7 @@ class _FakeFastPathService(pb2_grpc.FastPathServiceServicer):
         info = self._info(name, uid, namespace)
         info.runtime.state = pb2.RUNTIME_STATE_RESUMING
         info.ready = False
+        info.expires_at_unix_seconds = self.resume_expires_at_unix_seconds
         return pb2.ResumeSandboxResponse(sandbox=info, generation=generation)
 
     def GetSandboxDiagnostics(self, request, context):
@@ -2647,6 +2649,69 @@ def test_http_resume_sets_fastpath_deadline(http_fsb, timeout):
     assert response.status_code == 202
     assert len(fake.resume_requests) == 1
     assert before + timeout <= fake.resume_requests[0].expires_at_unix_seconds <= after + timeout + 1
+
+
+def test_resume_expiration_uses_fastpath_v2_wire_field():
+    # ResumeSandboxResponse from opensandbox-group/fast-sandbox at f5409701,
+    # api/proto/v2/fastpath.proto. The ingress subset reserves SandboxInfo tag 11.
+    response = pb2.ResumeSandboxResponse.FromString(bytes.fromhex("0a065880a8d6b907"))
+    assert response.sandbox.expires_at_unix_seconds == 2_000_000_000
+
+
+@pytest.mark.parametrize(
+    ("timeout", "confirmed_expiration", "rpc_error", "expected_status", "expected_deadline", "warn"),
+    [
+        (3600, 2_000_000_000, None, 202, datetime(2033, 5, 18, 3, 33, 20, tzinfo=timezone.utc), False),
+        (None, 2_000_000_000, None, 202, datetime(2033, 5, 18, 3, 33, 20, tzinfo=timezone.utc), False),
+        (None, 253_402_300_799, None, 202, datetime(9999, 12, 31, 23, 59, 59, tzinfo=timezone.utc), False),
+        (None, 253_402_300_800, None, 202, None, True),
+        (3600, 253_402_300_800, None, 202, None, True),
+        (3600, -1, None, 202, None, True),
+        (3600, 0, None, 202, None, True),
+        (None, 0, None, 202, None, False),
+        (3600, 2_000_000_000, grpc.StatusCode.FAILED_PRECONDITION, 409, None, False),
+    ],
+    ids=[
+        "explicit", "backend-default", "maximum", "overflow", "explicit-overflow",
+        "negative", "unconfirmed", "unlimited", "rejected",
+    ],
+)
+def test_http_resume_records_confirmed_expiration_in_lifecycle_history(
+    http_fsb, monkeypatch, timeout, confirmed_expiration, rpc_error, expected_status, expected_deadline, warn
+):
+    from opensandbox_server.services import lifecycle_history as history
+
+    client, fake, _ = http_fsb
+    sandbox_id = _create_fsb_sandbox(client)
+    assert client.post(f"/v1/sandboxes/{sandbox_id}/pause").status_code == 202
+    fake.abort_resume_with = rpc_error
+    fake.resume_expires_at_unix_seconds = confirmed_expiration
+    repository = Mock(spec=["update_expiration"])
+    monkeypatch.setattr(history, "lifecycle_history_enabled", lambda: True)
+    monkeypatch.setattr(history, "get_lifecycle_history_repository", lambda: repository)
+
+    payload = {"timeout": timeout} if timeout is not None else {}
+    handler = _CapturingHandler()
+    service_logger = logging.getLogger(_SERVICE_LOGGER)
+    service_logger.addHandler(handler)
+    try:
+        response = client.post(f"/v1/sandboxes/{sandbox_id}/resume", json=payload)
+    finally:
+        service_logger.removeHandler(handler)
+        history.drain_lifecycle_history_renewals()
+
+    assert response.status_code == expected_status
+    messages = [r.getMessage() for r in handler.records if "lifecycle history" in r.getMessage()]
+    if warn:
+        assert len(messages) == 1
+        assert sandbox_id in messages[0]
+        assert f"expires_at_unix_seconds={confirmed_expiration}" in messages[0]
+    else:
+        assert not messages
+    if expected_deadline is not None:
+        repository.update_expiration.assert_called_once_with(sandbox_id, expected_deadline)
+    else:
+        repository.update_expiration.assert_not_called()
 
 
 def test_http_resume_rejects_unrepresentable_deadline_before_rpc(http_fsb):

@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import asyncio
 from contextvars import copy_context
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import partial
 import inspect
 import json
@@ -138,6 +138,7 @@ from opensandbox_server.services.validators import (
 )
 
 _SUPPORTED_EVENT_SCOPES = ("runtime", "all")
+_MAX_RESUME_EXPIRATION_UNIX_SECONDS = 253_402_300_799  # Last representable RFC 3339 second.
 
 # Fixed shard count for the per-process vault PATCH locks (bounded memory;
 # see FastSandboxService.__init__).
@@ -1264,13 +1265,40 @@ class FastSandboxService(SandboxService, ExtensionService):
     def _resume_sandbox(self, sandbox_id: str, timeout: int | None) -> None:
         """Persist the resume intent; fast-sandbox restores the checkpoint
         (possibly on another Fastlet) and routes must be re-resolved."""
+        from opensandbox_server.services.lifecycle_history import update_expiration_with_lifecycle_history
+
         metadata = self._get_cr(sandbox_id)["metadata"]
+
+        def confirmed_expiration(response: pb2.ResumeSandboxResponse) -> datetime | None:
+            expiration = response.sandbox.expires_at_unix_seconds
+            if expiration == 0 and timeout is None:
+                return None  # An unlimited sandbox can resume without a deadline.
+            if not 0 < expiration <= _MAX_RESUME_EXPIRATION_UNIX_SECONDS:
+                # Replaying a resume may return an existing deadline. The requested
+                # timeout alone cannot tell us what FastPath actually applied.
+                logger.warning(
+                    f"Skipping lifecycle history update for sandbox {sandbox_id} after resume: "
+                    f"FastPath returned expires_at_unix_seconds={expiration} for timeout={timeout}"
+                )
+                return None
+            # Windows fromtimestamp() cannot convert the whole RFC 3339 range.
+            return datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=expiration)
+
+        update_expiration_with_lifecycle_history(
+            sandbox_id,
+            lambda: self._resume_fastpath(sandbox_id, metadata, timeout),
+            confirmed_expiration,
+        )
+
+    def _resume_fastpath(
+        self, sandbox_id: str, metadata: dict, timeout: int | None
+    ) -> pb2.ResumeSandboxResponse:
         namespace = metadata["namespace"]
         deadline = None
         if timeout is not None:
             # Round up to whole seconds so a one-second lifetime stays in the future.
             deadline = math.ceil(time.time()) + timeout
-            if deadline > 253_402_300_799:  # Last representable RFC 3339 second.
+            if deadline > _MAX_RESUME_EXPIRATION_UNIX_SECONDS:
                 raise HTTPException(
                     status_code=400,
                     detail={"code": SandboxErrorCodes.INVALID_PARAMETER, "message": "Resume timeout is too large."},
@@ -1303,6 +1331,7 @@ class FastSandboxService(SandboxService, ExtensionService):
                 confirm=confirm,
                 preserves_immutable=preserves_immutable,
             )
+        return response
 
     def renew_expiration(
         self,
