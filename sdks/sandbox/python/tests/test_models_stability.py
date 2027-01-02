@@ -567,6 +567,18 @@ def test_execution_text_combines_stdout_and_results() -> None:
     assert ex.text == "3.11.14\n4"
 
 
+def test_execution_text_normalizes_result_line_endings() -> None:
+    raw = "row 1\r\n\r\nrow 3\rrow 4\r\n"
+    ex = Execution(
+        logs=ExecutionLogs(stdout=[_make_output("summary\r\n")]),
+        result=[_make_result(raw), _make_result("done\n")],
+    )
+    expected = "summary\nrow 1\n\nrow 3\nrow 4\ndone"
+    assert ex.text == expected
+    assert str(ex) == expected
+    assert ex.result[0].text == raw
+
+
 def test_execution_text_strips_trailing_newlines() -> None:
     """code-interpreter streaming sends chunks with trailing newlines."""
     ex = Execution(

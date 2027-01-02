@@ -167,6 +167,10 @@ def _command_line_carry(
         return None
 
 
+def _normalize_output_text(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n").rstrip("\n")
+
+
 def _format_output_messages(
     messages: list[OutputMessage],
     *,
@@ -195,7 +199,7 @@ def _format_output_messages(
             carry = 0
         parts.append(text)
         previous = text
-    return "".join(parts).replace("\r\n", "\n").replace("\r", "\n").rstrip("\n")
+    return _normalize_output_text("".join(parts))
 
 
 class ExecutionComplete(BaseModel):
@@ -287,7 +291,7 @@ class Execution(BaseModel):
 
         for res in self.result:
             if res.text:
-                chunks.append(res.text.rstrip("\n"))
+                chunks.append(_normalize_output_text(res.text))
 
         return "\n".join(chunks)
 
