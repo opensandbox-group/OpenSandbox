@@ -158,8 +158,8 @@ func RenameFile(item model.RenameFileItem) error {
 
 	// Lstat, so a symbolic link is moved itself, as os.Rename does.
 	srcInfo, err := os.Lstat(srcPath)
-	if os.IsNotExist(err) {
-		return fmt.Errorf("source path not found: %s: %w", item.Src, err)
+	if lookupErr := fileLookupError(err); errors.Is(lookupErr, fs.ErrNotExist) {
+		return fmt.Errorf("source path not found: %s: %w", item.Src, lookupErr)
 	}
 
 	// Checked before the destination's parents are created, so a refused
@@ -171,7 +171,7 @@ func RenameFile(item model.RenameFileItem) error {
 	dstDir := filepath.Dir(dstPath)
 
 	if err := os.MkdirAll(dstDir, 0755); err != nil {
-		return fmt.Errorf("failed to create destination directory: %w", err)
+		return fmt.Errorf("failed to create destination directory: %w", directoryCreateError(err))
 	}
 
 	if _, err := os.Lstat(dstPath); err == nil {
@@ -204,7 +204,7 @@ func MkdirAllWithOwnership(targetDir string, dirPerm os.FileMode, owner, group s
 	}
 
 	if err := os.MkdirAll(targetDir, dirPerm); err != nil {
-		return err
+		return directoryCreateError(err)
 	}
 
 	if firstNew == "" || (owner == "" && group == "") {
@@ -285,7 +285,7 @@ func GetFileInfo(filePath string) (model.FileInfo, error) {
 	fileInfo, err := os.Lstat(absPath)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			return model.FileInfo{}, fmt.Errorf("file not found: %s: %w", filePath, err)
+			return model.FileInfo{}, err
 		}
 		return model.FileInfo{}, fmt.Errorf("error accessing file %s: %w", filePath, err)
 	}

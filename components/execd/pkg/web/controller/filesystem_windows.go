@@ -45,14 +45,14 @@ func NewFilesystemController(ctx *gin.Context) *FilesystemController {
 }
 
 func (c *FilesystemController) handleFileError(err error) {
-	if errors.Is(err, fs.ErrNotExist) {
+	if errors.Is(err, errDestinationExists) || errors.Is(err, errMoveIntoItself) || errors.Is(err, errNotDirectory) {
+		c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest, err.Error())
+	} else if errors.Is(err, fs.ErrNotExist) {
 		c.RespondError(
 			http.StatusNotFound,
 			model.ErrorCodeFileNotFound,
 			fmt.Sprintf("file not found. %v", err),
 		)
-	} else if errors.Is(err, errDestinationExists) || errors.Is(err, errMoveIntoItself) {
-		c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest, err.Error())
 	} else {
 		c.RespondError(
 			http.StatusInternalServerError,
@@ -73,7 +73,7 @@ func (c *FilesystemController) GetFilesInfo() {
 	for _, filePath := range paths {
 		fileInfo, err := GetFileInfo(filePath)
 		if err != nil {
-			c.handleFileError(err)
+			c.handleFileError(fileLookupError(err))
 			return
 		}
 		resp[filePath] = fileInfo
@@ -238,7 +238,7 @@ func (c *FilesystemController) ListDirectory() {
 	// would expose a different subtree than the caller asked for.
 	info, err := os.Lstat(path)
 	if err != nil {
-		c.handleFileError(err)
+		c.handleFileError(fileLookupError(err))
 		return
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
@@ -351,7 +351,7 @@ func (c *FilesystemController) SearchFiles() {
 
 	_, err = os.Stat(path)
 	if err != nil {
-		c.handleFileError(err)
+		c.handleFileError(fileLookupError(err))
 		return
 	}
 
@@ -460,7 +460,7 @@ func (c *FilesystemController) ReplaceContent() {
 
 		info, err := os.Stat(file)
 		if err != nil {
-			c.handleFileError(err)
+			c.handleFileError(fileLookupError(err))
 			return
 		}
 		if !info.Mode().IsRegular() {

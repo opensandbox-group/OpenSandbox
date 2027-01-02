@@ -73,7 +73,7 @@ func (c *FilesystemController) DownloadFile() {
 	// writer appears, so non-regular targets must be rejected up front.
 	pathInfo, err := os.Stat(resolvedFilePath)
 	if err != nil {
-		c.handleFileError(err)
+		c.handleFileError(fileLookupError(err))
 		return
 	}
 	if c.rejectUnsupportedDownloadTarget(pathInfo, resolvedFilePath) {
@@ -82,7 +82,7 @@ func (c *FilesystemController) DownloadFile() {
 
 	file, err := openDownloadFile(resolvedFilePath)
 	if err != nil {
-		c.handleFileError(err)
+		c.handleFileError(fileLookupError(err))
 		return
 	}
 	defer file.Close()

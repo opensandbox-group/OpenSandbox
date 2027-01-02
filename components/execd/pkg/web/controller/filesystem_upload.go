@@ -155,9 +155,13 @@ func resolveUploadTarget(targetPath string, perm model.Permission) (string, *upl
 	}
 	targetDir := filepath.Dir(resolvedPath)
 	if err := MkdirAllWithOwnership(targetDir, os.ModePerm, perm.Owner, perm.Group); err != nil {
+		status, code := http.StatusInternalServerError, model.ErrorCodeRuntimeError
+		if errors.Is(err, errNotDirectory) {
+			status, code = http.StatusBadRequest, model.ErrorCodeInvalidRequest
+		}
 		return "", newUploadError(
-			http.StatusInternalServerError,
-			model.ErrorCodeRuntimeError,
+			status,
+			code,
 			fmt.Sprintf("error creating target directory %s. %v", targetDir, err),
 		)
 	}
