@@ -166,6 +166,8 @@ class CodesAdapterSync(CodesSync):
 
         Uses the generated API client for this non-streaming operation.
         """
+        if not (language and language.strip()):
+            raise InvalidArgumentException("Language cannot be empty")
         try:
             from opensandbox.api.execd.api.code_interpreting import create_code_context
             from opensandbox.api.execd.models.code_context import (
@@ -189,6 +191,8 @@ class CodesAdapterSync(CodesSync):
             raise ExceptionConverter.to_sandbox_exception(e) from e
 
     def get_context(self, context_id: str) -> CodeContextSync:
+        if not (context_id and context_id.strip()):
+            raise InvalidArgumentException("context_id cannot be empty")
         try:
             from opensandbox.api.execd.api.code_interpreting import get_context
             from opensandbox.api.execd.models.code_context import (
@@ -230,6 +234,8 @@ class CodesAdapterSync(CodesSync):
             raise ExceptionConverter.to_sandbox_exception(e) from e
 
     def delete_context(self, context_id: str) -> None:
+        if not (context_id and context_id.strip()):
+            raise InvalidArgumentException("context_id cannot be empty")
         try:
             from opensandbox.api.execd.api.code_interpreting import delete_context
 
@@ -243,6 +249,8 @@ class CodesAdapterSync(CodesSync):
             raise ExceptionConverter.to_sandbox_exception(e) from e
 
     def delete_contexts(self, language: str) -> None:
+        if not (language and language.strip()):
+            raise InvalidArgumentException("Language cannot be empty")
         try:
             from opensandbox.api.execd.api.code_interpreting import (
                 delete_contexts_by_language,
@@ -351,6 +359,8 @@ class CodesAdapterSync(CodesSync):
         Args:
             execution_id: Execution id returned by execd for the running code execution
         """
+        if not (execution_id and execution_id.strip()):
+            raise InvalidArgumentException("execution_id cannot be empty")
         try:
             from opensandbox.api.execd.api.code_interpreting import interrupt_code
 
