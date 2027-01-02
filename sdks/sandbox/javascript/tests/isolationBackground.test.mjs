@@ -340,6 +340,76 @@ describe("getRunLogs", () => {
     assert.strictEqual(logs.cursor, 6);
   });
 
+  it("falls back when the tail cursor header is empty, whitespace, or invalid", async () => {
+    const invalidHeaders = [
+      "",
+      "   ",
+      "\t\n",
+      "-1",
+      "1.5",
+      "1e2",
+      "0x10",
+      "9007199254740993",
+      "abc",
+    ];
+    for (const rawHeader of invalidHeaders) {
+      const adapter = createAdapter(async () => ({
+        ok: true,
+        status: 200,
+        headers: {
+          get(name) {
+            return name.toUpperCase() === "EXECD-ISOLATED-TAIL-CURSOR" ? rawHeader : null;
+          },
+        },
+        async text() {
+          return "hello";
+        },
+      }));
+
+      const logs = await adapter._getRunLogs("sess-1", "run-1", 10);
+
+      assert.strictEqual(logs.text, "hello");
+      assert.strictEqual(logs.cursor, 15, `expected fallback for header=${JSON.stringify(rawHeader)}`);
+    }
+
+    const emptyResponseAdapter = createAdapter(
+      async () =>
+        new Response("hello", {
+          status: 200,
+          headers: {
+            "content-type": "text/plain",
+            "EXECD-ISOLATED-TAIL-CURSOR": "",
+          },
+        }),
+    );
+    const emptyLogs = await emptyResponseAdapter._getRunLogs("sess-1", "run-1", 10);
+    assert.strictEqual(emptyLogs.cursor, 15);
+  });
+
+  it("accepts valid non-negative safe integer tail cursor headers including 0 and MAX_SAFE_INTEGER", async () => {
+    const validCases = [
+      ["0", 0],
+      [" 42 ", 42],
+      [String(Number.MAX_SAFE_INTEGER), Number.MAX_SAFE_INTEGER],
+    ];
+    for (const [rawHeader, expected] of validCases) {
+      const adapter = createAdapter(
+        async () =>
+          new Response("hello", {
+            status: 200,
+            headers: {
+              "content-type": "text/plain",
+              "EXECD-ISOLATED-TAIL-CURSOR": rawHeader,
+            },
+          }),
+      );
+
+      const logs = await adapter._getRunLogs("sess-1", "run-1", 10);
+
+      assert.strictEqual(logs.cursor, expected);
+    }
+  });
+
   it("propagates not-found (404) from the logs endpoint", async () => {
     const mockFn = async (url, init) => {
       const urlStr = typeof url === "string" ? url : url.toString();
