@@ -193,3 +193,60 @@ func TestProxyStripsRouteRefusedMarkerFromUpstream(t *testing.T) {
 	require.Empty(t, response.Header().Get(RouteRefusedHeader))
 	require.Empty(t, response.Result().Trailer.Get(RouteRefusedHeader))
 }
+
+func TestProxyDoesNotReplayToDifferentSandboxAuthorization(t *testing.T) {
+	// The request was authorized against the cached route; a refreshed route
+	// for a recreated sandbox or changed secure access must not receive it.
+	for _, tc := range []struct {
+		name   string
+		change func(*sandbox.EndpointInfo)
+	}{
+		{"recreated sandbox", func(i *sandbox.EndpointInfo) { i.SandboxUID = "uid-new" }},
+		{"rotated access token", func(i *sandbox.EndpointInfo) { i.SecureAccessToken = "token-new" }},
+		{"access now required", func(i *sandbox.EndpointInfo) { i.SecureAccessRequired = true }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var oldHits hitCounter
+			oldBackend := refusingBackend(t, &oldHits, 1, http.StatusForbidden, "credential_rejected", "hello")
+			defer oldBackend.Close()
+			var newHits hitCounter
+			newBackend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				newHits.add(1)
+			}))
+			defer newBackend.Close()
+
+			cached := cachedFsbInfo(oldBackend.URL)
+			cached.SandboxUID = "uid-old"
+			refreshed := fsbInfo(newBackend.URL)
+			refreshed.SandboxUID = "uid-old"
+			tc.change(refreshed)
+			provider := &scriptedWakeProvider{responses: []resolveAttempt{{info: cached}, {info: refreshed}}}
+
+			response := serveStale(newStaleTestProxy(provider), http.MethodPost, "hello")
+
+			require.Equal(t, http.StatusServiceUnavailable, response.Code)
+			require.Equal(t, "1", response.Header().Get("Retry-After"))
+			require.Equal(t, 1, oldHits.load())
+			require.Zero(t, newHits.load())
+		})
+	}
+}
+
+func TestPreConnectDialRetryDoesNotForwardToRecreatedSandbox(t *testing.T) {
+	var newHits hitCounter
+	newBackend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		newHits.add(1)
+	}))
+	defer newBackend.Close()
+
+	cached := cachedFsbInfo(closedTCPURL(t))
+	cached.SandboxUID = "uid-old"
+	refreshed := fsbInfo(newBackend.URL)
+	refreshed.SandboxUID = "uid-new"
+	provider := &scriptedWakeProvider{responses: []resolveAttempt{{info: cached}, {info: refreshed}}}
+
+	response := serveStale(newStaleTestProxy(provider), http.MethodGet, "")
+
+	require.Equal(t, http.StatusBadGateway, response.Code)
+	require.Zero(t, newHits.load())
+}
