@@ -768,7 +768,7 @@ func (c *Client) closeConnectionForState(state *streamExecutionState, conn *webs
 func (c *Client) receiveMessages(conn *websocket.Conn) {
 	for {
 		var msg Message
-		err := conn.ReadJSON(&msg)
+		err := readMessage(conn, &msg)
 		if err != nil {
 			// After Disconnect, or a new Connect, the connection was closed on
 			// purpose; otherwise clear the dead connection so the next execution
