@@ -27,6 +27,7 @@ from opensandbox._httpx import (
     non_closing_sync_transport,
 )
 from opensandbox.adapters.converter.credential_payload import (
+    decode_vault_response,
     dump_binding_mutation_set,
     dump_bindings,
     dump_credential_mutation_set,
@@ -92,21 +93,19 @@ class EgressAdapterSync(EgressSync):
         """Close the adapter-owned HTTP client without closing shared transport."""
         self._httpx_client.close()
 
-    def _request_json(
+    def _request(
         self,
         method: str,
         path: str,
         *,
         operation: str,
         json_body: object | None = None,
-    ) -> object:
+    ) -> httpx.Response:
         response = self._httpx_client.request(method, path, json=json_body)
         if response.status_code < 200 or response.status_code >= 300:
             logger.debug(f"{operation} failed with HTTP {response.status_code}")
             raise build_api_exception_from_httpx(response, operation)
-        if response.status_code == 204 or not response.content:
-            return None
-        return response.json()
+        return response
 
     def create(
         self,
@@ -119,13 +118,22 @@ class EgressAdapterSync(EgressSync):
                 "credentials": dump_credentials(credentials),
                 "bindings": dump_bindings(bindings),
             }
-            payload = self._request_json(
+            response = self._request(
                 "POST",
                 "/credential-vault",
                 operation="Create credential vault",
                 json_body=body,
             )
-            return CredentialVaultState.model_validate(payload)
+            return decode_vault_response(
+                response, CredentialVaultState, operation="Create credential vault"
+            )
+        except SandboxApiException as e:
+            logger.debug(
+                "Failed to create credential vault via endpoint %s: HTTP %s",
+                self.endpoint.endpoint,
+                e.status_code,
+            )
+            raise
         except Exception as e:
             logger.debug(
                 f"Failed to create credential vault via endpoint {self.endpoint.endpoint}",
@@ -135,12 +143,21 @@ class EgressAdapterSync(EgressSync):
 
     def get(self) -> CredentialVaultState:
         try:
-            payload = self._request_json(
+            response = self._request(
                 "GET",
                 "/credential-vault",
                 operation="Get credential vault",
             )
-            return CredentialVaultState.model_validate(payload)
+            return decode_vault_response(
+                response, CredentialVaultState, operation="Get credential vault"
+            )
+        except SandboxApiException as e:
+            logger.debug(
+                "Failed to get credential vault via endpoint %s: HTTP %s",
+                self.endpoint.endpoint,
+                e.status_code,
+            )
+            raise
         except Exception as e:
             logger.debug(
                 f"Failed to get credential vault via endpoint {self.endpoint.endpoint}",
@@ -165,13 +182,22 @@ class EgressAdapterSync(EgressSync):
             binding_mutations = dump_binding_mutation_set(bindings)
             if binding_mutations is not None:
                 body["bindings"] = binding_mutations
-            payload = self._request_json(
+            response = self._request(
                 "PATCH",
                 "/credential-vault",
                 operation="Patch credential vault",
                 json_body=body,
             )
-            return CredentialVaultState.model_validate(payload)
+            return decode_vault_response(
+                response, CredentialVaultState, operation="Patch credential vault"
+            )
+        except SandboxApiException as e:
+            logger.debug(
+                "Failed to patch credential vault via endpoint %s: HTTP %s",
+                self.endpoint.endpoint,
+                e.status_code,
+            )
+            raise
         except Exception as e:
             logger.debug(
                 f"Failed to patch credential vault via endpoint {self.endpoint.endpoint}",
@@ -181,11 +207,18 @@ class EgressAdapterSync(EgressSync):
 
     def delete(self) -> None:
         try:
-            self._request_json(
+            self._request(
                 "DELETE",
                 "/credential-vault",
                 operation="Delete credential vault",
             )
+        except SandboxApiException as e:
+            logger.debug(
+                "Failed to delete credential vault via endpoint %s: HTTP %s",
+                self.endpoint.endpoint,
+                e.status_code,
+            )
+            raise
         except Exception as e:
             logger.debug(
                 f"Failed to delete credential vault via endpoint {self.endpoint.endpoint}",
@@ -195,12 +228,23 @@ class EgressAdapterSync(EgressSync):
 
     def list_credentials(self) -> list[CredentialMetadata]:
         try:
-            payload = self._request_json(
+            response = self._request(
                 "GET",
                 "/credential-vault/credentials",
                 operation="List credential vault credentials",
             )
-            return CredentialListResponse.model_validate(payload).credentials
+            return decode_vault_response(
+                response,
+                CredentialListResponse,
+                operation="List credential vault credentials",
+            ).credentials
+        except SandboxApiException as e:
+            logger.debug(
+                "Failed to list credential vault credentials via endpoint %s: HTTP %s",
+                self.endpoint.endpoint,
+                e.status_code,
+            )
+            raise
         except Exception as e:
             logger.debug(
                 f"Failed to list credential vault credentials via endpoint {self.endpoint.endpoint}",
@@ -210,12 +254,23 @@ class EgressAdapterSync(EgressSync):
 
     def get_credential(self, name: str) -> CredentialMetadata:
         try:
-            payload = self._request_json(
+            response = self._request(
                 "GET",
                 f"/credential-vault/credentials/{quote(name, safe='')}",
                 operation="Get credential vault credential",
             )
-            return CredentialMetadata.model_validate(payload)
+            return decode_vault_response(
+                response,
+                CredentialMetadata,
+                operation="Get credential vault credential",
+            )
+        except SandboxApiException as e:
+            logger.debug(
+                "Failed to get credential vault credential via endpoint %s: HTTP %s",
+                self.endpoint.endpoint,
+                e.status_code,
+            )
+            raise
         except Exception as e:
             logger.debug(
                 f"Failed to get credential vault credential via endpoint {self.endpoint.endpoint}",
@@ -225,12 +280,23 @@ class EgressAdapterSync(EgressSync):
 
     def list_bindings(self) -> list[CredentialBindingMetadata]:
         try:
-            payload = self._request_json(
+            response = self._request(
                 "GET",
                 "/credential-vault/bindings",
                 operation="List credential vault bindings",
             )
-            return CredentialBindingListResponse.model_validate(payload).bindings
+            return decode_vault_response(
+                response,
+                CredentialBindingListResponse,
+                operation="List credential vault bindings",
+            ).bindings
+        except SandboxApiException as e:
+            logger.debug(
+                "Failed to list credential vault bindings via endpoint %s: HTTP %s",
+                self.endpoint.endpoint,
+                e.status_code,
+            )
+            raise
         except Exception as e:
             logger.debug(
                 f"Failed to list credential vault bindings via endpoint {self.endpoint.endpoint}",
@@ -240,12 +306,23 @@ class EgressAdapterSync(EgressSync):
 
     def get_binding(self, name: str) -> CredentialBindingMetadata:
         try:
-            payload = self._request_json(
+            response = self._request(
                 "GET",
                 f"/credential-vault/bindings/{quote(name, safe='')}",
                 operation="Get credential vault binding",
             )
-            return CredentialBindingMetadata.model_validate(payload)
+            return decode_vault_response(
+                response,
+                CredentialBindingMetadata,
+                operation="Get credential vault binding",
+            )
+        except SandboxApiException as e:
+            logger.debug(
+                "Failed to get credential vault binding via endpoint %s: HTTP %s",
+                self.endpoint.endpoint,
+                e.status_code,
+            )
+            raise
         except Exception as e:
             logger.debug(
                 f"Failed to get credential vault binding via endpoint {self.endpoint.endpoint}",

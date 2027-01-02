@@ -16,15 +16,21 @@
 from __future__ import annotations
 
 import json
+import logging
 from typing import Literal
 
 import httpx
 import pytest
+from pydantic import ValidationError
 
 from opensandbox.adapters.egress_adapter import EgressAdapter
 from opensandbox.config import ConnectionConfig
 from opensandbox.config.connection_sync import ConnectionConfigSync
-from opensandbox.exceptions import SandboxApiException
+from opensandbox.exceptions import (
+    InvalidArgumentException,
+    SandboxApiException,
+    SandboxError,
+)
 from opensandbox.models.sandboxes import CredentialAuth, SandboxEndpoint
 from opensandbox.sync.adapters.egress_adapter import EgressAdapterSync
 
@@ -252,3 +258,251 @@ async def test_async_credential_vault_exchange_round_trip(
 def test_credential_auth_rejects_unsupported_body_digest(auth: dict[str, str]) -> None:
     with pytest.raises(ValueError, match=r"bodyDigest|body_digest"):
         CredentialAuth.model_validate(auth)
+
+
+_SENTINEL_SECRET = "super-secret-value"
+
+_MALFORMED_VAULT_RESPONSES = [
+    pytest.param(200, b"not-json", ValueError, "invalid JSON", id="invalid-json"),
+    pytest.param(200, b"\xff\xfe", ValueError, "invalid JSON", id="invalid-utf8"),
+    pytest.param(200, b"", type(None), "empty response", id="empty-200"),
+    pytest.param(204, b"", type(None), "empty response", id="no-content-204"),
+    pytest.param(
+        200,
+        f'{{"secret": "{_SENTINEL_SECRET}"}}'.encode(),
+        ValidationError,
+        "unexpected response shape",
+        id="unexpected-object",
+    ),
+    pytest.param(
+        200, b"null", ValidationError, "unexpected response shape", id="json-null"
+    ),
+    pytest.param(
+        200, b"[]", ValidationError, "unexpected response shape", id="json-array"
+    ),
+]
+
+
+class _StaticAsyncTransport(httpx.AsyncBaseTransport):
+    def __init__(self, status_code: int, body: bytes, request_id: str) -> None:
+        self.status_code = status_code
+        self.body = body
+        self.request_id = request_id
+        self.requests: list[httpx.Request] = []
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        return httpx.Response(
+            self.status_code,
+            content=self.body,
+            headers={"X-Request-ID": self.request_id},
+            request=request,
+        )
+
+
+class _StaticSyncTransport(httpx.BaseTransport):
+    def __init__(self, status_code: int, body: bytes, request_id: str) -> None:
+        self.status_code = status_code
+        self.body = body
+        self.request_id = request_id
+        self.requests: list[httpx.Request] = []
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        return httpx.Response(
+            self.status_code,
+            content=self.body,
+            headers={"X-Request-ID": self.request_id},
+            request=request,
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status_code", "body", "cause_type", "expected_message"),
+    _MALFORMED_VAULT_RESPONSES,
+)
+async def test_async_egress_malformed_vault_response_maps_to_api_exception(
+    caplog: pytest.LogCaptureFixture,
+    status_code: int,
+    body: bytes,
+    cause_type: type[BaseException],
+    expected_message: str,
+) -> None:
+    transport = _StaticAsyncTransport(status_code, body, "req-async-vault")
+    adapter = EgressAdapter(
+        ConnectionConfig(transport=transport),
+        SandboxEndpoint(endpoint="sandbox.internal:18080"),
+    )
+    try:
+        with caplog.at_level(logging.DEBUG):
+            with pytest.raises(SandboxApiException) as exc_info:
+                await adapter.get()
+    finally:
+        await adapter.aclose()
+
+    exc = exc_info.value
+    assert exc.status_code == status_code
+    assert exc.request_id == "req-async-vault"
+    assert exc.error.code == SandboxError.UNEXPECTED_RESPONSE
+    assert exc.response_body == body
+    assert expected_message in str(exc)
+    assert _SENTINEL_SECRET not in str(exc)
+    assert _SENTINEL_SECRET not in caplog.text
+    if cause_type is type(None):
+        assert exc.__cause__ is None
+    else:
+        assert isinstance(exc.__cause__, cause_type)
+
+
+@pytest.mark.parametrize(
+    ("status_code", "body", "cause_type", "expected_message"),
+    _MALFORMED_VAULT_RESPONSES,
+)
+def test_sync_egress_malformed_vault_response_maps_to_api_exception(
+    caplog: pytest.LogCaptureFixture,
+    status_code: int,
+    body: bytes,
+    cause_type: type[BaseException],
+    expected_message: str,
+) -> None:
+    transport = _StaticSyncTransport(status_code, body, "req-sync-vault")
+    adapter = EgressAdapterSync(
+        ConnectionConfigSync(transport=transport),
+        SandboxEndpoint(endpoint="sandbox.internal:18080"),
+    )
+    try:
+        with caplog.at_level(logging.DEBUG):
+            with pytest.raises(SandboxApiException) as exc_info:
+                adapter.get()
+    finally:
+        adapter.close()
+
+    exc = exc_info.value
+    assert exc.status_code == status_code
+    assert exc.request_id == "req-sync-vault"
+    assert exc.error.code == SandboxError.UNEXPECTED_RESPONSE
+    assert exc.response_body == body
+    assert expected_message in str(exc)
+    assert _SENTINEL_SECRET not in str(exc)
+    assert _SENTINEL_SECRET not in caplog.text
+    if cause_type is type(None):
+        assert exc.__cause__ is None
+    else:
+        assert isinstance(exc.__cause__, cause_type)
+
+
+@pytest.mark.asyncio
+async def test_async_egress_all_vault_read_write_methods_map_bad_responses() -> None:
+    transport = _StaticAsyncTransport(200, b"not-json", "req-all-async")
+    adapter = EgressAdapter(
+        ConnectionConfig(transport=transport),
+        SandboxEndpoint(endpoint="sandbox.internal:18080"),
+    )
+    try:
+        calls = [
+            lambda: adapter.create(credentials=[], bindings=[]),
+            lambda: adapter.get(),
+            lambda: adapter.patch(expected_revision=1),
+            lambda: adapter.list_credentials(),
+            lambda: adapter.get_credential("tok"),
+            lambda: adapter.list_bindings(),
+            lambda: adapter.get_binding("bind"),
+        ]
+        for call in calls:
+            with pytest.raises(SandboxApiException) as exc_info:
+                await call()
+            assert exc_info.value.status_code == 200
+            assert exc_info.value.request_id == "req-all-async"
+            assert exc_info.value.error.code == SandboxError.UNEXPECTED_RESPONSE
+    finally:
+        await adapter.aclose()
+
+
+def test_sync_egress_all_vault_read_write_methods_map_bad_responses() -> None:
+    transport = _StaticSyncTransport(200, b"not-json", "req-all-sync")
+    adapter = EgressAdapterSync(
+        ConnectionConfigSync(transport=transport),
+        SandboxEndpoint(endpoint="sandbox.internal:18080"),
+    )
+    try:
+        calls = [
+            lambda: adapter.create(credentials=[], bindings=[]),
+            lambda: adapter.get(),
+            lambda: adapter.patch(expected_revision=1),
+            lambda: adapter.list_credentials(),
+            lambda: adapter.get_credential("tok"),
+            lambda: adapter.list_bindings(),
+            lambda: adapter.get_binding("bind"),
+        ]
+        for call in calls:
+            with pytest.raises(SandboxApiException) as exc_info:
+                call()
+            assert exc_info.value.status_code == 200
+            assert exc_info.value.request_id == "req-all-sync"
+            assert exc_info.value.error.code == SandboxError.UNEXPECTED_RESPONSE
+    finally:
+        adapter.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [200, 204])
+async def test_async_egress_delete_allows_empty_2xx(status_code: int) -> None:
+    transport = _StaticAsyncTransport(status_code, b"", "req-del")
+    adapter = EgressAdapter(
+        ConnectionConfig(transport=transport),
+        SandboxEndpoint(endpoint="sandbox.internal:18080"),
+    )
+    try:
+        await adapter.delete()
+    finally:
+        await adapter.aclose()
+    assert len(transport.requests) == 1
+    assert transport.requests[0].method == "DELETE"
+
+
+@pytest.mark.parametrize("status_code", [200, 204])
+def test_sync_egress_delete_allows_empty_2xx(status_code: int) -> None:
+    transport = _StaticSyncTransport(status_code, b"", "req-del")
+    adapter = EgressAdapterSync(
+        ConnectionConfigSync(transport=transport),
+        SandboxEndpoint(endpoint="sandbox.internal:18080"),
+    )
+    try:
+        adapter.delete()
+    finally:
+        adapter.close()
+    assert len(transport.requests) == 1
+    assert transport.requests[0].method == "DELETE"
+
+
+@pytest.mark.asyncio
+async def test_egress_invalid_input_still_raises_invalid_argument_without_request() -> None:
+    async_transport = _StaticAsyncTransport(200, b"{}", "req-unused")
+    async_adapter = EgressAdapter(
+        ConnectionConfig(transport=async_transport),
+        SandboxEndpoint(endpoint="sandbox.internal:18080"),
+    )
+    try:
+        with pytest.raises(InvalidArgumentException):
+            await async_adapter.create(
+                credentials=[{"name": "   ", "source": {"value": "secret"}}],
+                bindings=[],
+            )
+    finally:
+        await async_adapter.aclose()
+    assert async_transport.requests == []
+
+    sync_transport = _StaticSyncTransport(200, b"{}", "req-unused")
+    sync_adapter = EgressAdapterSync(
+        ConnectionConfigSync(transport=sync_transport),
+        SandboxEndpoint(endpoint="sandbox.internal:18080"),
+    )
+    try:
+        with pytest.raises(InvalidArgumentException):
+            sync_adapter.patch(
+                credentials={"add": [{"name": "tok", "source": {"value": ""}}]}
+            )
+    finally:
+        sync_adapter.close()
+    assert sync_transport.requests == []
