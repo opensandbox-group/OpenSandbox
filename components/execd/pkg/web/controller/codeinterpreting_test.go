@@ -62,6 +62,10 @@ func (f *fakeCodeRunner) GetCommandStatus(_ string) (*runtime.CommandStatus, err
 	return nil, nil
 }
 
+func (f *fakeCodeRunner) ListRunningCommands(_ *runtime.CommandListPosition, _ int) ([]runtime.CommandStatus, bool) {
+	return nil, false
+}
+
 func (f *fakeCodeRunner) ListContext(_ string) ([]runtime.CodeContext, error) {
 	return nil, nil
 }

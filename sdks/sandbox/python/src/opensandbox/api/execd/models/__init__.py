@@ -23,6 +23,7 @@ from .capabilities_response_hardening_init_mode import CapabilitiesResponseHarde
 from .chmod_files_body import ChmodFilesBody
 from .code_context import CodeContext
 from .code_context_request import CodeContextRequest
+from .command_list_pagination import CommandListPagination
 from .command_status_response import CommandStatusResponse
 from .create_isolated_session_request import CreateIsolatedSessionRequest
 from .create_isolated_session_request_profile import CreateIsolatedSessionRequestProfile
@@ -67,6 +68,7 @@ from .lifecycle_hook_status import LifecycleHookStatus
 from .lifecycle_startup_status import LifecycleStartupStatus
 from .lifecycle_startup_status_state import LifecycleStartupStatusState
 from .lifecycle_status import LifecycleStatus
+from .list_commands_response import ListCommandsResponse
 from .list_isolated_sessions_response import ListIsolatedSessionsResponse
 from .make_dirs_body import MakeDirsBody
 from .metrics import Metrics
@@ -99,6 +101,7 @@ __all__ = (
     "ChmodFilesBody",
     "CodeContext",
     "CodeContextRequest",
+    "CommandListPagination",
     "CommandStatusResponse",
     "CreateIsolatedSessionRequest",
     "CreateIsolatedSessionRequestProfile",
@@ -143,6 +146,7 @@ __all__ = (
     "LifecycleStartupStatus",
     "LifecycleStartupStatusState",
     "LifecycleStatus",
+    "ListCommandsResponse",
     "ListIsolatedSessionsResponse",
     "MakeDirsBody",
     "Metrics",
