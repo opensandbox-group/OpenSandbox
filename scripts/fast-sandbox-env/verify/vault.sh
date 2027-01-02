@@ -434,14 +434,18 @@ vault_lifecycle_verify() {
 		wait_for "vault reloaded from sealed file after egress restart (kid=$next_kid)" 120 \
 			vault_log_contains "subject s-$sandbox_uid: vault reloaded from file (sealed, kid=$next_kid,"
 		wait_for "vault revision preserved after egress restart" 240 vault_revision_is "$rev"
+		# Killing egress transiently clears the Sandbox CR Ready condition until
+		# the controller re-observes the replayed binding; wait for the server's
+		# Running view before snapshot create (which returns 409 otherwise).
+		wait_for "vault sandbox Running after egress restart" 120 sandbox_running
 		pass "vault reloaded from sealed file after egress restart (kid=$next_kid, revision $rev preserved)"
 	fi
 
 	# 5) template snapshot carry (OSEP-0040 scope=template): seal-free export
 	#    keeps source live, S3 vault.json is sealed with scope=template, and a
 	#    clone sandbox with a distinct UID inherits the sealed vault.
-	snap_out="$(osb_api snapshot create "$source_id" --name env-vault-seal -o json 2>/dev/null)" \
-		|| fail "vault verify: template snapshot create failed for $source_id"
+	snap_out="$(osb_api snapshot create "$source_id" --name env-vault-seal -o json 2>"$LOGS_DIR/vault-snapshot-create.err")" \
+		|| fail "vault verify: template snapshot create failed for $source_id: $(tr '\n' ' ' < "$LOGS_DIR/vault-snapshot-create.err" 2>/dev/null | head -c 300)"
 	vault_snap_id="$(printf '%s' "$snap_out" | jq -r '.id // empty')"
 	[[ -n "$vault_snap_id" && "$vault_snap_id" != "null" ]] \
 		|| fail "vault verify: template snapshot create carried no id"
