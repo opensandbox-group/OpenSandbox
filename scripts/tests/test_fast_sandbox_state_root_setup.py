@@ -21,6 +21,7 @@ large allocations are made. Run as root to include these cases.
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
@@ -34,7 +35,10 @@ with open(os.environ['CALLS'], 'a') as log:
     log.write(json.dumps([name] + sys.argv[1:]) + '\\n')
 if name == os.environ.get('FAIL_COMMAND'):
     sys.exit(1)
-if name == 'df':
+if name == 'losetup':
+    if '--show' in sys.argv[1:]:
+        print('/dev/loop-test')
+elif name == 'df':
     print('Avail')
     print(os.environ.get('FREE_BYTES', str(200 * 1024**3)))
 elif name == 'mountpoint':
@@ -55,7 +59,7 @@ class StateRootSetupTest(unittest.TestCase):
         self.calls = self.root / "calls.jsonl"
         bin_dir = self.root / "bin"
         bin_dir.mkdir()
-        for name in ("df", "mountpoint", "fallocate", "mkfs.xfs", "mount", "cp"):
+        for name in ("df", "mountpoint", "fallocate", "mkfs.xfs", "losetup", "mount", "cp"):
             stub = bin_dir / name
             stub.write_text(STUB)
             stub.chmod(0o755)
@@ -135,12 +139,34 @@ class StateRootSetupTest(unittest.TestCase):
     def test_provision_and_refuse_second_run(self):
         result = self.run_setup(dry_run=False)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn(f"{self.backing} {self.target} xfs loop,noatime 0 0", result.stdout)
+        self.assertIn(
+            f"{self.backing} {self.target} xfs loop,noatime,"
+            "x-systemd.requires=fast-sandbox-state-root-loop.service 0 0",
+            result.stdout,
+        )
+        self.assertRegex(
+            result.stdout,
+            r"ExecStart=\S*losetup --direct-io=on --find --show " + re.escape(str(self.backing)),
+        )
+        # The loop service must wait for the filesystem holding the backing
+        # file (e.g. a separate /var) and still finish before local-fs.target
+        # and the StateRoot mount that requires it.
+        self.assertRegex(result.stdout, r"(?m)^After=local-fs-pre\.target$")
+        self.assertRegex(
+            result.stdout,
+            r"(?m)^RequiresMountsFor=" + re.escape(str(self.backing)) + r"$",
+        )
+        self.assertRegex(result.stdout, r"(?m)^Before=local-fs\.target$")
+        self.assertRegex(result.stdout, r"(?m)^WantedBy=local-fs\.target$")
+        self.assertNotIn("Before=local-fs-pre.target", result.stdout)
         names = [op[0] for op in self.operations()]
         self.assertLess(names.index("fallocate"), names.index("mkfs.xfs"))
-        self.assertLess(names.index("mkfs.xfs"), names.index("mount"))
+        self.assertLess(names.index("mkfs.xfs"), names.index("losetup"))
+        self.assertLess(names.index("losetup"), names.index("mount"))
         self.assertLess(names.index("mount"), names.index("cp"))
         self.assertIn(["mkfs.xfs", "-m", "reflink=1", str(self.backing)], self.operations())
+        self.assertIn(["losetup", "--find", "--show", "--direct-io=on", "--", str(self.backing)], self.operations())
+        self.assertIn(["mount", "-o", "noatime", "--", "/dev/loop-test", str(self.target)], self.operations())
         self.assertEqual(list(self.target.iterdir()), [])
         result = self.run_setup(dry_run=False)
         self.assertNotEqual(result.returncode, 0)
@@ -171,6 +197,7 @@ class StateRootSetupTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertTrue(self.backing.exists())
         self.assertNotIn("cp", [op[0] for op in self.operations()])
+        self.assertIn(["losetup", "--detach", "--", "/dev/loop-test"], self.operations())
 
     @unittest.skipUnless(hasattr(os, "geteuid") and os.geteuid() == 0, "requires root; disk operations are stubbed")
     def test_locked_parent_is_not_formatted(self):

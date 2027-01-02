@@ -73,7 +73,7 @@ available=$(df -B1 --output=avail -- "$ancestor" | awk 'NR==2 {print $1}')
 printf 'Plan: allocate %s at %s; mount XFS reflink at %s\n' "$size" "$backing" "$target"
 if (( dry_run )); then exit 0; fi
 (( EUID == 0 )) || die "run as root (or use --dry-run)"
-for tool in fallocate mkfs.xfs mount cp mktemp rmdir rm flock; do
+for tool in fallocate mkfs.xfs losetup mount cp mktemp rmdir rm flock; do
     command -v "$tool" >/dev/null || die "missing dependency: $tool"
 done
 umask 077
@@ -98,11 +98,37 @@ cleanup() {
 trap cleanup EXIT
 fallocate -l "$bytes" -- "$backing"
 mkfs.xfs -m reflink=1 "$backing"
-mount -o loop,noatime -- "$backing" "$target"
+# Attach the loop device with direct I/O: mount's implicit `loop` setup uses
+# buffered I/O, which caches every checkpoint write twice and lets the loop
+# worker OOM-kill fastlet during back-to-back checkpoints (#4352).
+loopdev=$(losetup --find --show --direct-io=on -- "$backing") || die "losetup failed on $backing"
+if ! mount -o noatime -- "$loopdev" "$target"; then
+    losetup --detach -- "$loopdev" || true
+    die "mount $loopdev at $target failed"
+fi
 probe=$(mktemp -d "$target/.reflink-check.XXXXXX")
 printf 'reflink verification\n' > "$probe/source"
 cp --reflink=always -- "$probe/source" "$probe/clone"
 echo 'OK: XFS mounted; reflink copy verified.'
-echo 'For persistence, review and add this entry to /etc/fstab:'
-printf '%s %s xfs loop,noatime 0 0\n' "$backing" "$target"
+losetup_bin=$(command -v losetup)
+echo 'For persistence, create /etc/systemd/system/fast-sandbox-state-root-loop.service so the loop device keeps direct I/O across reboots:'
+cat <<EOF
+[Unit]
+Description=Attach fast-sandbox XFS state root loop device with direct I/O
+DefaultDependencies=no
+After=local-fs-pre.target
+RequiresMountsFor=$backing
+Before=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=$losetup_bin --direct-io=on --find --show $backing
+
+[Install]
+WantedBy=local-fs.target
+EOF
+echo 'Enable it, then add this entry to /etc/fstab (mount reuses the attached loop device):'
+echo '  systemctl daemon-reload && systemctl enable fast-sandbox-state-root-loop.service'
+printf '%s %s xfs loop,noatime,x-systemd.requires=fast-sandbox-state-root-loop.service 0 0\n' "$backing" "$target"
 echo 'Mount before deploying the runtime; otherwise drain workloads and restart the runtime Pods.'
