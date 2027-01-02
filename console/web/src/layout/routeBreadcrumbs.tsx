@@ -122,6 +122,10 @@ export function buildRouteBreadcrumbs(
     return [home, imageGroup, { title: t('nav.mirrorAccel') }];
   }
 
+  if (pathname === '/images/sandbox-build') {
+    return [home, imageGroup, { title: t('nav.imageBuild') }];
+  }
+
   if (pathname === '/history/usage') {
     return [home, { title: t('nav.usageAllocation') }];
   }

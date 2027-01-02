@@ -9,6 +9,7 @@ OpenSandbox ships an optional web console under [`console/`](https://github.com/
 
 - **Sign in safely**: Authenticate with a tenant API key or platform `BFF_ADMIN_TOKEN`. The BFF holds credentials server-side and issues `httpOnly` session cookies so API keys never enter browser storage.
 - **Lifecycle operations**: List, create, renew, and terminate sandboxes, open an interactive browser shell (`/sandboxes/:id/shell` bridged through BFF WebSocket to `execd` PTY), inspect exposed endpoints, and view workload diagnostics (note that `/pools` views are platform-scoped rather than tenant-isolated).
+- **Optional extended capabilities**: When configured with shared PostgreSQL (`[store.lifecycle_history]`), Prometheus, Grafana, or OSS, the console also supports sandbox apply history, tenant usage allocation, label statistics, async CPU/memory resource recommendations, embedded Grafana monitoring with Admin platform settings, an image catalog with node preheat, and remote image build contexts. See [`console/docs/07-sandbox-history.md`](https://github.com/opensandbox-group/OpenSandbox/blob/main/console/docs/07-sandbox-history.md) and [`console/docs/06-build-and-deploy.md`](https://github.com/opensandbox-group/OpenSandbox/blob/main/console/docs/06-build-and-deploy.md).
 
 ```text
 Browser ──(httpOnly cookie)──► Console Web (SPA) ──► Console BFF (/api) ──► Lifecycle Server (/v1)

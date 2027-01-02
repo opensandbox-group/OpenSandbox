@@ -72,6 +72,13 @@ spec:
             #   value: "http://prometheus.monitoring.svc.cluster.local:9090"
             # - name: BFF_PROMETHEUS_ALLOW_INTERNAL
             #   value: "true"
+            # Optional Grafana embed (overridable in Admin -> System Settings)
+            # - name: BFF_GRAFANA_ENABLED
+            #   value: "false"
+            # - name: BFF_GRAFANA_BASE_URL
+            #   value: "http://grafana.monitoring.svc.cluster.local:3000"
+            # - name: BFF_GRAFANA_EMBED_MODE
+            #   value: "direct"
             # Optional image catalog & node preheat
             # - name: BFF_IMAGE_CATALOG_PATH
             #   value: "/tmp/image-catalog.json"
@@ -79,6 +86,11 @@ spec:
             #   value: ""
             # - name: BFF_PREHEAT_PAUSE_IMAGE
             #   value: "registry.k8s.io/pause:3.9"
+            # Optional remote image build contexts (requires history DB + OSS)
+            # - name: BFF_IMAGE_BUILD_ENABLED
+            #   value: "false"
+            # - name: BFF_IMAGE_BUILDER_BASE_URL
+            #   value: "http://image-builder.opensandbox-system.svc.cluster.local:8000"
           envFrom:
             - secretRef:
                 name: opensandbox-console-bff

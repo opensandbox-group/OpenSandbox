@@ -58,7 +58,9 @@ Set `CHROMIUM_PATH` to use an existing Chromium executable instead of downloadin
 | Path | Notes |
 |------|--------|
 | `/` | Overview KPIs |
-| `/sandboxes`, `/sandboxes/new`, `/sandboxes/:id` | Tenant lifecycle |
+| `/sandboxes`, `/sandboxes/new`, `/sandboxes/:id` | Tenant lifecycle, logs, and optional Grafana monitor tab |
 | `/admin/sandboxes` | Admin global list |
-| `/snapshots`, `/pools`, `/diagnostics` | Admin / ops |
-| `/platform/*` | Health, version, K8s (when RBAC enabled) |
+| `/history/sandboxes`, `/history/usage`, `/history/label-stats`, `/history/resource-recommendations` | Optional PostgreSQL history, usage allocation, label stats, and recommendations |
+| `/images/list`, `/images/sandbox-build`, `/history/images`, `/history/mirror-accel` | Image catalog, remote image build, image run stats, and optional mirror accelerator |
+| `/snapshots`, `/pools`, `/diagnostics` | Snapshots, pools, and diagnostics |
+| `/platform/*` | System settings (admin), health, version, and K8s workloads/events (when RBAC enabled) |
