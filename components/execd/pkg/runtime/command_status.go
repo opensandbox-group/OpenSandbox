@@ -112,28 +112,17 @@ func (c *Controller) SeekBackgroundCommandOutput(session string, cursor int64) (
 		cursor = info.Size()
 	}
 
-	readStart := cursor
-
-	_, err = file.Seek(cursor, 0)
+	_, err = file.Seek(cursor, io.SeekStart)
 	if err != nil {
 		return nil, -1, fmt.Errorf("error seek file: %w", err)
 	}
 
-	data, err := io.ReadAll(io.LimitReader(file, maxBackgroundLogReadBytes))
+	data, err := readBackgroundLogPage(file, info.Size()-cursor)
 	if err != nil {
 		return nil, -1, fmt.Errorf("error read file: %w", err)
 	}
 
-	// The response is labeled charset=utf-8 and clients decode each page on
-	// its own, so a read that filled the cap must not end inside a UTF-8
-	// sequence; step back to the sequence start and leave those bytes for
-	// the next page. Reads below the cap stopped at EOF, not at a boundary
-	// of ours, so they are returned as-is.
-	if len(data) == maxBackgroundLogReadBytes {
-		data = data[:lastRuneBoundary(data)]
-	}
-
-	return data, readStart + int64(len(data)), nil
+	return data, cursor + int64(len(data)), nil
 }
 
 // markCommandFinished updates bookkeeping when a command exits.

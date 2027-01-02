@@ -17,10 +17,12 @@ package runtime
 import (
 	"bytes"
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 	"unicode/utf8"
 
@@ -262,4 +264,61 @@ func TestSeekBackgroundCommandOutput_WithRunBackgroundCommand(t *testing.T) {
 	require.NoError(t, err, "SeekBackgroundCommandOutput (second call) error")
 	require.Empty(t, output2, "expected no new output")
 	require.GreaterOrEqual(t, cursor2, cursor, "cursor should not move backwards")
+}
+
+func BenchmarkSeekBackgroundCommandOutput(b *testing.B) {
+	for _, tc := range []struct {
+		name string
+		size int
+	}{
+		{"tail", 0},
+		{"256B", 256},
+		{"64KiB", 64 << 10},
+		{"16MiB", maxBackgroundLogReadBytes},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			path := filepath.Join(b.TempDir(), "command.log")
+			require.NoError(b, os.WriteFile(path, bytes.Repeat([]byte("x"), tc.size), 0o600))
+			c := NewController("", "")
+			c.storeCommandKernel("bench", &commandKernel{stdoutPath: path, isBackground: true})
+
+			b.SetBytes(int64(tc.size))
+			b.ReportAllocs()
+			for b.Loop() {
+				data, cursor, err := c.SeekBackgroundCommandOutput("bench", 0)
+				if err != nil || len(data) != tc.size || cursor != int64(tc.size) {
+					b.Fatalf("read %d bytes, cursor %d, error %v", len(data), cursor, err)
+				}
+			}
+		})
+	}
+}
+
+func TestBackgroundLogSizeIsOnlyAHint(t *testing.T) {
+	const page = maxBackgroundLogReadBytes
+	content := bytes.Repeat([]byte("x"), page+1)
+	for _, tc := range []struct {
+		name string
+		hint int64
+		size int
+	}{
+		{"at EOF", 0, 0},
+		{"appended at EOF", 0, 2048},
+		{"grew past a page", 0, page + 1},
+		{"grew to exactly a page", page - 1, page},
+		{"shrank to a short page", page, 2048},
+		{"truncated to empty", page + 1, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reader := bytes.NewReader(content[:tc.size])
+			data, err := readBackgroundLogPage(reader, tc.hint)
+			require.NoError(t, err)
+			want := min(tc.size, page)
+			require.Equal(t, want, len(data))
+			require.True(t, bytes.Equal(data, content[:want]), "page contents changed")
+			require.Equal(t, tc.size-want, reader.Len(), "leave the next page unread")
+		})
+	}
+	_, err := readBackgroundLogPage(iotest.ErrReader(io.ErrClosedPipe), maxBackgroundLogReadBytes)
+	require.ErrorIs(t, err, io.ErrClosedPipe)
 }
