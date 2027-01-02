@@ -22,7 +22,9 @@ from collections.abc import AsyncIterable, AsyncIterator, Iterable, Iterator
 import httpx
 from httpx_sse import EventSource, ServerSentEvent
 
-_LEGACY_SEPARATOR = re.compile(rb"\r?\n\r?\n")
+# A required LF prefix lets the regex engine skip directly to line breaks.
+# Consume the first line's optional CR only once a separator is found.
+_LEGACY_SEPARATOR = re.compile(rb"\n\r?\n")
 
 
 class _LegacyJsonSseNormalizer:
@@ -72,13 +74,13 @@ class _LegacyJsonSseNormalizer:
         output: list[bytes] = []
         consumed = 0
         for match in _LEGACY_SEPARATOR.finditer(self._buffer, self._scan_offset):
-            frame = bytes(self._buffer[consumed : match.start()])
+            frame = bytes(self._buffer[consumed : match.start()]).removesuffix(b"\r")
             consumed = match.end()
             output.append(b"data: " + frame + b"\n\n")
-        # A CRLF blank line may be split after any of its first three bytes.
-        self._scan_offset = max(consumed, len(self._buffer) - 3) - consumed
         if consumed:
             del self._buffer[:consumed]
+        # Only LF and LF CR can be incomplete separator prefixes at a chunk boundary.
+        self._scan_offset = max(0, len(self._buffer) - 2)
         return output
 
     def flush(self) -> list[bytes]:

@@ -100,14 +100,14 @@ async def test_aiter_sse_events_decodes_compressed_legacy_frames_once() -> None:
     assert [event.data async for event in aiter_sse_events(response)] == frames
 
 
-@pytest.mark.parametrize("separator", [b"\n\n", b"\r\n\r\n"])
+@pytest.mark.parametrize("separator", [b"\n\n", b"\r\n\r\n", b"\r\n\n", b"\n\r\n"])
 def test_iter_sse_events_keeps_legacy_frame_boundaries(separator: bytes) -> None:
     frames = [b'{"type":"stdout","text":"hello"}', b'{"type":"execution_complete"}']
     response = _response(_OneByteStream(separator.join(frames) + separator))
     assert [event.data.encode() for event in iter_sse_events(response)] == frames
 
 
-@pytest.mark.parametrize("separator", ["\n\n", "\r\n\r\n"])
+@pytest.mark.parametrize("separator", ["\n\n", "\r\n\r\n", "\r\n\n", "\n\r\n"])
 @pytest.mark.asyncio
 async def test_aiter_sse_events_accepts_legacy_bare_json(separator: str) -> None:
     content = (
@@ -206,10 +206,14 @@ def test_normalizer_buffering_scales_linearly(legacy: bool) -> None:
 
 
 @pytest.mark.parametrize("chunk_size", [1, 2, 7, 32, 1024])
-def test_normalizer_preserves_frames_across_compaction(chunk_size: int) -> None:
+@pytest.mark.parametrize("first_separator", [b"\n\n", b"\r\n\r\n"])
+@pytest.mark.parametrize("second_separator", [b"\n\n", b"\r\n\r\n"])
+def test_normalizer_preserves_frames_across_compaction(
+    chunk_size: int, first_separator: bytes, second_separator: bytes
+) -> None:
     frames = [b'{"text":"first"}', b'{"text":"second"}', b'{"text":"tail"}']
     # Include an empty frame and leave the last event unterminated for flush().
-    content = frames[0] + b"\n\n\n\n" + frames[1] + b"\n\n" + frames[2]
+    content = frames[0] + first_separator * 2 + frames[1] + second_separator + frames[2]
     normalizer = _LegacyJsonSseNormalizer()
     output = []
     for offset in range(0, len(content), chunk_size):
