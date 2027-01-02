@@ -99,9 +99,53 @@ func TestShouldFallbackToPlainHTTP(t *testing.T) {
 }
 
 func TestNormalizeRegistryHostAliasesDockerHub(t *testing.T) {
-	for _, host := range []string{"docker.io", "registry-1.docker.io", "https://index.docker.io/v1/"} {
+	for _, host := range []string{"docker.io", "registry-1.docker.io", "https://index.docker.io/v1/", "https://index.docker.io/v1", "HTTPS://Index.Docker.IO/v2"} {
 		if got := normalizeRegistryHost(host); got != "docker.io" {
 			t.Fatalf("normalizeRegistryHost(%q) = %q", host, got)
+		}
+	}
+}
+
+func TestNormalizeRegistryHostVariants(t *testing.T) {
+	cases := []struct {
+		input string
+		want  string
+	}{
+		{"https://ghcr.io/v2", "ghcr.io"},
+		{"https://ghcr.io/v2/", "ghcr.io"},
+		{"HTTPS://GHCR.IO/V2/", "ghcr.io"},
+		{"http://registry.local:5000/v1", "registry.local:5000"},
+		{"http://registry.local:5000/v1/", "registry.local:5000"},
+		{"https://registry-1.docker.io/v2", "docker.io"},
+		{"Registry.Example.COM:5000", "registry.example.com:5000"},
+		{"https://registry.example.com/v20", "registry.example.com/v20"},
+	}
+	for _, tc := range cases {
+		if got := normalizeRegistryHost(tc.input); got != tc.want {
+			t.Errorf("normalizeRegistryHost(%q) = %q, want %q", tc.input, got, tc.want)
+		}
+	}
+}
+
+func TestDockerConfigCredentialProviderMatchesCommonAuthKeyFormats(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	auth := base64.StdEncoding.EncodeToString([]byte("robot:secret"))
+	data := []byte(`{"auths":{` +
+		`"https://ghcr.io/v2":{"auth":"` + auth + `"},` +
+		`"HTTPS://Registry.Example.COM:5000/v1":{"auth":"` + auth + `"},` +
+		`"https://index.docker.io/v1":{"auth":"` + auth + `"}` +
+		`}}`)
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	provider := DockerConfigCredentialProvider{Path: path}
+	for _, host := range []string{"ghcr.io", "registry.example.com:5000", "docker.io"} {
+		credential, err := provider.Credential(context.Background(), host)
+		if err != nil {
+			t.Fatalf("Credential(%q) failed: %v", host, err)
+		}
+		if credential.Username != "robot" || credential.Password != "secret" {
+			t.Errorf("Credential(%q) = %#v, want robot/secret", host, credential)
 		}
 	}
 }

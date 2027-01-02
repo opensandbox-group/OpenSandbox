@@ -245,11 +245,23 @@ func referenceWithDigest(imageReference string, descriptor ocispec.Descriptor) (
 
 func normalizeRegistryHost(value string) string {
 	value = strings.TrimSpace(value)
-	value = strings.TrimPrefix(value, "https://")
-	value = strings.TrimPrefix(value, "http://")
-	value = strings.TrimSuffix(value, "/v1/")
-	value = strings.TrimSuffix(value, "/v2/")
-	value = strings.TrimSuffix(value, "/")
+	lower := strings.ToLower(value)
+	switch {
+	case strings.HasPrefix(lower, "https://"):
+		value = value[len("https://"):]
+	case strings.HasPrefix(lower, "http://"):
+		value = value[len("http://"):]
+	}
+	value = strings.TrimRight(value, "/")
+	lower = strings.ToLower(value)
+	switch {
+	case strings.HasSuffix(lower, "/v1"):
+		value = value[:len(value)-len("/v1")]
+	case strings.HasSuffix(lower, "/v2"):
+		value = value[:len(value)-len("/v2")]
+	}
+	value = strings.TrimRight(value, "/")
+	value = strings.ToLower(value)
 	switch value {
 	case "index.docker.io", "registry-1.docker.io":
 		return "docker.io"
