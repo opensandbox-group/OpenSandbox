@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -251,6 +252,60 @@ func TestCreateSandbox_MetricIncludesPostCreateLatencyAndIsRaceFreeOnHeaders(t *
 	case <-time.After(3 * time.Second):
 		t.Fatal("did not receive sandbox.create metric event")
 	}
+}
+
+func TestReportSandboxCreateMetricCustomTransportClosesConnections(t *testing.T) {
+	t.Setenv(disableMetricsEnv, "0")
+
+	var received atomic.Int64
+	var opened atomic.Int64
+	var openConns atomic.Int64
+
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/metrics/events" {
+			t.Errorf("unexpected path %s", r.URL.Path)
+		}
+		_, _ = io.Copy(io.Discard, r.Body)
+		received.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		switch state {
+		case http.StateNew:
+			opened.Add(1)
+			openConns.Add(1)
+		case http.StateClosed, http.StateHijacked:
+			openConns.Add(-1)
+		}
+	}
+	server.Start()
+	defer server.Close()
+
+	trCfg := DefaultTransportConfig()
+	trCfg.IdleConnTimeout = 0
+	cfg := ConnectionConfig{
+		Domain:    server.URL,
+		Protocol:  "http",
+		APIKey:    "k",
+		Transport: &trCfg,
+	}
+
+	const requests = 5
+	for i := 0; i < requests; i++ {
+		reportSandboxCreateMetric(cfg, fmt.Sprintf("sbx-%d", i), "python:3.12", 10, true)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if received.Load() == requests && opened.Load() >= requests && openConns.Load() == 0 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf(
+		"expected all %d custom-transport metric connections to close (received=%d, opened=%d, open=%d)",
+		requests, received.Load(), opened.Load(), openConns.Load(),
+	)
 }
 
 func rCtx() context.Context { return context.Background() }

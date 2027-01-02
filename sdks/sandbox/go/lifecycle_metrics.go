@@ -90,10 +90,14 @@ func reportSandboxCreateMetric(cfg ConnectionConfig, sandboxID, image string, du
 	var customTransport *http.Transport
 	if baseClient == nil && cfg.Transport != nil {
 		customTransport = cfg.Transport.NewTransport()
+		customTransport.DisableKeepAlives = true
 	}
 
 	go func() {
 		defer func() { _ = recover() }()
+		if customTransport != nil {
+			defer customTransport.CloseIdleConnections()
+		}
 
 		ctx, cancel := context.WithTimeout(context.Background(), createMetricTimeout)
 		defer cancel()
