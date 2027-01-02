@@ -65,6 +65,10 @@ class ServerState:
     connecting: dict[str, asyncio.Task[Sandbox | Exception]] = field(
         default_factory=dict
     )
+    # Pausing or killing a sandbox ends coalescing, not the worker's lifetime.
+    _connect_tasks: set[asyncio.Task[Sandbox | Exception]] = field(
+        default_factory=set, init=False, repr=False
+    )
     kill_epochs: dict[str, int] = field(default_factory=dict)
     # What advanced kill_epochs last, for the error an interrupted connect reports.
     epoch_reasons: dict[str, str] = field(default_factory=dict)
@@ -99,7 +103,7 @@ class ServerState:
             self._closed = True
             sandboxes = list(self.sandboxes.values())
             self.sandboxes.clear()
-            connecting = list(self.connecting.values())
+            connecting = list(self._connect_tasks)
             self.connecting.clear()
         try:
             try:
@@ -118,10 +122,24 @@ class ServerState:
 def _discard_connecting(
     state: ServerState, sandbox_id: str, task: asyncio.Task[Sandbox | Exception]
 ) -> None:
+    state._connect_tasks.discard(task)
     # Only pop if this task is still the mapped entry (a stale callback
     # must not evict a newer connect).
     if state.connecting.get(sandbox_id) is task:
         state.connecting.pop(sandbox_id)
+
+
+async def _close_detached(sandbox: Sandbox) -> None:
+    # Shutdown can cancel the worker after this handle has left the registry.
+    with anyio.CancelScope(shield=True):
+        closing = asyncio.create_task(sandbox.close())
+        try:
+            with contextlib.suppress(Exception):
+                await asyncio.shield(closing)
+        except asyncio.CancelledError:
+            with contextlib.suppress(Exception):
+                await closing
+            raise
 
 
 def _interruption_reason(
@@ -237,12 +255,10 @@ def register_tools(
                 await sandbox.close()
             raise
         if interrupted_reason is not None:
-            with contextlib.suppress(Exception):
-                await sandbox.close()
+            await _close_detached(sandbox)
             return _interruption_error(sandbox_id, interrupted_reason)
         if old is not None and old is not sandbox:
-            with contextlib.suppress(Exception):
-                await old.close()
+            await _close_detached(old)
         return sandbox
 
     async def _get_or_connect_sandbox(
@@ -271,6 +287,7 @@ def register_tools(
                     _connect_and_register(sandbox_id, epoch)
                 )
                 state.connecting[sandbox_id] = task
+                state._connect_tasks.add(task)
                 task.add_done_callback(
                     lambda t: _discard_connecting(state, sandbox_id, t)
                 )

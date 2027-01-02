@@ -539,3 +539,127 @@ async def test_anyio_cancelled_sandbox_connect_waiting_on_lock_closes_sandbox(
 
     assert created[0].closed is True
     assert "sbx-anyio-lock" not in state.sandboxes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["sandbox_pause", "sandbox_kill"])
+@pytest.mark.parametrize("reconnect", [False, True])
+async def test_aclose_drains_invalidated_connect(
+    monkeypatch: pytest.MonkeyPatch, operation: str, reconnect: bool
+) -> None:
+    started: asyncio.Queue[None] = asyncio.Queue()
+    finished: list[str] = []
+
+    class _BlockingConnect:
+        @staticmethod
+        async def connect(sandbox_id: str, **kwargs):
+            started.put_nowait(None)
+            try:
+                await asyncio.Future()
+            finally:
+                finished.append("connect")
+
+    class _Manager:
+        @classmethod
+        async def create(cls, **kwargs):
+            return cls()
+
+        async def pause_sandbox(self, sandbox_id: str) -> None:
+            pass
+
+        kill_sandbox = pause_sandbox
+
+        async def close(self) -> None:
+            pass
+
+    class _Transport(httpx.AsyncBaseTransport):
+        async def aclose(self) -> None:
+            finished.append("transport")
+
+    monkeypatch.setattr("opensandbox_mcp.server.Sandbox", _BlockingConnect)
+    monkeypatch.setattr("opensandbox_mcp.server.SandboxManager", _Manager)
+    cfg = ConnectionConfig(transport=_Transport()).with_transport_if_missing()
+    cfg._owns_transport = True
+    fake = _FakeMCP()
+    state = register_tools(fake, connection_config=cfg)
+    workers = []
+
+    async def disconnect_caller() -> None:
+        call = asyncio.create_task(
+            fake.tools["sandbox_healthcheck"]("same-id", connect_if_missing=True)
+        )
+        await asyncio.wait_for(started.get(), timeout=1)
+        workers.append(state.connecting["same-id"])
+        call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+
+    try:
+        await disconnect_caller()
+        await fake.tools[operation]("same-id")
+        assert not state.connecting
+        if reconnect:
+            await disconnect_caller()
+            assert workers[0] is not workers[1]
+        await asyncio.wait_for(state.aclose(), timeout=1)
+        assert finished == ["connect"] * len(workers) + ["transport"]
+        assert all(worker.done() for worker in workers)
+        assert not state.connecting
+    finally:
+        for worker in workers:
+            worker.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_aclose_waits_for_displaced_handle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    closed: list[str] = []
+
+    class _Transport(httpx.AsyncBaseTransport):
+        async def aclose(self) -> None:
+            closed.append("transport")
+
+    class _Handle(_FakeSandbox):
+        async def close(self) -> None:
+            await super().close()
+            closed.append("old" if self is old else "new")
+
+    old = _Handle("same-id")
+    old.allow_close.clear()
+    new = _Handle("same-id")
+
+    class _Connect:
+        @staticmethod
+        async def connect(sandbox_id: str, **kwargs):
+            entered.set()
+            await release.wait()
+            return new
+
+    monkeypatch.setattr("opensandbox_mcp.server.Sandbox", _Connect)
+    fake = _FakeMCP()
+    cfg = ConnectionConfig(transport=_Transport()).with_transport_if_missing()
+    cfg._owns_transport = True
+    state = register_tools(fake, connection_config=cfg)
+    caller = asyncio.create_task(
+        fake.tools["sandbox_get_metrics"]("same-id", connect_if_missing=True)
+    )
+    await asyncio.wait_for(entered.wait(), timeout=1)
+    await state.add(old)
+    release.set()
+    await asyncio.wait_for(old.close_started.wait(), timeout=1)
+    shutdown = asyncio.create_task(state.aclose())
+    try:
+        done, _ = await asyncio.wait({shutdown}, timeout=0.02)
+        assert state._closed
+        assert not done
+        assert not new.close_started.is_set()
+    finally:
+        old.allow_close.set()
+    await asyncio.wait_for(shutdown, timeout=1)
+    assert closed == ["old", "new", "transport"]
+    with pytest.raises(asyncio.CancelledError):
+        await caller
