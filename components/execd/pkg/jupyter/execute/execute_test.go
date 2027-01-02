@@ -1254,6 +1254,28 @@ func BenchmarkExecuteCodeStreamHighVolume(b *testing.B) {
 	}
 }
 
+func TestExecuteCodeStreamPreservesJSONIntegers(t *testing.T) {
+	for _, kind := range []MessageType{MsgDisplayData, MsgExecuteResult} {
+		t.Run(string(kind), func(t *testing.T) {
+			client := NewClient("", nil)
+			state := newStreamExecutionState(time.Now())
+			state.requestID = "req-json"
+			results := make(chan *ExecutionResult, 1)
+			client.registerExecuteCodeStreamHandlers(state, results)
+
+			const payload = `{"ids":[9007199254740992,9007199254740993]}`
+			data := map[string]any{"application/json": json.RawMessage(payload)}
+			dispatchTestKernelMessage(t, client, kind, map[string]any{"data": data}, Header{MessageID: state.requestID})
+
+			require.Len(t, results, 1)
+			got, err := json.Marshal((<-results).ExecutionData["application/json"])
+			require.NoError(t, err)
+			// JSONEq would round both IDs to the same float64.
+			require.Equal(t, payload, string(got))
+		})
+	}
+}
+
 func TestExecuteCodeStreamDisplayData(t *testing.T) {
 	previousPollInterval := execdflag.JupyterIdlePollInterval
 	execdflag.JupyterIdlePollInterval = time.Millisecond

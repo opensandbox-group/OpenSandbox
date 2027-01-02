@@ -16,6 +16,7 @@
 package execute
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -452,13 +453,21 @@ func (c *Client) finalizeOnReplyDeadline(state *streamExecutionState, resultChan
 	c.finalizeExecution(state, resultChan)
 }
 
+// Keep numbers in MIME bundles exact until the stream is serialized for SSE.
+// Decoding into interface values as float64 can silently round large IDs.
+func decodeStreamResult(content json.RawMessage, dst any) error {
+	decoder := json.NewDecoder(bytes.NewReader(content))
+	decoder.UseNumber()
+	return decoder.Decode(dst)
+}
+
 func (c *Client) handleExecuteResult(msg *Message, state *streamExecutionState, resultChan chan *ExecutionResult) {
 	if msg.ParentHeader.MessageID != state.requestID {
 		return
 	}
 
 	var execResult ExecuteResult
-	if err := json.Unmarshal(msg.Content, &execResult); err != nil {
+	if err := decodeStreamResult(msg.Content, &execResult); err != nil {
 		return
 	}
 
@@ -480,7 +489,7 @@ func (c *Client) handleDisplayData(msg *Message, state *streamExecutionState, re
 	}
 
 	var display DisplayData
-	if err := json.Unmarshal(msg.Content, &display); err != nil {
+	if err := decodeStreamResult(msg.Content, &display); err != nil {
 		return
 	}
 	if len(display.Data) == 0 {
