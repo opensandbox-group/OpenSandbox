@@ -115,19 +115,19 @@ sequenceDiagram
     end
     S->>FP: CreateSandbox(action_bindings=[egress, runtime-init], completion=READY)
     FP->>FL: Persist Sandbox CR & dispatch CreateSandbox
-    FL->>FL: EnsureSandbox (slot IP attached; Ready=false)
+    FL->>FL: EnsureSandbox (slot IP attached#59; Ready=false)
     Note over FP,FL: ResolveEndpoint rejects external access while Ready == false
     FL->>EG: SET_BINDING (install deny-first subject rules)
     FL->>EG: LIFECYCLE_HOOK (sandbox.data-plane-ready -> activate egress policy)
     FL->>CMD: execve argv template (stdin: binding.input)
     CMD->>EX: POST http://<slot.IP>:44772/internal/init
-    EX->>EX: Atomically apply RuntimeBinding; keep running entrypoint
+    EX->>EX: Atomically apply RuntimeBinding#59; keep running entrypoint
     EX-->>CMD: 200 OK ({"status": "initialized"})
     CMD-->>FL: exit 0
     FL->>FL: runtime-init ActionReady -> Aggregate Ready = true
     FL-->>FP: SandboxInfo (Ready=true)
     FP-->>S: SandboxInfo (Ready=true)
-    S-->>C: 202 Accepted (body status Running; Pending on cold image pull, converging in background)
+    S-->>C: 202 Accepted (body status Running#59; Pending on cold image pull, converging in background)
 ```
 
 ### Contract summary
