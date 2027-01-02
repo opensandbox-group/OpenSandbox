@@ -15,8 +15,6 @@
 from __future__ import annotations
 
 import asyncio
-import base64
-import hashlib
 import json
 import os
 import sys
@@ -3988,54 +3986,23 @@ class TestTerminal:
         monkeypatch.setattr(
             "opensandbox_cli.commands.terminal.PTY_HEARTBEAT_TIMEOUT", 0.05
         )
-        monkeypatch.setattr(
-            "opensandbox_cli.commands.terminal.PTY_CLOSE_TIMEOUT", 0.6
-        )
 
         async def scenario() -> None:
-            stop = asyncio.Event()
-            writers: list[asyncio.StreamWriter] = []
+            disconnects: list[websockets.ConnectionClosed] = []
 
-            async def handle_blackhole(
-                reader: asyncio.StreamReader, writer: asyncio.StreamWriter
-            ) -> None:
-                writers.append(writer)
+            async def handle(ws: websockets.ServerConnection) -> None:
                 try:
-                    req = await reader.readuntil(b"\r\n\r\n")
-                    lines = req.decode("latin1").split("\r\n")
-                    key = next(
-                        line.split(":", 1)[1].strip()
-                        for line in lines
-                        if line.lower().startswith("sec-websocket-key:")
-                    )
-                    accept = base64.b64encode(
-                        hashlib.sha1(
-                            (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode(
-                                "ascii"
-                            )
-                        ).digest()
-                    ).decode("ascii")
-                    writer.write(
-                        (
-                            "HTTP/1.1 101 Switching Protocols\r\n"
-                            "Upgrade: websocket\r\n"
-                            "Connection: Upgrade\r\n"
-                            f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
-                        ).encode("ascii")
-                    )
-                    await writer.drain()
-                    await stop.wait()
-                finally:
-                    writer.close()
+                    while True:
+                        await ws.recv()
+                except websockets.ConnectionClosed as exc:
+                    disconnects.append(exc)
 
             async def stdin_read() -> bytes:
                 await asyncio.Future()
                 return b""
 
-            server = await asyncio.start_server(handle_blackhole, "127.0.0.1", 0)
-            try:
+            async with websockets.serve(handle, "127.0.0.1", 0) as server:
                 port = server.sockets[0].getsockname()[1]
-                started = time.monotonic()
                 with pytest.raises(_TerminalHeartbeatTimeout):
                     await asyncio.wait_for(
                         _connect_and_stream(
@@ -4047,16 +4014,10 @@ class TestTerminal:
                         ),
                         timeout=2,
                     )
-                elapsed = time.monotonic() - started
-                # Must abort the transport immediately instead of waiting out
-                # PTY_CLOSE_TIMEOUT (0.6s) on an unresponsive peer.
-                assert elapsed < 0.4, f"close handshake stalled teardown ({elapsed:.3f}s)"
-            finally:
-                stop.set()
-                for writer in writers:
-                    writer.close()
-                server.close()
-                await server.wait_closed()
+
+            # A transport abort disconnects the peer without sending a Close frame.
+            assert len(disconnects) == 1
+            assert disconnects[0].rcvd is None
 
         asyncio.run(scenario())
 
