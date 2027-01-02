@@ -18,6 +18,8 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
+	"runtime"
 	"syscall"
 )
 
@@ -26,15 +28,33 @@ var errNotDirectory = errors.New("path is not a directory")
 // A lookup through a regular file is a missing resource, while creating
 // directories through one is an invalid destination.
 func fileLookupError(err error) error {
-	if errors.Is(err, syscall.ENOTDIR) {
-		return fmt.Errorf("%w: %w", fs.ErrNotExist, err)
+	if !errors.Is(err, fs.ErrNotExist) && errors.Is(err, syscall.ENOTDIR) {
+		return lookupNotExistError{err}
 	}
 	return err
 }
 
+// Keep the filesystem's diagnostic, while exposing both the missing-resource
+// classification and the original error to callers.
+type lookupNotExistError struct{ error }
+
+func (e lookupNotExistError) Is(target error) bool { return target == fs.ErrNotExist }
+func (e lookupNotExistError) Unwrap() error        { return e.error }
+
 func directoryCreateError(err error) error {
-	if errors.Is(err, syscall.ENOTDIR) {
-		return fmt.Errorf("%w: %w", errNotDirectory, err)
+	if !errors.Is(err, syscall.ENOTDIR) {
+		return err
 	}
-	return err
+	// Windows aliases ENOTDIR to ERROR_PATH_NOT_FOUND. Only classify it as
+	// an invalid destination when the failed mkdir path is a non-directory.
+	if runtime.GOOS == "windows" {
+		var pathErr *os.PathError
+		if !errors.As(err, &pathErr) {
+			return err
+		}
+		if info, statErr := os.Stat(pathErr.Path); statErr != nil || info.IsDir() {
+			return err
+		}
+	}
+	return fmt.Errorf("%w: %w", errNotDirectory, err)
 }

@@ -119,7 +119,7 @@ func (c *FilesystemController) WatchFiles(admitted *binding.Snapshot) {
 		c.RespondError(http.StatusServiceUnavailable, model.ErrorCodeServiceUnavailable, err.Error())
 		return
 	case err != nil:
-		c.handleFileError(err)
+		c.handleFileError(fileLookupError(err))
 		return
 	}
 	defer w.Close()
@@ -269,7 +269,7 @@ func (c *FilesystemController) parseWatchRequest() (watchRequest, bool) {
 	// different tree than the one asked for.
 	info, err := os.Lstat(root)
 	if err != nil {
-		c.handleFileError(err)
+		c.handleFileError(fileLookupError(err))
 		return watchRequest{}, false
 	}
 	if info.Mode()&os.ModeSymlink != 0 {

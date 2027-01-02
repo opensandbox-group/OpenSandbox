@@ -151,6 +151,7 @@ func TestWatchFilesRejectsBadRequests(t *testing.T) {
 		{"no path", url.Values{}, http.StatusBadRequest, model.ErrorCodeMissingQuery, ""},
 		{"missing path", url.Values{"path": {filepath.Join(dir, "missing")}}, http.StatusNotFound, model.ErrorCodeFileNotFound, ""},
 		{"file", url.Values{"path": {file}}, http.StatusBadRequest, model.ErrorCodeInvalidRequest, ""},
+		{"child of regular file", url.Values{"path": {filepath.Join(file, "child")}}, http.StatusNotFound, model.ErrorCodeFileNotFound, ""},
 		{"symlink", url.Values{"path": {link}}, http.StatusBadRequest, model.ErrorCodeInvalidRequest, "symbolic link"},
 		{"unknown event", url.Values{"path": {dir}, "events": {"create,open"}}, http.StatusBadRequest, model.ErrorCodeInvalidRequest, ""},
 		{"bad recursive", url.Values{"path": {dir}, "recursive": {"maybe"}}, http.StatusBadRequest, model.ErrorCodeInvalidRequest, ""},
