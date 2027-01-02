@@ -263,9 +263,9 @@ onUnmounted(() => {
                 y2="430"
                 gradientUnits="userSpaceOnUse"
               >
-                <stop stop-color="#e1d4ff" />
-                <stop offset=".5" stop-color="#93e2ff" />
-                <stop offset="1" stop-color="#548bff" />
+                <stop class="os-stop-edge-1" stop-color="#e1d4ff" />
+                <stop class="os-stop-edge-2" offset=".5" stop-color="#93e2ff" />
+                <stop class="os-stop-edge-3" offset="1" stop-color="#548bff" />
               </linearGradient>
               <linearGradient
                 id="os-top"
@@ -275,8 +275,8 @@ onUnmounted(() => {
                 y2="300"
                 gradientUnits="userSpaceOnUse"
               >
-                <stop stop-color="#8d7eff" stop-opacity=".24" />
-                <stop offset="1" stop-color="#5d8bff" stop-opacity=".06" />
+                <stop class="os-stop-top-1" stop-color="#8d7eff" stop-opacity=".24" />
+                <stop class="os-stop-top-2" offset="1" stop-color="#5d8bff" stop-opacity=".06" />
               </linearGradient>
               <linearGradient
                 id="os-left"
@@ -286,8 +286,8 @@ onUnmounted(() => {
                 y2="470"
                 gradientUnits="userSpaceOnUse"
               >
-                <stop stop-color="#739dff" stop-opacity=".27" />
-                <stop offset="1" stop-color="#152765" stop-opacity=".1" />
+                <stop class="os-stop-left-1" stop-color="#739dff" stop-opacity=".27" />
+                <stop class="os-stop-left-2" offset="1" stop-color="#152765" stop-opacity=".1" />
               </linearGradient>
               <linearGradient
                 id="os-right"
@@ -297,18 +297,23 @@ onUnmounted(() => {
                 y2="470"
                 gradientUnits="userSpaceOnUse"
               >
-                <stop stop-color="#448dff" stop-opacity=".24" />
-                <stop offset="1" stop-color="#4d5ab5" stop-opacity=".06" />
+                <stop class="os-stop-right-1" stop-color="#448dff" stop-opacity=".24" />
+                <stop class="os-stop-right-2" offset="1" stop-color="#4d5ab5" stop-opacity=".06" />
               </linearGradient>
               <radialGradient id="os-core">
-                <stop stop-color="#c8f9ff" />
-                <stop offset=".35" stop-color="#63caff" stop-opacity=".5" />
-                <stop offset="1" stop-color="#548bff" stop-opacity="0" />
+                <stop class="os-stop-core-1" stop-color="#c8f9ff" />
+                <stop class="os-stop-core-2" offset=".35" stop-color="#63caff" stop-opacity=".5" />
+                <stop class="os-stop-core-3" offset="1" stop-color="#548bff" stop-opacity="0" />
+              </radialGradient>
+              <radialGradient id="os-ground-shadow">
+                <stop offset="0%" stop-color="#0f172a" stop-opacity=".1" />
+                <stop offset="55%" stop-color="#0f172a" stop-opacity=".04" />
+                <stop offset="100%" stop-color="#0f172a" stop-opacity="0" />
               </radialGradient>
               <linearGradient id="os-chip" x1="0" y1="0" x2="1" y2="1">
-                <stop stop-color="#e0fcff" />
-                <stop offset=".5" stop-color="#87dfff" />
-                <stop offset="1" stop-color="#798bff" />
+                <stop class="os-stop-chip-1" stop-color="#e0fcff" />
+                <stop class="os-stop-chip-2" offset=".5" stop-color="#87dfff" />
+                <stop class="os-stop-chip-3" offset="1" stop-color="#798bff" />
               </linearGradient>
               <filter id="os-glow" x="-80%" y="-80%" width="260%" height="260%">
                 <feGaussianBlur stdDeviation="5" />
@@ -321,7 +326,7 @@ onUnmounted(() => {
               <circle cx="12" cy="216" r="3" />
               <circle cx="636" cy="220" r="3" />
               <circle cx="636" cy="396" r="3" />
-              <path d="m80 418 260 150 260-150-260-150Z" opacity=".35" />
+              <path class="os-circuit-base" d="m80 418 260 150 260-150-260-150Z" opacity=".35" />
             </g>
             <g
               class="os-data-stream"
@@ -334,37 +339,51 @@ onUnmounted(() => {
               <path d="M636 220h-54l-62 36" />
               <path d="M340 0v82" />
             </g>
+            <ellipse
+              class="os-cube-ground-shadow"
+              cx="340"
+              cy="462"
+              rx="190"
+              ry="58"
+              fill="url(#os-ground-shadow)"
+            />
             <g class="os-floating-cube">
               <path
+                class="os-cube-top"
                 d="m340 80 180 104-180 104-180-104Z"
                 fill="url(#os-top)"
                 stroke="url(#os-edge)"
                 stroke-width="1.6"
               />
               <path
+                class="os-cube-left"
                 d="m160 184 180 104v190L160 374Z"
                 fill="url(#os-left)"
                 stroke="url(#os-edge)"
                 stroke-opacity=".85"
               />
               <path
+                class="os-cube-right"
                 d="m520 184-180 104v190l180-104Z"
                 fill="url(#os-right)"
                 stroke="url(#os-edge)"
                 stroke-opacity=".85"
               />
               <path
+                class="os-cube-axis"
                 d="M340 80v190M160 374l180-104 180 104"
                 stroke="#8ea7ff"
                 stroke-opacity=".3"
                 stroke-dasharray="4 6"
               />
               <path
+                class="os-cube-ring os-cube-ring-1"
                 d="m340 164 122 70-122 71-122-71Z"
                 stroke="#a7caff"
                 stroke-opacity=".6"
               />
               <path
+                class="os-cube-ring os-cube-ring-2"
                 d="m340 245 122 70-122 71-122-71Z"
                 stroke="#a7caff"
                 stroke-opacity=".35"
@@ -378,12 +397,14 @@ onUnmounted(() => {
                 fill="url(#os-core)"
               />
               <path
+                class="os-core-deck"
                 d="m340 184 88 51-88 51-88-51Z"
                 fill="#080e22"
                 stroke="#a9e6ff"
                 stroke-width="1.5"
               />
               <path
+                class="os-core-wall"
                 d="m252 235 88 51 88-51v21l-88 51-88-51Z"
                 fill="#426de0"
                 fill-opacity=".65"
@@ -391,6 +412,7 @@ onUnmounted(() => {
                 stroke-opacity=".8"
               />
               <path
+                class="os-core-chip"
                 d="m340 208 46 27-46 27-46-27Z"
                 fill="url(#os-chip)"
                 fill-opacity=".75"
@@ -398,6 +420,7 @@ onUnmounted(() => {
                 stroke-width="1.5"
               />
               <path
+                class="os-svg-glow"
                 d="m340 208 46 27-46 27-46-27Z"
                 stroke="#9feaff"
                 stroke-width="5"
@@ -405,6 +428,7 @@ onUnmounted(() => {
                 opacity=".75"
               />
               <path
+                class="os-svg-glow"
                 d="m340 80 180 104-180 104-180-104Z"
                 stroke="#86b8ff"
                 stroke-width="4"
@@ -419,10 +443,11 @@ onUnmounted(() => {
                 stroke-linecap="round"
                 stroke-dasharray="72 760"
               />
-              <circle cx="340" cy="80" r="3.5" fill="#f2edff" />
-              <circle cx="160" cy="184" r="3.5" fill="#c5f3ff" />
-              <circle cx="520" cy="184" r="3.5" fill="#c5f3ff" />
+              <circle class="os-cube-vertex" cx="340" cy="80" r="3.5" fill="#f2edff" />
+              <circle class="os-cube-vertex" cx="160" cy="184" r="3.5" fill="#c5f3ff" />
+              <circle class="os-cube-vertex" cx="520" cy="184" r="3.5" fill="#c5f3ff" />
               <text
+                class="os-cube-label"
                 x="340"
                 y="143"
                 text-anchor="middle"
