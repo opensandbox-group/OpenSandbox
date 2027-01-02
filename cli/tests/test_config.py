@@ -218,6 +218,71 @@ class TestResolveConfig:
         assert result.exit_code == 0, result.output
         assert json.loads(result.stdout)[key] == expected
 
+    @pytest.fixture()
+    def skills_list_config(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+        cfg = tmp_path / "empty.toml"
+        cfg.write_text("", encoding="utf-8")
+        for name in (
+            "OPEN_SANDBOX_API_KEY",
+            "OPEN_SANDBOX_DOMAIN",
+            "OPEN_SANDBOX_PROTOCOL",
+            "OPEN_SANDBOX_REQUEST_TIMEOUT",
+            "OPEN_SANDBOX_USE_SERVER_PROXY",
+        ):
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.setattr("opensandbox_cli.commands.skills._TARGETS", {})
+        return cfg
+
+    @pytest.mark.parametrize(
+        ("var_name", "flag"),
+        [
+            ("OPEN_SANDBOX_REQUEST_TIMEOUT", ["--request-timeout", "45"]),
+            ("OPEN_SANDBOX_USE_SERVER_PROXY", ["--no-use-server-proxy"]),
+        ],
+    )
+    def test_skills_list_cli_flag_overrides_invalid_env_var(
+        self,
+        runner: CliRunner,
+        skills_list_config: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        var_name: str,
+        flag: list[str],
+    ) -> None:
+        monkeypatch.setenv(var_name, "bad")
+        result = runner.invoke(
+            cli_main.cli,
+            ["--config", str(skills_list_config), *flag, "skills", "list", "-o", "json"],
+        )
+        assert result.exit_code == 0, result.output
+        skills = json.loads(result.stdout)["skills"]
+        assert isinstance(skills, list) and skills
+
+    @pytest.mark.parametrize(
+        ("flag", "var_name", "reason"),
+        [
+            (["--request-timeout", "45"], "OPEN_SANDBOX_USE_SERVER_PROXY", "must be a boolean"),
+            (["--no-use-server-proxy"], "OPEN_SANDBOX_REQUEST_TIMEOUT", "positive whole number"),
+        ],
+    )
+    def test_skills_list_still_validates_unoverridden_env_var(
+        self,
+        runner: CliRunner,
+        skills_list_config: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        flag: list[str],
+        var_name: str,
+        reason: str,
+    ) -> None:
+        monkeypatch.setenv("OPEN_SANDBOX_REQUEST_TIMEOUT", "bad")
+        monkeypatch.setenv("OPEN_SANDBOX_USE_SERVER_PROXY", "bad")
+        result = runner.invoke(
+            cli_main.cli,
+            ["--config", str(skills_list_config), *flag, "skills", "list", "-o", "json"],
+        )
+        assert result.exit_code == 1, result.output
+        assert var_name in result.stderr
+        assert reason in result.stderr
+
 
 class TestInitConfigFile:
     def test_creates_default_config(self, tmp_path: Path) -> None:
