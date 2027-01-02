@@ -1138,7 +1138,8 @@ var _ = Describe("Pool deletion and recreation", func() {
 				reader := k8sManager.GetAPIReader()
 				unavailable := errors.NewServiceUnavailable("ownership temporarily unknown")
 				reconciler := &PoolReconciler{
-					Client: k8sClient,
+					Client:    k8sClient,
+					Allocator: allocator,
 					APIReader: unavailablePoolPodReader{
 						Reader: reader,
 						podKey: kclient.ObjectKeyFromObject(&oldPod),

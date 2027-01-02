@@ -19,14 +19,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
+	"slices"
 	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/util/retry"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -41,7 +45,7 @@ type allocationStore interface {
 	SetAllocation(ctx context.Context, pool *sandboxv1alpha1.Pool, allocation *poolAllocation) error
 	ClearAllocation(ctx context.Context, ns string, poolName string) error
 	ReleaseAllocation(ctx context.Context, ns string, poolName string, sandboxName string, pods []string)
-	UpdateAllocation(ctx context.Context, ns string, poolName string, sandboxName string, pods []string)
+	UpdateAllocation(ctx context.Context, ns string, poolName string, sandboxName string, sandboxUID types.UID, pods []string)
 	// ReleaseSandboxAllocation releases all pods allocated to the given sandbox name.
 	// This is used when a BatchSandbox is deleted and its allocation needs to be cleaned up.
 	ReleaseSandboxAllocation(ctx context.Context, ns string, poolName string, sandboxName string)
@@ -52,6 +56,9 @@ type allocationStore interface {
 type poolEntry struct {
 	mu   sync.RWMutex
 	data map[string]string // podName -> sandboxName
+	// uids tells a sandbox from an earlier one of the same name. A Pod without an entry
+	// belongs to whichever sandbox has the name.
+	uids map[string]types.UID // podName -> sandbox UID
 }
 
 // inMemoryAllocationStore depends on annoAllocationSyncer to get allocation info from BatchSandbox.
@@ -97,6 +104,7 @@ func (store *inMemoryAllocationStore) Recover(ctx context.Context, c client.Clie
 		if !exists {
 			entry = &poolEntry{
 				data: make(map[string]string),
+				uids: make(map[string]types.UID),
 			}
 			newPools[key] = entry
 		}
@@ -112,6 +120,7 @@ func (store *inMemoryAllocationStore) Recover(ctx context.Context, c client.Clie
 		for _, podName := range allocation.Pods {
 			if !releasedSet.Has(podName) {
 				entry.data[podName] = sbx.Name
+				entry.uids[podName] = sbx.UID
 			}
 		}
 
@@ -142,6 +151,7 @@ func (store *inMemoryAllocationStore) GetAllocation(ctx context.Context, pool *s
 
 	alloc := &poolAllocation{
 		PodAllocation: make(map[string]string),
+		SandboxUIDs:   make(map[string]types.UID),
 	}
 
 	if !exists {
@@ -154,6 +164,7 @@ func (store *inMemoryAllocationStore) GetAllocation(ctx context.Context, pool *s
 	for podName, sandboxName := range entry.data {
 		alloc.PodAllocation[podName] = sandboxName
 	}
+	maps.Copy(alloc.SandboxUIDs, entry.uids)
 
 	return alloc, nil
 }
@@ -168,6 +179,8 @@ func (store *inMemoryAllocationStore) SetAllocation(ctx context.Context, pool *s
 	for podName, sandboxName := range alloc.PodAllocation {
 		entry.data[podName] = sandboxName
 	}
+	entry.uids = make(map[string]types.UID)
+	maps.Copy(entry.uids, alloc.SandboxUIDs)
 
 	return nil
 }
@@ -183,24 +196,32 @@ func (store *inMemoryAllocationStore) ReleaseAllocation(ctx context.Context, ns 
 	for _, podName := range pods {
 		if sandboxName == "" || entry.data[podName] == sandboxName {
 			delete(entry.data, podName)
+			delete(entry.uids, podName)
 		}
 	}
 }
 
-func (store *inMemoryAllocationStore) UpdateAllocation(ctx context.Context, ns string, poolName string, sandboxName string, pods []string) {
+// UpdateAllocation replaces the reservations of this sandbox. Those of an earlier sandbox
+// of the same name stay until their Pods are recycled.
+func (store *inMemoryAllocationStore) UpdateAllocation(ctx context.Context, ns string, poolName string, sandboxName string, sandboxUID types.UID, pods []string) {
 	entry := store.getOrCreatePool(ns, poolName)
 
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
 
 	for podName, sbxName := range entry.data {
-		if sbxName == sandboxName {
+		if sbxName == sandboxName && sameSandbox(entry.uids[podName], sandboxUID) {
 			delete(entry.data, podName)
+			delete(entry.uids, podName)
 		}
 	}
 
 	for _, podName := range pods {
+		if _, taken := entry.data[podName]; taken {
+			continue // never take a Pod over from another sandbox
+		}
 		entry.data[podName] = sandboxName
+		entry.uids[podName] = sandboxUID
 	}
 }
 
@@ -221,8 +242,14 @@ func (store *inMemoryAllocationStore) ReleaseSandboxAllocation(ctx context.Conte
 	for podName, sbxName := range entry.data {
 		if sbxName == sandboxName {
 			delete(entry.data, podName)
+			delete(entry.uids, podName)
 		}
 	}
+}
+
+// sameSandbox compares the UIDs of two sandboxes with the same name. An unknown UID matches.
+func sameSandbox(a, b types.UID) bool {
+	return a == "" || b == "" || a == b
 }
 
 // getOrCreatePool returns the pool entry for the given pool name, creating it if necessary.
@@ -246,6 +273,7 @@ func (store *inMemoryAllocationStore) getOrCreatePool(ns string, poolName string
 
 	entry = &poolEntry{
 		data: make(map[string]string),
+		uids: make(map[string]types.UID),
 	}
 	store.pools[store.poolKey(ns, poolName)] = entry
 	return entry
@@ -272,6 +300,10 @@ func newAnnoAllocationSyncer(c client.Client, apiReader client.Reader) allocatio
 	return &annoAllocationSyncer{client: c, apiReader: apiReader}
 }
 
+// errNotWritten marks an allocation that the API server did not take. Without it, a failed write
+// can still have been committed.
+var errNotWritten = errors.New("allocation was not written")
+
 func (syncer *annoAllocationSyncer) SetAllocation(ctx context.Context, sandbox *sandboxv1alpha1.BatchSandbox, allocation *sandboxAllocation) error {
 	allocation.PoolRef = sandbox.Spec.PoolRef
 	allocation.Generation = sandbox.Generation
@@ -283,21 +315,56 @@ func (syncer *annoAllocationSyncer) SetAllocation(ctx context.Context, sandbox *
 	if anno == nil {
 		anno = make(map[string]string)
 	}
+	read := anno[annoAllocStatusKey]
 	anno[annoAllocStatusKey] = string(js)
 	sandbox.SetAnnotations(anno)
 
-	needAddFinalizer := !controllerutil.ContainsFinalizer(sandbox, finalizerPoolAllocation)
-	if needAddFinalizer {
-		sandbox.SetFinalizers(append(sandbox.GetFinalizers(), finalizerPoolAllocation))
-	}
+	persistStart := time.Now()
+	patchErr := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+		err := syncer.patchAllocation(ctx, sandbox, string(js))
+		if !apierrors.IsConflict(err) || syncer.apiReader == nil {
+			return err
+		}
+		// Somebody else changed the sandbox since it was read. Write again with its current
+		// finalizers, unless what this allocation was computed from has changed.
+		live := &sandboxv1alpha1.BatchSandbox{}
+		if getErr := syncer.apiReader.Get(ctx, client.ObjectKeyFromObject(sandbox), live); getErr != nil {
+			return fmt.Errorf("%w: %w", errNotWritten, getErr)
+		}
+		if sandbox.UID != live.UID {
+			return fmt.Errorf("%w: sandbox %s was replaced by another of the same name", errNotWritten, client.ObjectKeyFromObject(sandbox))
+		}
+		status := live.Annotations[annoAllocStatusKey] // an empty one was lost, and is what this write repairs
+		if (status != read && status != "") || live.Annotations[annoAllocReleasedKey] != anno[annoAllocReleasedKey] {
+			return fmt.Errorf("%w: that of sandbox %s changed since it was read", errNotWritten, client.ObjectKeyFromObject(sandbox))
+		}
+		if live.Spec.PoolRef != sandbox.Spec.PoolRef || !ptr.Equal(live.Spec.Replicas, sandbox.Spec.Replicas) ||
+			live.DeletionTimestamp.IsZero() != sandbox.DeletionTimestamp.IsZero() {
+			return fmt.Errorf("%w: sandbox %s needs other Pods since it was read", errNotWritten, client.ObjectKeyFromObject(sandbox))
+		}
+		sandbox.SetFinalizers(live.GetFinalizers())
+		sandbox.SetResourceVersion(live.GetResourceVersion())
+		return err
+	})
+	recordAllocatorPersistAllocStateDuration(ctx, sandbox, time.Since(persistStart), patchErr)
+	return patchErr
+}
 
+func (syncer *annoAllocationSyncer) patchAllocation(ctx context.Context, sandbox *sandboxv1alpha1.BatchSandbox, allocation string) error {
 	meta := map[string]any{
 		"annotations": map[string]string{
-			annoAllocStatusKey: string(js),
+			annoAllocStatusKey: allocation,
 		},
 	}
-	if needAddFinalizer {
-		meta["finalizers"] = sandbox.GetFinalizers()
+	if sandbox.UID != "" {
+		// The API server rejects the patch if the name belongs to another sandbox by now.
+		meta["uid"] = sandbox.UID
+	}
+	if sandbox.ResourceVersion != "" {
+		meta["resourceVersion"] = sandbox.ResourceVersion
+	}
+	if !controllerutil.ContainsFinalizer(sandbox, finalizerPoolAllocation) {
+		meta["finalizers"] = append(slices.Clone(sandbox.GetFinalizers()), finalizerPoolAllocation)
 	}
 	patchData, err := json.Marshal(map[string]any{"metadata": meta})
 	if err != nil {
@@ -306,10 +373,11 @@ func (syncer *annoAllocationSyncer) SetAllocation(ctx context.Context, sandbox *
 	obj := &sandboxv1alpha1.BatchSandbox{}
 	obj.Name = sandbox.Name
 	obj.Namespace = sandbox.Namespace
-	persistStart := time.Now()
-	patchErr := syncer.client.Patch(ctx, obj, client.RawPatch(types.MergePatchType, patchData))
-	recordAllocatorPersistAllocStateDuration(ctx, sandbox, time.Since(persistStart), patchErr)
-	return patchErr
+	if err := syncer.client.Patch(ctx, obj, client.RawPatch(types.MergePatchType, patchData)); err != nil {
+		return err
+	}
+	controllerutil.AddFinalizer(sandbox, finalizerPoolAllocation)
+	return nil
 }
 
 func (syncer *annoAllocationSyncer) GetAllocation(ctx context.Context, sandbox *sandboxv1alpha1.BatchSandbox) (*sandboxAllocation, error) {
@@ -417,6 +485,8 @@ type allocSpec struct {
 type Allocator interface {
 	Schedule(ctx context.Context, spec *allocSpec) (*algorithm.AllocAction, error)
 	GetPoolAllocation(ctx context.Context, pool *sandboxv1alpha1.Pool) (map[string]string, error)
+	// GetReservedUIDs returns, per Pod, the UID of the sandbox it is reserved for, where known.
+	GetReservedUIDs(ctx context.Context, pool *sandboxv1alpha1.Pool) (map[string]types.UID, error)
 	ClearPoolAllocation(ctx context.Context, ns string, poolName string) error
 	// ReleasePodsAllocation releases the in-memory allocation for the given pods directly,
 	// without persisting to an annotation. Used for orphan pods whose sandbox no longer exists.
@@ -431,6 +501,7 @@ type defaultAllocator struct {
 	store       allocationStore
 	syncer      allocationSyncer
 	client      client.Client
+	apiReader   client.Reader
 	algorithm   algorithm.Algorithm
 	recoverOnce sync.Once
 }
@@ -441,6 +512,7 @@ func NewDefaultAllocator(c client.Client, apiReader client.Reader) Allocator {
 		store:     newInMemoryAllocationStore(),
 		syncer:    newAnnoAllocationSyncer(c, apiReader),
 		client:    c,
+		apiReader: apiReader,
 		algorithm: &algorithm.PackedSchedule{},
 	}
 }
@@ -454,10 +526,14 @@ func (allocator *defaultAllocator) Schedule(ctx context.Context, spec *allocSpec
 
 	// Fetch pool allocation once and reuse it for both stale-sandbox cleanup and available-pod filtering.
 	// This avoids a double store read on every reconcile.
-	podAllocation, err := allocator.GetPoolAllocation(ctx, spec.Pool)
+	allocation, err := allocator.store.GetAllocation(ctx, spec.Pool)
 	if err != nil {
 		return nil, err
 	}
+	if allocation == nil {
+		allocation = &poolAllocation{}
+	}
+	podAllocation := allocation.PodAllocation
 
 	// GC + per-sandbox allocation requests: build SandboxRequests for all existing sandboxes and
 	// append orphan entries for pods whose sandbox no longer exists (e.g. force-deleted).
@@ -476,10 +552,111 @@ func (allocator *defaultAllocator) Schedule(ctx context.Context, spec *allocSpec
 		return nil, err
 	}
 
+	lost, err := allocator.refreshStaleSandboxes(ctx, spec.Sandboxes, allRequest, allocation)
+	if err != nil {
+		return nil, err
+	}
+
 	// Run the allocation algorithm.
 	action := allocator.algorithm.Schedule(availablePods, allRequest)
 
+	for sandboxName, pods := range lost {
+		action.ToAllocate[sandboxName] = append(pods, action.ToAllocate[sandboxName]...)
+	}
+
 	return action, nil
+}
+
+// refreshStaleSandboxes reads a sandbox from the API server when the store holds Pods under
+// its name that the listed object does not account for, and updates the object and its
+// request. The list can predate the last alloc-status write, or the name can have passed to
+// another sandbox. Scheduling from it would bind the sandbox to a second Pod and free the
+// first one, whose task then fails.
+//
+// Pods of an earlier sandbox of the same name are queued for release. Pods that even the live
+// alloc-status lacks are returned per sandbox, to be written again.
+func (allocator *defaultAllocator) refreshStaleSandboxes(ctx context.Context, sandboxes []*sandboxv1alpha1.BatchSandbox, requests []*algorithm.SandboxRequest, allocation *poolAllocation) (map[string][]string, error) {
+	log := logf.FromContext(ctx)
+	reserved := make(map[string][]string, len(allocation.PodAllocation))
+	for podName, sandboxName := range allocation.PodAllocation {
+		reserved[sandboxName] = append(reserved[sandboxName], podName)
+	}
+	requestByName := make(map[string]*algorithm.SandboxRequest, len(requests))
+	for _, request := range requests {
+		requestByName[request.SandboxName] = request
+	}
+	// unaccounted splits the Pods the store holds under the sandbox's name into those the
+	// sandbox should list but does not, and those of another sandbox.
+	unaccounted := func(sandbox *sandboxv1alpha1.BatchSandbox, request *algorithm.SandboxRequest) (missing, others []string) {
+		for _, podName := range reserved[sandbox.Name] {
+			if !sameSandbox(allocation.SandboxUIDs[podName], sandbox.UID) {
+				others = append(others, podName)
+			} else if !slices.Contains(request.CurAllocation, podName) {
+				missing = append(missing, podName)
+			}
+		}
+		slices.Sort(missing)
+		slices.Sort(others)
+		return missing, others
+	}
+
+	lost := make(map[string][]string)
+	for _, sandbox := range sandboxes {
+		request := requestByName[sandbox.Name]
+		if request == nil {
+			continue
+		}
+		// A listed Pod that is not reserved has been handed back since. It only matters when
+		// more Pods are needed, as the whole allocation is then written.
+		handedBack := request.PodSupplement > 0 && slices.ContainsFunc(request.CurAllocation, func(podName string) bool {
+			return !slices.Contains(request.CurReleased, podName) && allocation.PodAllocation[podName] != sandbox.Name
+		})
+		if missing, others := unaccounted(sandbox, request); len(missing) == 0 && len(others) == 0 && !handedBack {
+			continue
+		}
+		live := &sandboxv1alpha1.BatchSandbox{}
+		err := allocator.apiReader.Get(ctx, client.ObjectKeyFromObject(sandbox), live)
+		if client.IgnoreNotFound(err) != nil {
+			return nil, fmt.Errorf("read sandbox %s again: %w", client.ObjectKeyFromObject(sandbox), err)
+		}
+		if err != nil || live.Spec.PoolRef != sandbox.Spec.PoolRef || live.Spec.Template != nil {
+			// It is gone or has left the Pool. The event for that is on its way.
+			request.PodSupplement = 0
+			continue
+		}
+		log.Info("Listed sandbox is stale, using the live one", "sandbox", sandbox.Name, "listedVersion", sandbox.ResourceVersion, "liveVersion", live.ResourceVersion)
+		live.DeepCopyInto(sandbox)
+		updated, err := allocator.getSandboxRequest(ctx, sandbox, allocation.PodAllocation)
+		if err != nil {
+			return nil, err
+		}
+		*request = *updated
+
+		missing, others := unaccounted(sandbox, request)
+		if len(others) > 0 {
+			log.Info("GC: queuing pods of an earlier sandbox of the same name for release", "sandbox", sandbox.Name, "pods", others)
+			request.ToRelease = append(request.ToRelease, others...)
+		}
+		if len(missing) > 0 && sandbox.DeletionTimestamp.IsZero() {
+			log.Info("Sandbox lost its alloc-status, restoring it", "sandbox", sandbox.Name, "pods", missing)
+			// Add them to the object too, so that a failed write rolls back to a state with them.
+			raw, err := json.Marshal(sandboxAllocation{
+				Pods:       append(slices.Clone(request.CurAllocation), missing...),
+				PoolRef:    sandbox.Spec.PoolRef,
+				Generation: sandbox.Generation,
+			})
+			if err != nil {
+				return nil, err
+			}
+			if sandbox.Annotations == nil {
+				sandbox.Annotations = make(map[string]string)
+			}
+			sandbox.Annotations[annoAllocStatusKey] = string(raw)
+			request.PodSupplement = max(request.PodSupplement-int32(len(missing)), 0)
+			lost[sandbox.Name] = missing
+		}
+	}
+	return lost, nil
 }
 
 // getAllRequest builds per-sandbox allocation requests for all existing sandboxes and appends
@@ -611,6 +788,15 @@ func (allocator *defaultAllocator) GetPoolAllocation(ctx context.Context, pool *
 	return alloc.PodAllocation, nil
 }
 
+// GetReservedUIDs does not recover the store: Schedule did, and an unknown UID is no error.
+func (allocator *defaultAllocator) GetReservedUIDs(ctx context.Context, pool *sandboxv1alpha1.Pool) (map[string]types.UID, error) {
+	alloc, err := allocator.store.GetAllocation(ctx, pool)
+	if err != nil || alloc == nil {
+		return nil, err
+	}
+	return alloc.SandboxUIDs, nil
+}
+
 func (allocator *defaultAllocator) ClearPoolAllocation(ctx context.Context, ns string, poolName string) error {
 	return allocator.store.ClearAllocation(ctx, ns, poolName)
 }
@@ -632,18 +818,62 @@ func (allocator *defaultAllocator) SyncSandboxAllocation(ctx context.Context, sa
 		return fmt.Errorf("failed to get current sandbox allocation: %w", err)
 	}
 
+	// alloc-status also lists Pods that were handed back, which can belong to another sandbox
+	// by now. Only the others are reservations.
+	reserve, err := activePods(sandbox, pods)
+	if err != nil {
+		return err
+	}
+	previous, err := activePods(sandbox, oldState.Pods)
+	if err != nil {
+		return err
+	}
+
 	// Phase 1: update in-memory store optimistically.
-	allocator.store.UpdateAllocation(ctx, sandbox.Namespace, poolRef, sandbox.Name, pods)
+	allocator.store.UpdateAllocation(ctx, sandbox.Namespace, poolRef, sandbox.Name, sandbox.UID, reserve)
 
 	// Phase 2: persist to sandbox annotation.
 	allocation := &sandboxAllocation{Pods: pods}
+	before := sandbox.DeepCopy()
 	if err := allocator.syncer.SetAllocation(ctx, sandbox, allocation); err != nil {
-		// Rollback in-memory store to the previous state.
-		log.Error(err, "Rollback sandbox allocation", "sandbox", sandbox.Name, "pods", oldState.Pods)
-		allocator.store.UpdateAllocation(ctx, sandbox.Namespace, poolRef, sandbox.Name, oldState.Pods)
+		// The caller can retry with this object, so it must not keep what was not written.
+		before.DeepCopyInto(sandbox)
+		// Rollback in-memory store to the previous state and what is live: a write can be
+		// committed although it returned an error.
+		if allocator.apiReader != nil {
+			live := &sandboxv1alpha1.BatchSandbox{}
+			getErr := allocator.apiReader.Get(ctx, client.ObjectKeyFromObject(sandbox), live)
+			if getErr == nil && live.UID == sandbox.UID {
+				allocation, parseErr := parseSandboxAllocation(live)
+				if parseErr == nil {
+					previous, parseErr = activePods(live, sets.List(sets.New(oldState.Pods...).Insert(allocation.Pods...)))
+				}
+				if parseErr != nil {
+					return errors.Join(err, parseErr)
+				}
+				live.DeepCopyInto(sandbox)
+			} else if !errors.Is(err, errNotWritten) && !apierrors.IsConflict(err) && !apierrors.IsInvalid(err) && !apierrors.IsNotFound(err) {
+				// It may be written, so the Pods stay reserved. The next reconcile compares them
+				// with the live sandbox, or recycles them if theirs is gone.
+				return err
+			}
+		}
+		log.Error(err, "Rollback sandbox allocation", "sandbox", sandbox.Name, "pods", previous)
+		allocator.store.UpdateAllocation(ctx, sandbox.Namespace, poolRef, sandbox.Name, sandbox.UID, previous)
 		return err
 	}
 	return nil
+}
+
+// activePods leaves out the Pods that the sandbox has handed back.
+func activePods(sandbox *sandboxv1alpha1.BatchSandbox, pods []string) ([]string, error) {
+	released := allocationReleased{}
+	if raw := sandbox.Annotations[annoAllocReleasedKey]; raw != "" {
+		if err := json.Unmarshal([]byte(raw), &released); err != nil {
+			return nil, fmt.Errorf("failed to read released pods of sandbox: %w", err)
+		}
+	}
+	return slices.DeleteFunc(slices.Clone(pods), func(podName string) bool { return slices.Contains(released.Pods, podName) }), nil
 }
 
 // SyncSandboxReleased persists the released state to the sandbox annotation and then releases from the in-memory store.

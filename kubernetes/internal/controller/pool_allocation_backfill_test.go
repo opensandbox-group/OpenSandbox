@@ -363,6 +363,10 @@ func (a *backfillReconcileAllocator) GetPoolAllocation(context.Context, *sandbox
 	return a.latestAllocation, nil
 }
 
+func (a *backfillReconcileAllocator) GetReservedUIDs(context.Context, *sandboxv1alpha1.Pool) (map[string]types.UID, error) {
+	return nil, nil
+}
+
 func (a *backfillReconcileAllocator) ClearPoolAllocation(context.Context, string, string) error {
 	return nil
 }

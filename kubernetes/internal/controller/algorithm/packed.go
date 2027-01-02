@@ -14,6 +14,8 @@
 
 package algorithm
 
+import "slices"
+
 // PackedSchedule allocates pods to each sandbox in order, fully satisfying one before moving to the next.
 // This is the default algorithm and provides the simplest packing strategy.
 type PackedSchedule struct{}
@@ -34,16 +36,28 @@ func (p *PackedSchedule) Schedule(availablePods []string, allRequest []*SandboxR
 		if need <= 0 {
 			continue
 		}
-		if int32(len(availablePods)) >= need {
-			action.ToAllocate[req.SandboxName] = availablePods[:need]
-			availablePods = availablePods[need:]
-		} else if len(availablePods) > 0 {
-			action.ToAllocate[req.SandboxName] = availablePods
-			action.PodSupplement += need - int32(len(availablePods))
-			availablePods = nil
-		} else {
-			action.PodSupplement += need
+		n := min(int(need), len(availablePods))
+		chosen, rest := availablePods[:n:n], availablePods[n:]
+		if len(req.CurReleased) > 0 {
+			// The sandbox ignores a Pod it has handed back, so leave that one to the others.
+			var skipped []string
+			seen := 0
+			chosen = nil
+			for ; seen < len(availablePods) && int32(len(chosen)) < need; seen++ {
+				if pod := availablePods[seen]; slices.Contains(req.CurReleased, pod) {
+					skipped = append(skipped, pod)
+				} else {
+					chosen = append(chosen, pod)
+				}
+			}
+			rest = availablePods[seen-len(skipped):]
+			copy(rest, skipped)
 		}
+		availablePods = rest
+		if len(chosen) > 0 {
+			action.ToAllocate[req.SandboxName] = chosen
+		}
+		action.PodSupplement += need - int32(len(chosen))
 	}
 
 	return action

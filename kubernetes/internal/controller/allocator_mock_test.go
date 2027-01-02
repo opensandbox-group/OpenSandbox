@@ -11,6 +11,7 @@ import (
 	v1alpha1 "github.com/alibaba/OpenSandbox/sandbox-k8s/apis/sandbox/v1alpha1"
 	algorithm "github.com/alibaba/OpenSandbox/sandbox-k8s/internal/controller/algorithm"
 	gomock "github.com/golang/mock/gomock"
+	types "k8s.io/apimachinery/pkg/types"
 	client "sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -119,15 +120,15 @@ func (mr *MockallocationStoreMockRecorder) SetAllocation(ctx, pool, allocation i
 }
 
 // UpdateAllocation mocks base method.
-func (m *MockallocationStore) UpdateAllocation(ctx context.Context, ns, poolName, sandboxName string, pods []string) {
+func (m *MockallocationStore) UpdateAllocation(ctx context.Context, ns, poolName, sandboxName string, sandboxUID types.UID, pods []string) {
 	m.ctrl.T.Helper()
-	m.ctrl.Call(m, "UpdateAllocation", ctx, ns, poolName, sandboxName, pods)
+	m.ctrl.Call(m, "UpdateAllocation", ctx, ns, poolName, sandboxName, sandboxUID, pods)
 }
 
 // UpdateAllocation indicates an expected call of UpdateAllocation.
-func (mr *MockallocationStoreMockRecorder) UpdateAllocation(ctx, ns, poolName, sandboxName, pods interface{}) *gomock.Call {
+func (mr *MockallocationStoreMockRecorder) UpdateAllocation(ctx, ns, poolName, sandboxName, sandboxUID, pods interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateAllocation", reflect.TypeOf((*MockallocationStore)(nil).UpdateAllocation), ctx, ns, poolName, sandboxName, pods)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateAllocation", reflect.TypeOf((*MockallocationStore)(nil).UpdateAllocation), ctx, ns, poolName, sandboxName, sandboxUID, pods)
 }
 
 // MockallocationSyncer is a mock of allocationSyncer interface.
@@ -276,6 +277,21 @@ func (m *MockAllocator) GetPoolAllocation(ctx context.Context, pool *v1alpha1.Po
 func (mr *MockAllocatorMockRecorder) GetPoolAllocation(ctx, pool interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetPoolAllocation", reflect.TypeOf((*MockAllocator)(nil).GetPoolAllocation), ctx, pool)
+}
+
+// GetReservedUIDs mocks base method.
+func (m *MockAllocator) GetReservedUIDs(ctx context.Context, pool *v1alpha1.Pool) (map[string]types.UID, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetReservedUIDs", ctx, pool)
+	ret0, _ := ret[0].(map[string]types.UID)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// GetReservedUIDs indicates an expected call of GetReservedUIDs.
+func (mr *MockAllocatorMockRecorder) GetReservedUIDs(ctx, pool interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetReservedUIDs", reflect.TypeOf((*MockAllocator)(nil).GetReservedUIDs), ctx, pool)
 }
 
 // GetSandboxAllocation mocks base method.

@@ -425,3 +425,41 @@ func TestPoolRestartRecycleOrphanTaskKeepsStoredIdentityWithSameNameReplacement(
 	require.NoError(t, json.Unmarshal([]byte(pod.Annotations["sandbox.opensandbox.io/restart-record"]), &record))
 	require.Equal(t, "first-uid", record.ID, "the orphan's recorded identity must be preserved")
 }
+
+// The reverse case: the store knows that another sandbox used the Pod after the one that the
+// restart record is from, so that restart does not count as the recycling of this use.
+func TestPoolRestartRecycleOrphanDoesNotReuseAnEarlierRecord(t *testing.T) {
+	ctx := context.Background()
+	pool := recycleGuardTestPool(sandboxv1alpha1.RecycleTypeRestart)
+	pod := recycleGuardTestPod(t, pool, "worker")
+	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+		Name:        "app",
+		ContainerID: "containerd://two",
+		State:       corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+	}}
+	pod.Annotations = map[string]string{
+		"sandbox.opensandbox.io/restart-record": `{"id":"first-uid","startTime":"2026-01-01T00:00:00Z","containers":{"app":"containerd://one"},"lastRetryTime":"2026-01-01T00:00:01Z","retryCount":1}`,
+	}
+	exec := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "stub", http.StatusNotImplemented)
+	}))
+	t.Cleanup(exec.Close)
+
+	now := metav1.Now()
+	replacement := terminatingPoolSandbox("work", pool.Name, &now)
+	replacement.UID = "second-uid"
+	setSandboxAllocation(replacement, sandboxAllocation{PoolRef: pool.Name, Pods: []string{"other-pod"}})
+	r := newRecycleGuardTestReconciler(pool, replacement, pod)
+	r.RestConfig = &rest.Config{Host: exec.URL}
+
+	// "first-uid" left the record. Since then "deleted-uid" used the Pod, and is gone as well.
+	deleted := terminatingPoolSandbox("work", pool.Name, nil)
+	deleted.UID = "deleted-uid"
+	r.Allocator.(*defaultAllocator).store.UpdateAllocation(ctx, pool.Namespace, pool.Name, deleted.Name, deleted.UID, []string{pod.Name})
+
+	outcome, err := r.doRecycle(ctx, pool, []*corev1.Pod{pod}, map[string][]string{replacement.Name: {pod.Name}}, nil)
+	require.NoError(t, err)
+	require.Empty(t, outcome.succeeded, "the restart for an earlier sandbox does not count for this one")
+	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(pod), pod))
+	require.Contains(t, pod.Annotations["sandbox.opensandbox.io/restart-record"], "deleted-uid")
+}
