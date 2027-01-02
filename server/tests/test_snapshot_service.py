@@ -13,6 +13,7 @@
 # limitations under the License.
 
 from concurrent.futures import Future
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 import sqlite3
@@ -24,8 +25,10 @@ from unittest.mock import Mock
 import pytest
 from docker.errors import APIError
 from fastapi import HTTPException
+from fastapi.testclient import TestClient
 from requests.exceptions import ReadTimeout
 
+from opensandbox_server.api import lifecycle
 from opensandbox_server.api.schema import CreateSnapshotRequest, ListSnapshotsRequest, SnapshotFilter
 from opensandbox_server.repositories.snapshots.sqlite import SQLiteSnapshotRepository
 from opensandbox_server.services.docker.snapshot_runtime import DockerSnapshotRuntime
@@ -37,7 +40,11 @@ from opensandbox_server.services.snapshot_models import (
     SnapshotStatusRecord,
 )
 from opensandbox_server.services import snapshot_service as snapshot_service_module
-from opensandbox_server.services.snapshot_repository import SnapshotListQuery, SnapshotListResult
+from opensandbox_server.services.snapshot_repository import (
+    SnapshotCreateOutcomeUnknown,
+    SnapshotListQuery,
+    SnapshotListResult,
+)
 from opensandbox_server.services.snapshot_runtime import (
     SNAPSHOT_CREATE_CONFLICT_REASON,
     SNAPSHOT_PUBLISHING_REASON,
@@ -164,6 +171,7 @@ class StubSnapshotRuntime:
         *,
         namespace: str | None = None,
         source_sandbox_id: str | None = None,
+        restore_config: SnapshotRestoreConfig | None = None,
     ) -> None:
         self.delete_calls.append((snapshot_id, image))
 
@@ -804,6 +812,114 @@ def test_synchronous_create_conflict_returns_409_without_persisting(tmp_path) ->
     assert "already has snapshot" in exc_info.value.detail["message"]
     assert service.list_snapshots(ListSnapshotsRequest()).pagination.total_items == 0
     assert runtime.delete_calls == []
+    assert executor.submitted == []
+
+
+@pytest.mark.parametrize("state", [SnapshotState.READY, SnapshotState.FAILED, SnapshotState.DELETING])
+def test_synchronous_create_recovers_committed_snapshot_after_lost_reply(
+    tmp_path: Path, state: SnapshotState
+) -> None:
+    repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
+    runtime = SynchronousStubSnapshotRuntime()
+    service = PersistedSnapshotService(
+        repo,
+        StubSandboxService(),
+        snapshot_runtime=runtime,
+        snapshot_executor=CapturingExecutor(),
+        recover_unfinished_snapshots=False,
+    )
+    create = repo.create
+
+    def lose_reply(record: SnapshotRecord):
+        create(record)
+        # Another worker may already have advanced the snapshot before the read-back.
+        advanced = repo.get(record.id)
+        assert advanced is not None
+        advanced.status.state = state
+        if state == SnapshotState.READY:
+            advanced.restore_config.image = "registry/sandbox:ready"
+        repo.update(advanced)
+        raise SnapshotCreateOutcomeUnknown("reply lost")
+
+    repo.create = lose_reply
+    created = service.create_snapshot("sbx-001", CreateSnapshotRequest())
+
+    assert created.status.state == state.value
+    assert runtime.calls == [(created.id, "sbx-001")]
+    assert runtime.delete_calls == []
+
+
+@pytest.mark.parametrize(
+    "readback",
+    ["missing", "unavailable", "source_sandbox_id", "namespace", "created_at"],
+)
+def test_synchronous_create_preserves_runtime_on_uncertain_commit(
+    tmp_path: Path,
+    readback: str,
+    client: TestClient,
+    auth_headers: dict,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
+    runtime = SynchronousStubSnapshotRuntime()
+    runtime.create_result = SnapshotRuntimeStatus(
+        state=SnapshotState.READY, image="registry/sandbox:ready"
+    )
+    retire = Mock()
+    monkeypatch.setattr(runtime, "retire_snapshot_cr", retire, raising=False)
+    service = PersistedSnapshotService(
+        repo,
+        StubSandboxService(),
+        snapshot_runtime=runtime,
+        snapshot_executor=CapturingExecutor(),
+        recover_unfinished_snapshots=False,
+    )
+    monkeypatch.setattr(lifecycle, "snapshot_service", service)
+    create = repo.create
+
+    def lose_reply(record: SnapshotRecord):
+        if readback == "source_sandbox_id":
+            create(replace(record, source_sandbox_id="another-sandbox"))
+        elif readback == "namespace":
+            create(replace(record, namespace="another-tenant"))
+        elif readback == "created_at":
+            create(replace(record, created_at=datetime(2000, 1, 1, tzinfo=timezone.utc)))
+        raise SnapshotCreateOutcomeUnknown("reply lost")
+
+    monkeypatch.setattr(repo, "create", lose_reply)
+    if readback == "unavailable":
+        monkeypatch.setattr(repo, "get", Mock(side_effect=RuntimeError("cannot read")))
+
+    response = client.post("/v1/sandboxes/sbx-001/snapshots", headers=auth_headers)
+
+    assert response.status_code == 500
+    assert len(runtime.calls) == 1
+    error = response.json()
+    assert error["code"] == "SNAPSHOT::CREATE_OUTCOME_UNKNOWN"
+    assert runtime.calls[0][0] in error["message"]
+    assert "reply lost" not in error["message"]
+    assert "cannot read" not in error["message"]
+    assert runtime.delete_calls == []
+    retire.assert_not_called()
+
+
+def test_async_create_reports_uncertain_commit_without_dispatching(
+    tmp_path: Path, client: TestClient, auth_headers: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
+    create = Mock(side_effect=SnapshotCreateOutcomeUnknown("reply lost"))
+    monkeypatch.setattr(repo, "create", create)
+    executor = CapturingExecutor()
+    service = PersistedSnapshotService(
+        repo, StubSandboxService(), snapshot_runtime=StubSnapshotRuntime(), snapshot_executor=executor
+    )
+    monkeypatch.setattr(lifecycle, "snapshot_service", service)
+
+    response = client.post("/v1/sandboxes/sbx-001/snapshots", headers=auth_headers)
+
+    assert response.status_code == 500
+    assert response.json()["code"] == "SNAPSHOT::CREATE_OUTCOME_UNKNOWN"
+    assert create.call_args.args[0].id in response.json()["message"]
     assert executor.submitted == []
 
 
