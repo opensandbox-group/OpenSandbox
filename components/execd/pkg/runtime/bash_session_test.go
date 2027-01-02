@@ -1109,6 +1109,119 @@ func TestBashSession_IncompleteEnvDumpKeepsEnv(t *testing.T) {
 	require.Equal(t, []string{"kept\n"}, stdout)
 }
 
+// A run that finishes after an overlapping run must not write back its stale
+// starting env and cwd over the changes the other run already persisted, even
+// when the session cwd is not in the canonical form the shell reports.
+func TestBashSession_OverlappingRunKeepsOtherRunChanges(t *testing.T) {
+	requireBash(t)
+
+	tests := []struct {
+		name       string
+		sessionCwd func(dir string) string
+	}{
+		{name: "absolute session cwd", sessionCwd: func(dir string) string { return dir }},
+		{name: "trailing slash session cwd", sessionCwd: func(dir string) string { return dir + "/" }},
+		{name: "empty session cwd", sessionCwd: func(string) string { return "" }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			baseDir := t.TempDir()
+			session := newBashSession(tt.sessionCwd(baseDir), nil)
+			require.NoError(t, session.start())
+			t.Cleanup(func() { _ = session.close() })
+
+			markers := t.TempDir()
+			ready := filepath.Join(markers, "a.ready")
+			release := filepath.Join(markers, "release")
+			subDir := filepath.Join(baseDir, "sub")
+
+			aDone := make(chan error, 1)
+			safego.Go(func() {
+				aDone <- session.run(context.Background(), &ExecuteCodeRequest{
+					Code:    fmt.Sprintf("touch %s\nwhile [ ! -f %s ]; do sleep 0.02; done\nexport A_DONE=yes", ready, release),
+					Timeout: 30 * time.Second,
+					Hooks:   ExecuteResultHook{},
+				})
+			})
+			require.Eventually(t, func() bool {
+				_, err := os.Stat(ready)
+				return err == nil
+			}, 5*time.Second, 10*time.Millisecond, "run A did not start")
+
+			require.NoError(t, session.run(context.Background(), &ExecuteCodeRequest{
+				Code:    fmt.Sprintf("mkdir %s\ncd %s\nexport LESSON_CITY=Beijing", subDir, subDir),
+				Timeout: 10 * time.Second,
+				Hooks:   ExecuteResultHook{},
+			}))
+
+			require.NoError(t, os.WriteFile(release, nil, 0o600))
+			select {
+			case err := <-aDone:
+				require.NoError(t, err)
+			case <-time.After(10 * time.Second):
+				require.Fail(t, "run A did not finish after release")
+			}
+
+			var stdout []string
+			require.NoError(t, session.run(context.Background(), &ExecuteCodeRequest{
+				Code:    `echo "city=${LESSON_CITY-unset},a=${A_DONE-unset},cwd=$PWD"`,
+				Timeout: 10 * time.Second,
+				Hooks: ExecuteResultHook{
+					OnExecuteStdout: func(text string) { stdout = append(stdout, text) },
+				},
+			}))
+			require.Equal(t, []string{"city=Beijing,a=yes,cwd=" + subDir + "\n"}, stdout)
+		})
+	}
+}
+
+func TestMergeRunEnv(t *testing.T) {
+	tests := []struct {
+		name    string
+		current map[string]string
+		before  map[string]string
+		after   map[string]string
+		want    map[string]string
+	}{
+		{
+			name:    "sequential run replaces env",
+			current: map[string]string{"KEEP": "1", "MOD": "old", "GONE": "x"},
+			before:  map[string]string{"KEEP": "1", "MOD": "old", "GONE": "x"},
+			after:   map[string]string{"KEEP": "1", "MOD": "new", "ADD": "y"},
+			want:    map[string]string{"KEEP": "1", "MOD": "new", "ADD": "y"},
+		},
+		{
+			name:    "unchanged run keeps other run changes",
+			current: map[string]string{"BASE": "1", "OTHER": "set"},
+			before:  map[string]string{"BASE": "1", "DROPPED": "x"},
+			after:   map[string]string{"BASE": "1", "DROPPED": "x"},
+			want:    map[string]string{"BASE": "1", "OTHER": "set"},
+		},
+		{
+			name:    "run changes merge with other run changes",
+			current: map[string]string{"BASE": "1", "OTHER": "set", "SHARED": "other"},
+			before:  map[string]string{"BASE": "1", "UNSET": "x", "SHARED": "start"},
+			after:   map[string]string{"BASE": "1", "ADD": "y", "SHARED": "mine"},
+			want:    map[string]string{"BASE": "1", "OTHER": "set", "ADD": "y", "SHARED": "mine"},
+		},
+		{
+			name:    "nil current",
+			current: nil,
+			before:  map[string]string{},
+			after:   map[string]string{"ADD": "y"},
+			want:    map[string]string{"ADD": "y"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			current := copyEnvMap(tt.current)
+			got := mergeRunEnv(tt.current, tt.before, tt.after)
+			require.Equal(t, tt.want, got)
+			require.Equal(t, current, copyEnvMap(tt.current), "current must not be mutated")
+		})
+	}
+}
+
 func TestBashSession_CloseWithNoActiveRun(t *testing.T) {
 	session := newBashSession("", nil)
 	require.NoError(t, session.start())
@@ -1417,6 +1530,7 @@ func TestBashSession_PreservesLineEndings(t *testing.T) {
 				require.NotContains(t, fragment, envDumpStartMarker)
 				require.NotContains(t, fragment, exitMarkerPrefix)
 				require.NotContains(t, fragment, pwdMarkerPrefix)
+				require.NotContains(t, fragment, startPwdMarkerPrefix)
 				require.NotContains(t, fragment, "declare -x")
 			}
 		})
