@@ -47,7 +47,8 @@ For E2E test failure diagnosis, see [docs/E2E-TROUBLESHOOTING.md](./docs/E2E-TRO
 The controller communicates allocation state through annotations on BatchSandbox objects. These are treated as internal but stability-sensitive:
 
 - `sandbox.opensandbox.io/alloc-status`: current pool allocation. Legacy pods-only JSON such as `{"pods":["pod-1","pod-2"]}` remains accepted and readable. Current controller writes add `poolRef` and `generation`: `{"pods":["pod-1","pod-2"],"poolRef":"pool-a","generation":42}`. `generation` traces the BatchSandbox generation for the write; it is not an evidence-freshness predicate.
-- `sandbox.opensandbox.io/alloc-release`: JSON `{"pods":["pod-3"]}` — pods released back to pool
+- `sandbox.opensandbox.io/alloc-release`: JSON `{"pods":["pod-3"]}` — pods the BatchSandboxReconciler asks to return to the pool
+- `sandbox.opensandbox.io/alloc-released`: JSON `{"pods":["pod-3"]}` — pods the PoolReconciler has finished returning to the pool
 - `sandbox.opensandbox.io/endpoints`: JSON endpoint list consumed by server-side endpoint resolution
 
 Pod recovery (stuck provisioning pods) deliberately keeps its timer and replacement budget in memory, keyed by pod creation timestamp and sandbox generation — it performs no apiserver writes of its own.
@@ -80,7 +81,7 @@ Focused unit test (standard `testing` functions):
 
 ```bash
 cd kubernetes
-go test ./internal/controller/ -run TestAllocatorSchedule -v
+go test ./internal/controller/ -run TestSchedule -v
 go test ./internal/controller/eviction/ -run TestDefaultEvictionHandler -v
 ```
 
@@ -131,7 +132,7 @@ Deploy via Helm:
 
 ```bash
 cd kubernetes
-make -C manifests helm-install
+make -C ../manifests helm-install
 ```
 
 Regenerate CRD manifests and DeepCopy:
@@ -157,7 +158,7 @@ Core reconciliation flows:
 2. **PoolReconciler**: Owns Pod objects and watches BatchSandbox objects. Handles pod allocation to sandboxes, pool scaling (buffer/pool min/max), rolling updates, eviction, and status.
 3. **SandboxSnapshot flow**: Internal CR and commit Job orchestration used by pause/resume to persist and restore root filesystems.
 
-Allocation flow: PoolReconciler.Schedule → Allocator.Schedule → allocate/deallocate → PersistPoolAllocation → SyncSandboxAllocation (writes annotation to BatchSandbox).
+Allocation flow: PoolReconciler.reconcilePool → computeSchedule (Allocator.Schedule) → applySchedule → doAllocate (SyncSandboxAllocation writes `alloc-status` to BatchSandbox) → doRelease (recycles pods, then SyncSandboxReleased writes `alloc-released`).
 
 The task-executor runs as a separate binary and in-pod HTTP server. The BatchSandboxReconciler drives task scheduling through the in-process TaskScheduler, which dispatches task execution requests to the task-executor running inside sandbox pods.
 
@@ -169,7 +170,7 @@ Always:
 - Run `make test` after controller or allocator changes.
 - Update CRD YAML, Helm values/templates, and Kustomize manifests together when controller flags or CRD behavior changes; touch `../docs/` only when existing user-facing docs become inaccurate or a genuinely new user/operator feature is added (per root `AGENTS.md`).
 - Add focused regression tests for bug fixes in controller or allocator logic.
-- Keep reconciler logic idempotent — controllers may reconcile the same object concurrently.
+- Keep reconciler logic idempotent — different controllers can write to the same object concurrently, and any reconcile can be retried.
 - Preserve annotation backward compatibility; add new fields rather than renaming existing ones.
 - Use envtest for unit tests; reserve Kind-based e2e for integration validation.
 

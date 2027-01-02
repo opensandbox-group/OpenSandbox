@@ -23,7 +23,7 @@ docker build -t task-executor-debug -f Dockerfile.debug .
 
 echo "Starting debug container with Auto-Sync and Hot-Reload..."
 echo "---------------------------------------------------------"
-echo "  App URL:      http://localhost:8080"
+echo "  App URL:      http://localhost:5758"
 echo "  Debugger:     localhost:2345"
 echo "  Source Code:  Mounted from $(pwd)"
 echo "---------------------------------------------------------"
@@ -37,12 +37,13 @@ docker volume create sandbox-k8s-gomod > /dev/null
 docker volume create sandbox-k8s-gocache > /dev/null
 
 # Keep the debugger binary outside the watched source tree to avoid rebuild loops.
+# Publish on loopback only: neither Delve nor the task-executor API authenticates callers.
+# SYS_ADMIN lets nsenter join the main container's namespaces; SYS_PTRACE is for Delve.
 
 docker run --rm -it \
-  --privileged \
-  -p 5758:5758 \
-  -p 2345:2345 \
-  --security-opt seccomp=unconfined \
+  -p 127.0.0.1:5758:5758 \
+  -p 127.0.0.1:2345:2345 \
+  --cap-add=SYS_ADMIN \
   --cap-add=SYS_PTRACE \
   -v "$(pwd):/workspace" \
   -v sandbox-k8s-gomod:/go/pkg/mod \

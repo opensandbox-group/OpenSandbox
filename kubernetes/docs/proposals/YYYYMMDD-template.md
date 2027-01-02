@@ -109,7 +109,7 @@ If there are no annotation/label changes, state "None".
 Describe the implementation approach:
 
 - Which reconciler(s) are affected and how (`BatchSandboxReconciler`, `PoolReconciler`)
-- Changes to the allocation flow (`Schedule` → `Allocator` → `PersistPoolAllocation` → `SyncSandboxAllocation`)
+- Changes to the allocation flow (`Allocator.Schedule` → `SyncSandboxAllocation` → `SyncSandboxReleased`)
 - Changes to the task scheduling or task-executor components
 - Changes to strategies, eviction handlers, or the scheduler
 - Any new files or packages being introduced
@@ -120,7 +120,7 @@ Keep reconciler logic idempotent — delegate to helpers, strategies, or allocat
 
 - What are the risks of this proposal and how do we mitigate them?
 - Consider backward compatibility (existing BatchSandbox / Pool objects must continue to work).
-- Consider concurrent reconciliation — controllers may reconcile the same object concurrently.
+- Consider concurrent reconciliation — different controllers can write to the same object concurrently.
 
 ## Alternatives
 
@@ -137,7 +137,7 @@ List other approaches that were considered and why they were not chosen.
 Describe the testing approach:
 
 - **Unit tests (envtest):** Which controller or allocator scenarios need coverage?
-- **Focused unit tests:** Any specific test functions that should be added (e.g., `TestAllocatorSchedule`, `TestDefaultEvictionHandler`)?
+- **Focused unit tests:** Any specific test functions that should be added (e.g., `TestSchedule`, `TestDefaultEvictionHandler`)?
 - **E2E tests:** Does this change require new Kind-based e2e tests?
 
 Bug fixes must include focused regression tests.

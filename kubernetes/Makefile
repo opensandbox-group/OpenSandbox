@@ -256,8 +256,8 @@ docker-push-task-executor: ## Push docker image with task-executor.
 
 .PHONY: docker-run-task-executor
 docker-run-task-executor: docker-build-task-executor ## Run task-executor docker image.
-	@echo "Running task-executor image: $(TASK_EXECUTOR_IMG) on port 8080"
-	@$(CONTAINER_TOOL) run --rm -d -p 8080:8080 --name task-executor-local $(TASK_EXECUTOR_IMG)
+	@echo "Running task-executor image: $(TASK_EXECUTOR_IMG) on http://localhost:5758"
+	@$(CONTAINER_TOOL) run --rm -d -p 127.0.0.1:5758:5758 --name task-executor-local $(TASK_EXECUTOR_IMG)
 
 .PHONY: docker-stop-task-executor
 docker-stop-task-executor: ## Stop task-executor docker container.
