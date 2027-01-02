@@ -136,11 +136,16 @@ func (dir *requestedDir) create(mayHaveChildren bool) error {
 		mode = 0o700
 	}
 	if err := os.Mkdir(dir.path, mode); err != nil {
-		if info, statErr := os.Stat(dir.path); statErr == nil && info.IsDir() {
-			// A concurrent creator owns the permissions, even if our initial stat missed it.
-			return nil
+		if info, statErr := os.Stat(dir.path); statErr == nil {
+			if info.IsDir() {
+				// A concurrent creator owns the permissions, even if our initial stat missed it.
+				return nil
+			}
+			if errors.Is(err, os.ErrExist) {
+				return fmt.Errorf("%w: %w", errNotDirectory, err)
+			}
 		}
-		return err
+		return directoryCreateError(err)
 	}
 	dir.created = true
 	// Linux can inherit setgid even for a 0700 directory. An explicit mode
