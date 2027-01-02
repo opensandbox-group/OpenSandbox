@@ -373,3 +373,59 @@ func TestNegatedGroupsBoundedWork(t *testing.T) {
 		t.Fatalf("match(%#q, %#q) took %d matcher calls, want <= 20000", pattern, name, state.calls)
 	}
 }
+
+func TestPathMatchCharacterClassDelimiters(t *testing.T) {
+	cases := []struct {
+		pattern string
+		name    string
+		want    bool
+	}{
+		{"{a,[}]}", "}", true},
+		{"{a,[}]}", "a", true},
+		{"{a,[}]}", "b", false},
+		{"{a,[}]}*", "", false},
+		{"{a,{b[}]c}}", "b}c", true},
+		{"!(a[)])", "b", true},
+		{"!(a[)])", "a)", false},
+		{"{a,b[c,d]e}", "bce", true},
+		{"{a,b[c,d]e}", "b,e", true},
+		{"{a,b[c,d]e}", "be", false},
+		{"{a,b[c,d]e}", "a", true},
+		{"[!a}]", "a", false},
+		{"[^a{]", "a", false},
+		{"[!a[]", "a", false},
+	}
+	for _, tc := range cases {
+		if !ValidPattern(tc.pattern) {
+			t.Errorf("ValidPattern(%q) = false, want true", tc.pattern)
+		}
+		got, err := PathMatch(tc.pattern, tc.name)
+		if err != nil || got != tc.want {
+			t.Errorf("PathMatch(%q, %q) = %v, %v; want %v, nil", tc.pattern, tc.name, got, err, tc.want)
+		}
+	}
+}
+
+func TestMatchWithBackslashSeparatorInCharacterClass(t *testing.T) {
+	cases := []struct {
+		pattern string
+		name    string
+		want    bool
+	}{
+		{`[\]`, `\`, true},
+		{`[\]]`, `]`, false},
+		{`[a\]]`, `a]`, true},
+		{`[a\]`, `a`, true},
+		{"{a,b[\\]]c}", "b\\]c", true},
+		{"{a,b[\\]]c}", "b]c", false},
+	}
+	if got, err := matchWithSeparator("{a,b[\\]]c}", "b]c", '/', true); err != nil || !got {
+		t.Errorf("matchWithSeparator({a,b[\\]]c}, b]c, '/', true) = %v, %v; want true, nil", got, err)
+	}
+	for _, tc := range cases {
+		got, err := matchWithSeparator(tc.pattern, tc.name, '\\', true)
+		if err != nil || got != tc.want {
+			t.Errorf("matchWithSeparator(%q, %q, '\\\\', true) = %v, %v; want %v, nil", tc.pattern, tc.name, got, err, tc.want)
+		}
+	}
+}

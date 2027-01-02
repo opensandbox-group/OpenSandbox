@@ -37,13 +37,19 @@ func findMatchedClosingBracketIndex(s string, allowEscaping bool) int {
 	return findMatchedClosingSymbolsIndex(s, allowEscaping, '(', ')', 0)
 }
 
-// findNextCommaIndex returns the next comma outside nested braces.
+// findNextCommaIndex returns the next comma outside nested braces and character classes.
 func findNextCommaIndex(s string, allowEscaping bool) int {
 	alts := 1
 	l := len(s)
 	for i := 0; i < l; i++ {
 		if allowEscaping && s[i] == '\\' {
 			i++
+		} else if s[i] == '[' {
+			end := findClosingClassIndex(s, i, allowEscaping)
+			if end == -1 {
+				return -1
+			}
+			i = end
 		} else if s[i] == '{' {
 			alts++
 		} else if s[i] == '}' {
@@ -60,6 +66,12 @@ func findMatchedClosingSymbolsIndex(s string, allowEscaping bool, left, right ui
 	for i := 0; i < l; i++ {
 		if allowEscaping && s[i] == '\\' {
 			i++
+		} else if s[i] == '[' {
+			end := findClosingClassIndex(s, i, allowEscaping)
+			if end == -1 {
+				return -1
+			}
+			i = end
 		} else if s[i] == left {
 			begin++
 		} else if s[i] == right {
@@ -67,6 +79,31 @@ func findMatchedClosingSymbolsIndex(s string, allowEscaping bool, left, right ui
 				return i
 			}
 		}
+	}
+	return -1
+}
+
+func findClosingClassIndex(s string, start int, allowEscaping bool) int {
+	l := len(s)
+	i := start + 1
+	if i >= l {
+		return -1
+	}
+	if s[i] == '!' || s[i] == '^' {
+		i++
+	}
+	if i >= l || s[i] == ']' {
+		return -1
+	}
+	for i < l {
+		if allowEscaping && s[i] == '\\' {
+			i += 2
+			continue
+		}
+		if s[i] == ']' {
+			return i
+		}
+		i++
 	}
 	return -1
 }
