@@ -501,6 +501,7 @@ func TestTreeResyncsAfterKernelOverflow(t *testing.T) {
 func TestTreeOverflowEndsWhenRootWasReplaced(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "root")
 	require.NoError(t, os.Mkdir(root, 0o755))
+	// The old root fills the budget so a premature quota check would report ErrLimit.
 	tr := newTestTree(t, root, Options{MaxDirs: 1})
 
 	require.NoError(t, os.Remove(root))

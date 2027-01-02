@@ -618,8 +618,10 @@ func (t *tree) queuedBytes() int {
 	return n
 }
 
-// Do not follow a directory replaced by a symlink between addDir and the scan.
+// skippableDirError applies only when opening a subdirectory. Root open
+// failures and ReadDir errors are fatal because the listing may be incomplete.
 func (t *tree) readDir(dir string) ([]fs.DirEntry, error) {
+	// A directory may have been replaced by a symlink since addDir.
 	f, err := os.OpenFile(dir, os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
 	if err != nil {
 		if dir != t.root && skippableDirError(err) {
@@ -665,7 +667,8 @@ func checkListable(dir string) error {
 }
 
 // A subdirectory can disappear, become inaccessible or be replaced between
-// listing its parent and installing its watch.
+// listing its parent and installing its watch. Keep EPERM fatal because
+// watch registration can be denied even for a listable directory.
 func skippableDirError(err error) bool {
 	return errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR) ||
 		errors.Is(err, unix.ELOOP) || errors.Is(err, unix.EACCES)
