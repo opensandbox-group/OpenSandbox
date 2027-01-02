@@ -232,7 +232,7 @@ func TestResolveUnavailableWhenSocketMissing(t *testing.T) {
 // startEnvelopeServer runs an HTTPS test resolver returning status/body.
 func startEnvelopeServer(t *testing.T, status int, body string, captured *capturedRequest) (string, *tls.Config) {
 	t.Helper()
-	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := startResolverTLSTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 		raw := make([]byte, r.ContentLength)
 		if len(raw) > 0 {
 			_, _ = io.ReadFull(r.Body, raw)
@@ -243,10 +243,17 @@ func startEnvelopeServer(t *testing.T, status int, body string, captured *captur
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(status)
 		_, _ = w.Write([]byte(body))
-	}))
+	}, nil)
+	return server.URL, server.Client().Transport.(*http.Transport).TLSClientConfig
+}
+
+func startResolverTLSTestServer(t *testing.T, handler http.HandlerFunc, connState func(net.Conn, http.ConnState)) *httptest.Server {
+	t.Helper()
+	server := httptest.NewUnstartedServer(handler)
+	server.Config.ConnState = connState
 	server.StartTLS()
 	t.Cleanup(server.Close)
-	return server.URL, server.Client().Transport.(*http.Transport).TLSClientConfig
+	return server
 }
 
 type capturedRequest struct {
