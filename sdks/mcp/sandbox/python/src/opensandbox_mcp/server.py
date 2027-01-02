@@ -325,8 +325,10 @@ def register_tools(
             ready_timeout_seconds: Max time to wait for readiness checks.
             health_check_polling_interval_ms: Interval between health checks in ms.
             skip_health_check: If True, return before readiness checks complete.
-            env: Environment variables for image or snapshot creation. The
-                minimum supported Python SDK lacks template env overrides.
+            env: Environment variables. With template_id, a non-empty env
+                requires extensions={"bootstrap.execd.runtime-init": "enable"}.
+                Overrides apply to new commands and sessions. The running
+                entrypoint keeps its original environment.
             metadata: Custom metadata for the sandbox (string map).
             resource: Resource limits (cpu/memory/etc.) as string map. Templates
                 define their own limits. For snapshot restores, provide limits if
@@ -373,11 +375,13 @@ def register_tools(
                 raise ToolError("template_id cannot be blank")
             if resource:
                 raise ToolError("resource cannot be provided with template_id")
-            if env:
+            if (
+                env
+                and (extensions or {}).get("bootstrap.execd.runtime-init") != "enable"
+            ):
                 raise ToolError(
-                    "env cannot be provided with template_id in MCP because Python SDK "
-                    "1.3.1 lacks template env support. Use a Python SDK with template env "
-                    "support and enable runtime-init to set template environment variables."
+                    "env with template_id requires "
+                    'extensions["bootstrap.execd.runtime-init"] = "enable"'
                 )
         elif snapshot_id is not None:
             snapshot_id = snapshot_id.strip()
@@ -410,6 +414,7 @@ def register_tools(
                 template_id,
                 timeout=timeout,
                 ready_timeout=ready_timeout,
+                env=env or None,
                 metadata=metadata,
                 network_policy=network_policy,
                 extensions=extensions,

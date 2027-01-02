@@ -205,9 +205,21 @@ async def test_mcp2_sandbox_pause_round_trips_structured_output(
                 "env": {"MODE": "test"},
             },
         ),
-        ({"template_id": "tpl-1"}, "tpl-1", {}),
-        ({"template_id": "tpl-1", "env": {}}, "tpl-1", {}),
-        ({"template_id": "tpl-1", "resource": {}}, "tpl-1", {}),
+        ({"template_id": "tpl-1"}, "tpl-1", {"env": None}),
+        (
+            {
+                "template_id": "tpl-1",
+                "env": {"MODE": "test", "EMPTY": ""},
+                "extensions": {
+                    "bootstrap.execd.runtime-init": "enable",
+                    "poolRef": "pool-1",
+                },
+            },
+            "tpl-1",
+            {"env": {"MODE": "test", "EMPTY": ""}},
+        ),
+        ({"template_id": "tpl-1", "env": {}}, "tpl-1", {"env": None}),
+        ({"template_id": "tpl-1", "resource": {}}, "tpl-1", {"env": None}),
         (
             {
                 "template_id": " tpl-1 ",
@@ -216,7 +228,7 @@ async def test_mcp2_sandbox_pause_round_trips_structured_output(
                 "entrypoint": [],
             },
             "tpl-1",
-            {},
+            {"env": None},
         ),
         (
             {"snapshot_id": " snap-1 ", "entrypoint": []},
@@ -255,6 +267,7 @@ async def test_mcp2_sandbox_pause_round_trips_structured_output(
     ids=[
         "image",
         "template",
+        "template-env",
         "template-empty-env",
         "template-empty-resource",
         "template-empty-image-options",
@@ -299,7 +312,7 @@ async def test_mcp2_sandbox_create_registers_sandbox_for_each_source(
         ready_timeout=timedelta(seconds=30),
         metadata={"purpose": "test"},
         network_policy=None,
-        extensions=None,
+        extensions=arguments.get("extensions"),
         health_check_polling_interval=timedelta(milliseconds=200),
         skip_health_check=False,
         connection_config=ANY,
@@ -329,7 +342,15 @@ async def test_mcp2_sandbox_create_registers_sandbox_for_each_source(
         ({"snapshot_id": " "}, "snapshot_id cannot be blank"),
         (
             {"template_id": "tpl-1", "env": {"MODE": "test"}},
-            "env cannot be provided with template_id",
+            'extensions["bootstrap.execd.runtime-init"] = "enable"',
+        ),
+        (
+            {
+                "template_id": "tpl-1",
+                "env": {"MODE": "test"},
+                "extensions": {"bootstrap.execd.runtime-init": "true"},
+            },
+            'extensions["bootstrap.execd.runtime-init"] = "enable"',
         ),
         (
             {"template_id": "tpl-1", "resource": {"cpu": "2"}},
