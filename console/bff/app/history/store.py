@@ -327,6 +327,67 @@ def _ensure_schema(pool: ConnectionPool) -> None:
                 ON console_sandbox_snapshots (tenant_name, sandbox_id, created_at DESC)
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS console_sandbox_build_context (
+                id TEXT PRIMARY KEY,
+                tenant_id TEXT NOT NULL,
+                display_name TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'draft',
+                manifest JSONB NOT NULL DEFAULT '{}'::jsonb,
+                dockerfile_path TEXT NOT NULL DEFAULT 'Dockerfile',
+                tar_oss_key TEXT,
+                tar_sha256 TEXT,
+                tar_size_bytes BIGINT,
+                created_by TEXT NOT NULL DEFAULT '',
+                updated_by TEXT NOT NULL DEFAULT '',
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_console_sandbox_build_context_tenant_updated
+                ON console_sandbox_build_context (tenant_id, updated_at DESC)
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_console_sandbox_build_context_tenant_status
+                ON console_sandbox_build_context (tenant_id, status)
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS console_sandbox_build_job (
+                task_id TEXT PRIMARY KEY,
+                tenant_id TEXT NOT NULL,
+                context_id TEXT NOT NULL,
+                image_name TEXT NOT NULL,
+                basic_struct TEXT NOT NULL,
+                status TEXT NOT NULL,
+                message TEXT NOT NULL DEFAULT '',
+                tar_sha256 TEXT NOT NULL DEFAULT '',
+                submitted_by TEXT NOT NULL DEFAULT '',
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                finished_at TIMESTAMPTZ
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_console_sandbox_build_job_context_created
+                ON console_sandbox_build_job (context_id, created_at DESC)
+            """
+        )
+        conn.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_console_sandbox_build_job_active
+                ON console_sandbox_build_job (context_id)
+                WHERE status = 'building'
+            """
+        )
 
 
 def history_pool_available() -> bool:
