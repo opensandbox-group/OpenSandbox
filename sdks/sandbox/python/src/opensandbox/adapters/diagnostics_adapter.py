@@ -32,6 +32,10 @@ from opensandbox.adapters.converter.response_handler import (
     require_parsed,
 )
 from opensandbox.config import ConnectionConfig
+from opensandbox.internal.lifecycle_headers import (
+    apply_default_lifecycle_api_key,
+    resolve_lifecycle_api_key,
+)
 from opensandbox.models.diagnostics import DiagnosticContent, DiagnosticContext
 from opensandbox.services.diagnostics import Diagnostics
 
@@ -49,17 +53,18 @@ class DiagnosticsAdapter(Diagnostics):
         timeout_seconds = self.connection_config.request_timeout.total_seconds()
         timeout = httpx.Timeout(timeout_seconds)
 
-        headers = {
-            "Accept": "application/json",
-            "User-Agent": self.connection_config.user_agent,
-            **self.connection_config.headers,
-        }
-        if api_key:
-            headers["OPEN-SANDBOX-API-KEY"] = api_key
+        headers = apply_default_lifecycle_api_key(
+            {
+                "Accept": "application/json",
+                "User-Agent": self.connection_config.user_agent,
+                **self.connection_config.headers,
+            },
+            api_key,
+        )
 
         self._client = AuthenticatedClient(
             base_url=self.connection_config.get_base_url(),
-            token=api_key or "",
+            token=resolve_lifecycle_api_key(headers, api_key),
             prefix="",
             auth_header_name="OPEN-SANDBOX-API-KEY",
             timeout=timeout,
