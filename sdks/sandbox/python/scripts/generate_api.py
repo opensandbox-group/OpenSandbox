@@ -334,6 +334,51 @@ def tolerate_unparsable_error_bodies(root: Path) -> None:
             path.write_text(updated, encoding="utf-8")
 
 
+_STATUS_CODE_CONVERTER = '''def _to_http_status(code: int) -> HTTPStatus | int:
+    """Return the HTTPStatus for code, or code itself if HTTPStatus does not define it."""
+    try:
+        return HTTPStatus(code)
+    except ValueError:
+        return code
+
+
+'''
+
+
+def keep_nonstandard_status_codes(root: Path) -> None:
+    """Fall back to a plain integer for status codes ``HTTPStatus`` rejects.
+
+    A CDN can answer with codes such as 520 or 524. The generated clients would
+    raise while building the response, and the SDK would report that as an
+    invalid argument without the status code or the body.
+    """
+    for path in root.rglob("*.py"):
+        content = path.read_text(encoding="utf-8")
+        if "HTTPStatus(response.status_code)" in content:
+            path.write_text(
+                content.replace("from http import HTTPStatus\n", "").replace(
+                    "HTTPStatus(response.status_code)", "response.status_code"
+                ),
+                encoding="utf-8",
+            )
+
+    for path in root.rglob("types.py"):
+        content = path.read_text(encoding="utf-8")
+        if "    status_code: HTTPStatus\n" in content:
+            path.write_text(
+                content.replace("import define\n", "import define, field\n")
+                .replace(
+                    "@define\nclass Response",
+                    _STATUS_CODE_CONVERTER + "@define\nclass Response",
+                )
+                .replace(
+                    "    status_code: HTTPStatus\n",
+                    "    status_code: HTTPStatus | int = field(converter=_to_http_status)\n",
+                ),
+                encoding="utf-8",
+            )
+
+
 def tolerate_legacy_pool_create_response(root: Path) -> None:
     """Keep the ID from a successful pool allocation on older lifecycle servers."""
     operation = root / "api/sandboxes/post_sandboxes.py"
@@ -402,6 +447,7 @@ def post_process_generated_code() -> None:
     tolerate_legacy_pool_create_response(Path("src/opensandbox/api/lifecycle"))
     redact_credential_reprs()
     tolerate_unparsable_error_bodies(Path("src/opensandbox/api"))
+    keep_nonstandard_status_codes(Path("src/opensandbox/api"))
 
     # Ensure API directory has __init__.py
     api_dir = Path("src/opensandbox/api")

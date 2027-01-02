@@ -20,7 +20,7 @@ from collections.abc import Mapping, MutableMapping
 from http import HTTPStatus
 from typing import IO, BinaryIO, Generic, Literal, TypeVar
 
-from attrs import define
+from attrs import define, field
 
 
 class Unset:
@@ -57,11 +57,19 @@ class File:
 T = TypeVar("T")
 
 
+def _to_http_status(code: int) -> HTTPStatus | int:
+    """Return the HTTPStatus for code, or code itself if HTTPStatus does not define it."""
+    try:
+        return HTTPStatus(code)
+    except ValueError:
+        return code
+
+
 @define
 class Response(Generic[T]):
     """A response from an endpoint"""
 
-    status_code: HTTPStatus
+    status_code: HTTPStatus | int = field(converter=_to_http_status)
     content: bytes
     headers: MutableMapping[str, str]
     parsed: T | None
