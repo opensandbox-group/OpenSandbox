@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 )
 
 func TestEgressClientPolicyMutationOptions(t *testing.T) {
@@ -159,6 +160,36 @@ func TestLifecycleClientPolicyMutationOptions(t *testing.T) {
 		"PATCH?dropEstablished=true",
 		"DELETE?dropEstablished=true",
 	}, seen)
+}
+
+func TestSandboxOriginDuringEgressResolution(t *testing.T) {
+	var sb *Sandbox
+	var observed SandboxOrigin
+	client := &http.Client{Transport: readinessRoundTripper(func(r *http.Request) (*http.Response, error) {
+		w := httptest.NewRecorder()
+		switch r.URL.Path {
+		case "/v1/sandboxes/sb/endpoints/44772":
+			jsonResponse(w, http.StatusOK, Endpoint{Endpoint: "execd.test:44772"})
+		case "/v1/sandboxes/sb/endpoints/18080":
+			observed = sb.Origin()
+			jsonResponse(w, http.StatusOK, Endpoint{Endpoint: "egress.test:18080"})
+		case "/policy":
+			jsonResponse(w, http.StatusOK, PolicyStatusResponse{Status: "ok"})
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+		}
+		return w.Result(), nil
+	})}
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	sb, err := ConnectSandbox(ctx, ConnectionConfig{Domain: "sandbox.test", HTTPClient: client}, "sb")
+	require.NoError(t, err)
+	defer sb.Close()
+
+	_, err = sb.GetEgressPolicy(ctx)
+	require.NoError(t, err)
+	require.Equal(t, SandboxOriginUnknown, observed)
 }
 
 func TestSandboxEgressDropEstablishedRouting(t *testing.T) {
