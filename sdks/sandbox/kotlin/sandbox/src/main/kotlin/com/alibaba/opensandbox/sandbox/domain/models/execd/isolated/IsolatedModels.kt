@@ -173,7 +173,41 @@ data class IsolatedCapabilities(
     val setprivAvailable: Boolean = false,
     val usernsAvailable: Boolean = false,
     val hardening: HardeningStatus? = null,
-)
+    /**
+     * Whether setpriv sessions can also create the private network namespace that
+     * `shareNet = false` requires. False when the server does not report it.
+     *
+     * This property and [usernsNetAvailable] come after the pre-existing ones because
+     * positional construction and destructuring in published callers depend on their positions.
+     */
+    val setprivNetAvailable: Boolean = false,
+    /** Same as [setprivNetAvailable], for user-namespace sessions. */
+    val usernsNetAvailable: Boolean = false,
+) {
+    /**
+     * Retains the constructor published before the net-availability flags existed.
+     * Java callers bind to it, since they cannot use default arguments.
+     */
+    constructor(
+        available: Boolean,
+        isolator: String?,
+        version: String?,
+        message: String?,
+        setprivAvailable: Boolean,
+        usernsAvailable: Boolean,
+        hardening: HardeningStatus?,
+    ) : this(
+        available = available,
+        isolator = isolator,
+        version = version,
+        message = message,
+        setprivAvailable = setprivAvailable,
+        usernsAvailable = usernsAvailable,
+        hardening = hardening,
+        setprivNetAvailable = false,
+        usernsNetAvailable = false,
+    )
+}
 
 /** execd init-mode and workload-hardening state (OSEP-0018). */
 data class HardeningStatus(
