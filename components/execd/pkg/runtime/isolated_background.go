@@ -17,6 +17,7 @@
 package runtime
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -152,8 +153,10 @@ func (r *IsolatedRunner) RunInIsolatedSessionBackground(
 		return "", time.Time{}, ErrContextNotFound
 	}
 
-	s.runMu.Lock()
-	defer s.runMu.Unlock()
+	if err := s.runMu.Acquire(context.Background(), 1); err != nil {
+		return "", time.Time{}, err
+	}
+	defer s.runMu.Release(1)
 
 	if s.dead() {
 		return "", time.Time{}, ErrSessionNotActive
