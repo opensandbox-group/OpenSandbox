@@ -20,6 +20,13 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Test
 
 class ConnectionConfigUserAgentTest {
+    @Test
+    fun `blank environment domain falls back to localhost`() {
+        assertEquals("localhost:8080", ConnectionConfig.resolveDomain(null, "   "))
+        assertEquals("env.example.com", ConnectionConfig.resolveDomain(null, " env.example.com "))
+        assertEquals("explicit.example.com", ConnectionConfig.resolveDomain(" explicit.example.com ", "env.example.com"))
+    }
+
     // Regression: the default User-Agent version is hand-maintained and must be
     // bumped together with the package version. Update this expectation when releasing.
     @Test

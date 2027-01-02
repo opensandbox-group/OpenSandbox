@@ -224,6 +224,15 @@ class ConnectionConfig private constructor(
         @JvmStatic
         fun builder(): Builder = Builder()
 
+        internal fun resolveDomain(
+            domain: String?,
+            envDomain: String?,
+        ): String {
+            return domain?.trim()?.takeIf { it.isNotEmpty() }
+                ?: envDomain?.trim()?.takeIf { it.isNotEmpty() }
+                ?: DEFAULT_DOMAIN
+        }
+
         private fun inferProtocolFromDomain(domain: String): String? {
             val trimmed = domain.trim()
             return when {
@@ -253,7 +262,7 @@ class ConnectionConfig private constructor(
     }
 
     fun getDomain(): String {
-        return this.domain ?: System.getenv(ENV_DOMAIN) ?: DEFAULT_DOMAIN
+        return resolveDomain(domain, System.getenv(ENV_DOMAIN))
     }
 
     fun getBaseUrl(): String {

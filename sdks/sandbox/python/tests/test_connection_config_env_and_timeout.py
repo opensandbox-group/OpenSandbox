@@ -17,7 +17,7 @@ from datetime import timedelta
 
 import pytest
 
-from opensandbox.config import ConnectionConfig
+from opensandbox.config import ConnectionConfig, ConnectionConfigSync
 
 
 def test_get_api_key_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -34,6 +34,15 @@ def test_get_domain_from_env_and_default(monkeypatch: pytest.MonkeyPatch) -> Non
     monkeypatch.setenv("OPEN_SANDBOX_DOMAIN", "example.com:8081")
     cfg2 = ConnectionConfig(domain=None)
     assert cfg2.get_domain() == "example.com:8081"
+
+
+@pytest.mark.parametrize("config", [ConnectionConfig, ConnectionConfigSync])
+@pytest.mark.parametrize("blank", ["", "   "])
+def test_blank_domain(monkeypatch: pytest.MonkeyPatch, config, blank: str) -> None:
+    monkeypatch.setenv("OPEN_SANDBOX_DOMAIN", blank)
+    assert config().get_base_url() == "http://localhost:8080/v1"
+    monkeypatch.setenv("OPEN_SANDBOX_DOMAIN", "https://example.org")
+    assert config(domain=blank).get_base_url() == "https://example.org/v1"
 
 
 def test_timeout_must_be_positive() -> None:

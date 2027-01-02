@@ -117,3 +117,16 @@ func TestConnectionConfig_ProtocolInferenceAndOverride(t *testing.T) {
 	require.Equal(t, "https", fromEnv.GetProtocol())
 	require.Equal(t, "https://env.example.com", fromEnv.GetBaseURL())
 }
+
+func TestConnectionConfig_BlankDomain(t *testing.T) {
+	t.Setenv("OPEN_SANDBOX_DOMAIN", "   ")
+	var config ConnectionConfig
+	require.Equal(t, DefaultDomain, config.GetDomain())
+
+	t.Setenv("OPEN_SANDBOX_DOMAIN", " https://env.example.com ")
+	config.Domain = "   "
+	require.Equal(t, "https://env.example.com", config.GetDomain())
+
+	config.Domain = " explicit.example.com "
+	require.Equal(t, "explicit.example.com", config.GetDomain())
+}

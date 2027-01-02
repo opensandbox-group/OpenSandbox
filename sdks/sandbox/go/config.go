@@ -109,10 +109,10 @@ func (c *ConnectionConfig) RewriteEndpointURL(endpointURL string) string {
 }
 
 func (c *ConnectionConfig) GetDomain() string {
-	if c.Domain != "" {
-		return c.Domain
+	if domain := strings.TrimSpace(c.Domain); domain != "" {
+		return domain
 	}
-	if v := os.Getenv("OPEN_SANDBOX_DOMAIN"); v != "" {
+	if v := strings.TrimSpace(os.Getenv("OPEN_SANDBOX_DOMAIN")); v != "" {
 		return v
 	}
 	return DefaultDomain
