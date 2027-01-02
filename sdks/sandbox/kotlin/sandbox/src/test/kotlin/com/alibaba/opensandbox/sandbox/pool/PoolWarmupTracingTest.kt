@@ -29,7 +29,11 @@ import io.mockk.mockk
 import io.opentelemetry.api.GlobalOpenTelemetry
 import io.opentelemetry.api.OpenTelemetry
 import io.opentelemetry.api.common.AttributeKey
+import io.opentelemetry.api.trace.Span
+import io.opentelemetry.api.trace.SpanContext
 import io.opentelemetry.api.trace.StatusCode
+import io.opentelemetry.api.trace.TraceFlags
+import io.opentelemetry.api.trace.TraceState
 import io.opentelemetry.api.trace.propagation.W3CTraceContextPropagator
 import io.opentelemetry.context.propagation.ContextPropagators
 import io.opentelemetry.context.propagation.TextMapPropagator
@@ -524,6 +528,52 @@ class PoolWarmupTracingTest {
             assertEquals("run_retired", root.attributes[AttributeKey.stringKey(PoolTracer.ATTR_REASON)])
         } finally {
             pool.shutdown(graceful = false)
+        }
+    }
+
+    @Test
+    fun `serial idle release propagates the caller span to the DELETE request`() {
+        installSdkTracerProvider()
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setResponseCode(204))
+            server.enqueue(MockResponse().setResponseCode(204))
+            val store = InMemoryPoolStateStore()
+            val pool =
+                SandboxPool.builder()
+                    .poolName("trace-pool")
+                    .ownerId("trace-owner")
+                    .maxIdle(1)
+                    .stateStore(store)
+                    .connectionConfig(
+                        ConnectionConfig.builder()
+                            .domain(server.url("/").toString())
+                            .enableTracing()
+                            .retryPolicy(RetryPolicy.disabled())
+                            .build(),
+                    ).creationSpec(PoolCreationSpec.builder().image("ubuntu:22.04").build())
+                    .build()
+            val traceId = "0123456789abcdef0123456789abcdef"
+            val spanId = "0123456789abcdef"
+            val state = TraceState.builder().put("vendor", "test").build()
+            val span = Span.wrap(SpanContext.create(traceId, spanId, TraceFlags.getSampled(), state))
+            try {
+                store.putIdle("trace-pool", "traced")
+                span.makeCurrent().use { assertEquals(1, pool.releaseAllIdle()) }
+                val traced = server.takeRequest(2, TimeUnit.SECONDS)!!
+                assertEquals("DELETE", traced.method)
+                assertEquals("00-$traceId-$spanId-01", traced.getHeader("traceparent"))
+                assertEquals("vendor=test", traced.getHeader("tracestate"))
+
+                store.putIdle("trace-pool", "untraced")
+                assertEquals(1, pool.releaseAllIdle())
+                val untraced = server.takeRequest(2, TimeUnit.SECONDS)!!
+                assertEquals("DELETE", untraced.method)
+                assertNull(untraced.getHeader("traceparent"))
+                assertNull(untraced.getHeader("tracestate"))
+                assertEquals(2, server.requestCount)
+            } finally {
+                pool.shutdown(graceful = false)
+            }
         }
     }
 
