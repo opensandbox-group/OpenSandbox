@@ -150,6 +150,69 @@ _CLUSTER_LOOKUP_FORBIDDEN_BACKOFF_SECONDS = 600.0
 # interval too, since the controller has usually not created a pod yet.
 _UNSCHEDULABLE_PROBE_INTERVAL_SECONDS = 5.0
 
+# States in which a sandbox has no Pod serving its ports.
+_PROXY_UNAVAILABLE_STATES = frozenset(
+    {"Pausing", "Paused", "Resuming", "Stopping", "Failed", "Terminated"}
+)
+
+
+def _has_unacknowledged_pause_request(workload: Any) -> bool:
+    """Return True when spec.pause=true has not yet been settled by the controller.
+
+    When a BatchSandbox pause fails while the source Pod survives, the
+    controller restores phase Succeed, records status.pauseObservedGeneration =
+    metadata.generation, and sets PauseFailed=True without clearing spec.pause.
+    Matching the controller's dispatch rule (generation > pauseObservedGeneration)
+    keeps that running Pod accessible while still blocking both an initial
+    pending pause and a retried pause whose generation has advanced before
+    PauseFailed is cleared.
+    """
+    if isinstance(workload, dict):
+        spec = workload.get("spec")
+        metadata = workload.get("metadata")
+        status_obj = workload.get("status")
+    else:
+        spec = getattr(workload, "spec", None)
+        metadata = getattr(workload, "metadata", None)
+        status_obj = getattr(workload, "status", None)
+
+    pause_requested = (
+        spec.get("pause") if isinstance(spec, dict) else getattr(spec, "pause", None)
+    ) is True
+    if not pause_requested:
+        return False
+
+    generation = (
+        metadata.get("generation")
+        if isinstance(metadata, dict)
+        else getattr(metadata, "generation", None)
+    )
+    if isinstance(generation, int) and not isinstance(generation, bool):
+        pause_observed = (
+            status_obj.get("pauseObservedGeneration")
+            if isinstance(status_obj, dict)
+            else getattr(status_obj, "pauseObservedGeneration", None)
+        )
+        observed = (
+            pause_observed
+            if isinstance(pause_observed, int) and not isinstance(pause_observed, bool)
+            else 0
+        )
+        return generation > observed
+
+    conditions = (
+        status_obj.get("conditions")
+        if isinstance(status_obj, dict)
+        else getattr(status_obj, "conditions", None)
+    )
+    if not isinstance(conditions, (list, tuple)):
+        return True
+    return not any(
+        (c.get("type") if isinstance(c, dict) else getattr(c, "type", None)) == "PauseFailed"
+        and (c.get("status") if isinstance(c, dict) else getattr(c, "status", None)) == "True"
+        for c in conditions
+    )
+
 
 #: Upper bound on the extra time a create timeout spends reading Pod details.
 _STARTUP_DETAILS_TIMEOUT_SECONDS = 5.0
@@ -2179,6 +2242,9 @@ class KubernetesSandboxService(
                 sandbox_id,
             )
 
+            if expires is None and (resolve_internal or use_proxy_host):
+                self._reject_proxy_unless_running(sandbox_id, workload)
+
             if expires is not None:
                 endpoint = self._build_signed_endpoint(sandbox_id, port, expires)
             elif resolve_internal:
@@ -2208,6 +2274,33 @@ class KubernetesSandboxService(
         except Exception as e:
             logger.error(f"Error getting endpoint for {sandbox_id}:{port}: {e}")
             raise _build_k8s_api_error("get endpoint", e) from e
+
+    def _reject_proxy_unless_running(self, sandbox_id: str, workload: Any) -> None:
+        """Refuse a server-proxy target whose Pod is not serving.
+
+        Pause deletes the Pod, but the endpoint annotation (and the informer
+        copy of it) can still name the old Pod IP for a while. A proxied
+        request sent there waits for the shared proxy client's read timeout,
+        holding one of its pooled connections, and then fails with 504. Treat
+        an unacknowledged pause request, and every state without a serving Pod,
+        as a state conflict, like the Docker runtime does. The public endpoint
+        lookup is unaffected.
+        """
+        state = self.workload_provider.get_status(workload).get("state")
+        pausing = state == "Running" and _has_unacknowledged_pause_request(workload)
+        # Pending has no Pod IP yet and is answered with POD_IP_NOT_AVAILABLE.
+        if not pausing and state not in _PROXY_UNAVAILABLE_STATES:
+            return
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": SandboxErrorCodes.INVALID_STATE,
+                "message": (
+                    f"Sandbox {sandbox_id} is {'Pausing' if pausing else state}; "
+                    "it serves requests only while Running."
+                ),
+            },
+        )
 
     def _build_signed_endpoint(self, sandbox_id: str, port: int, expires: int) -> Endpoint:
         """Build a signed ingress endpoint per OSEP-0011."""
