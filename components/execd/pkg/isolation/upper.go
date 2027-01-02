@@ -721,6 +721,116 @@ func (m *UpperManager) MaxBytes() int64 {
 	return m.maxBytes
 }
 
+// usageForMediatedWrite returns the cached usage snapshot, rescanning only
+// when the cache is absent or expired/stale. A scan failure fails closed so
+// upper_max_bytes cannot be bypassed while accounting is unavailable.
+func (m *UpperManager) usageForMediatedWrite() (int64, error) {
+	m.mu.Lock()
+	if len(m.entries) == 0 {
+		m.resetEmptyUsageLocked(m.now())
+		m.mu.Unlock()
+		return 0, nil
+	}
+	fresh := m.usageValid && !m.usageStale &&
+		m.usageTTL > 0 && m.now().Sub(m.usageUpdatedAt) < m.usageTTL
+	usage, usageErr := m.usageBytes, m.usageErr
+	m.mu.Unlock()
+
+	if fresh {
+		if usageErr != nil {
+			return 0, fmt.Errorf("upper: measure usage before mediated write: %w", usageErr)
+		}
+		return usage, nil
+	}
+	usage, err := m.Usage()
+	if err != nil {
+		return 0, fmt.Errorf("upper: measure usage before mediated write: %w", err)
+	}
+	return usage, nil
+}
+
+// RecordMediatedWrite applies a completed mediated write's byte delta to the
+// cached usage so subsequent admissions avoid a full directory rescan.
+func (m *UpperManager) RecordMediatedWrite(delta int64) {
+	if m == nil || m.maxBytes <= 0 || delta == 0 {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.usageValid {
+		return
+	}
+	m.usageBytes += delta
+	if m.usageBytes < 0 {
+		m.usageBytes = 0
+	}
+	if m.usageRefreshing {
+		// The in-flight scan may have missed this write; rescan next time.
+		m.markUsageStaleLocked()
+	}
+}
+
+func (m *UpperManager) invalidateUsage() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.markUsageStaleLocked()
+}
+
+func existingFilePathSize(path string) int64 {
+	if st, err := os.Stat(path); err == nil && !st.IsDir() {
+		return st.Size()
+	}
+	return 0
+}
+
+// CheckWriteBudget reports whether writing incoming bytes to a mediated path
+// (net of the file currently at path, if any) would keep total upper usage
+// within maxBytes, and returns the replaced file size for RecordMediatedWrite.
+// No check runs when maxBytes is unset. Usage accounting is amortized through
+// the cached snapshot; admission is best-effort, so concurrent writes can
+// jointly cross the limit, and in-session kernel overlay writes are not visible
+// to execd at all.
+func (m *UpperManager) CheckWriteBudget(path string, incoming int64) (int64, error) {
+	if m.maxBytes <= 0 {
+		return 0, nil
+	}
+	usage, err := m.usageForMediatedWrite()
+	if err != nil {
+		return 0, err
+	}
+	existing := existingFilePathSize(path)
+	if projected := usage - existing + incoming; projected > m.maxBytes {
+		return existing, fmt.Errorf(
+			"%w: mediated write of %d byte(s) (replacing %d) would reach %d of %d bytes",
+			ErrUpperLimitExceeded, incoming, existing, projected, m.maxBytes,
+		)
+	}
+	return existing, nil
+}
+
+// CheckStreamingBudget reports whether a mediated write of unknown length may
+// start at path, and returns the replaced file size for RecordMediatedWrite.
+// Because the length is unknown before the copy, it requires the budget net of
+// the file being replaced to be strictly below maxBytes, mirroring Allocate's
+// admission semantics. Accounting caveats are the same as CheckWriteBudget's.
+func (m *UpperManager) CheckStreamingBudget(path string) (int64, error) {
+	if m.maxBytes <= 0 {
+		return 0, nil
+	}
+	usage, err := m.usageForMediatedWrite()
+	if err != nil {
+		return 0, err
+	}
+	existing := existingFilePathSize(path)
+	if usage-existing >= m.maxBytes {
+		return existing, fmt.Errorf(
+			"%w: mediated streaming write would start at %d of %d bytes (incoming size unknown)",
+			ErrUpperLimitExceeded, usage-existing, m.maxBytes,
+		)
+	}
+	return existing, nil
+}
+
 func (m *UpperManager) cleanupSessionFiles(
 	id string,
 	sessionDir string,

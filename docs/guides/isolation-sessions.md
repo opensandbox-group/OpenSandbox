@@ -152,6 +152,6 @@ Query `sandbox.isolation.capabilities()` (execd `GET /v1/isolated/capabilities`)
 
 ```toml
 upper_root = "/var/lib/execd/isolation"
-upper_max_bytes = 8589934592  # 8 GiB soft admission cap across overlay sessions (0 = unlimited)
+upper_max_bytes = 8589934592  # 8 GiB soft admission cap across overlay sessions and mediated file writes (0 = unlimited)
 allowed_writable = ["/workspace", "/mnt", "/media", "/data"]
 ```
