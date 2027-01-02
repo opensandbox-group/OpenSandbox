@@ -92,6 +92,21 @@ func TestDeleteRuleTargetsAndEmptyJSONArray(t *testing.T) {
 	require.JSONEq(t, `{"defaultAction":"allow","egress":[]}`, string(raw))
 }
 
+func TestPolicyWithoutRulesSerializesAnEmptyArray(t *testing.T) {
+	for raw, want := range map[string]string{
+		``:                                       `{"defaultAction":"deny","egress":[]}`,
+		`{}`:                                     `{"defaultAction":"deny","egress":[]}`,
+		`{"defaultAction":"allow"}`:              `{"defaultAction":"allow","egress":[]}`,
+		`{"defaultAction":"deny","egress":null}`: `{"defaultAction":"deny","egress":[]}`,
+	} {
+		pol, err := ParsePolicy(raw)
+		require.NoError(t, err)
+		got, err := json.Marshal(pol)
+		require.NoError(t, err)
+		require.JSONEq(t, want, string(got), "policy %q", raw)
+	}
+}
+
 func TestValidatePatchRulesRejectsInvalid(t *testing.T) {
 	_, err := ValidatePatchRules([]EgressRule{{Target: "a.com"}})
 	require.Error(t, err)

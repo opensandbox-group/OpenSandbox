@@ -57,6 +57,7 @@ func (r PortRange) Contains(port int) bool {
 // DefaultDenyPolicy is deny-by-default with an empty egress list.
 func DefaultDenyPolicy() *NetworkPolicy {
 	return &NetworkPolicy{
+		Egress:        []EgressRule{},
 		DefaultAction: ActionDeny,
 		domainIndex:   compileDomainIndex(nil),
 	}
@@ -153,6 +154,10 @@ func ensureDefaults(p *NetworkPolicy) *NetworkPolicy {
 	}
 	if p.DefaultAction == "" {
 		p.DefaultAction = ActionDeny
+	}
+	if p.Egress == nil {
+		// The policy API promises an array, and a nil slice becomes null.
+		p.Egress = []EgressRule{}
 	}
 	p.domainIndex = compileDomainIndex(p.Egress)
 	return p
