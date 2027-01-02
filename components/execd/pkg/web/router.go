@@ -33,6 +33,7 @@ import (
 
 const internalInitPath = "/internal/init"
 const lifecycleStatusPath = "/v1/lifecycle/status"
+const lifecycleRunPath = "/v1/lifecycle/run"
 const admittedRevisionKey = "admittedBindingRevision"
 
 // preInitPaths must pass the runtime-init gate before the RuntimeBinding is
@@ -84,6 +85,11 @@ func NewRouter(accessToken string) *gin.Engine {
 	r.POST(internalInitPath, withInit(func(c *controller.InitController) { c.Init() }))
 	r.GET("/ready", withInit(func(c *controller.InitController) { c.Ready() }))
 	r.GET(lifecycleStatusPath, controller.LifecycleStatusHandler)
+	// Transition hooks are served once the runtime is initialized: there is
+	// nothing to flush or to restore before that.
+	r.POST(lifecycleRunPath, func(ctx *gin.Context) {
+		controller.LifecycleRunHandler(ctx, admittedRevision(ctx))
+	})
 
 	registerFilesystemRoutes(r.Group(""))
 	registerFilesystemRoutes(r.Group("/v1/filesystem/:uid/:gid", filesystemIdentityMiddleware()))
@@ -296,7 +302,7 @@ func accessTokenMiddleware(legacyToken string) gin.HandlerFunc {
 		switch fullPath {
 		case internalInitPath:
 			ctx.Set(controller.InitAuthBindingContextKey, currentBinding)
-		case "/metrics", "/metrics/watch", "/files/watch", identityWatchPath:
+		case "/metrics", "/metrics/watch", "/files/watch", identityWatchPath, lifecycleRunPath:
 			ctx.Set(admittedRevisionKey, revision)
 		}
 		ctx.Next()
