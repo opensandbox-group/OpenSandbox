@@ -37,17 +37,22 @@ async function withBrowserRuntime(run) {
   }
 }
 
-async function createUploader(kind) {
+async function createUploader(kind, inspectBody) {
   const uploads = [];
+  let uploadRequests = 0;
   const fetchImpl = async (input, init) => {
     const request = input instanceof Request ? input : new Request(input, init);
     if (request.method === "GET") {
       return Response.json({ created_at: "2026-01-01T00:00:00Z" });
     }
+    uploadRequests++;
+    if (inspectBody) await inspectBody(request.clone().body);
     const form = await request.formData();
     uploads.push({
       path: new URL(request.url).pathname,
       metadata: JSON.parse(await form.get("metadata").text()),
+      name: form.get("file").name,
+      type: form.get("file").type,
       bytes: new Uint8Array(await form.get("file").arrayBuffer()),
     });
     return Response.json({});
@@ -58,6 +63,7 @@ async function createUploader(kind) {
     : new FilesystemAdapter(createExecdClient(opts), opts);
   return {
     uploads,
+    get uploadRequests() { return uploadRequests; },
     upload(data) {
       const run = () => files.writeFiles([{ path: "/tmp/chunks.bin", data }]);
       return kind === "browser" ? withBrowserRuntime(run) : run();
@@ -200,6 +206,52 @@ for (const kind of ["browser", "isolated", "node"]) {
   // buffering guarantees producer errors occur before an upload request.
   if (kind === "node") continue;
 
+  test(`${kind} buffered upload batches small parts without reordering bytes`, async () => {
+    let bodyChunks = 0;
+    const { upload, uploads } = await createUploader(kind, async (body) => {
+      for await (const chunk of body) {
+        if (chunk.byteLength) bodyChunks++;
+      }
+    });
+    const tailLength = 4097;
+    const expected = Buffer.alloc(1024 * 1024 + 1 + tailLength);
+    async function* parts() {
+      const buffer = new Uint8Array(1024);
+      for (let i = 0; i < 512; i++) {
+        yield buffer.fill(i);
+      }
+      yield "x";
+      yield new Uint8Array(512 * 1024).fill(42);
+      const byte = buffer.subarray(0, 1);
+      for (let i = 0; i < tailLength; i++) yield byte.fill(i);
+    }
+    for (let i = 0; i < 512; i++) expected.fill(i, i * 1024, (i + 1) * 1024);
+    expected[512 * 1024] = 120;
+    expected.fill(42, 512 * 1024 + 1);
+    for (let i = 0; i < tailLength; i++) expected[expected.length - tailLength + i] = i;
+
+    await upload(parts());
+    assert.deepEqual(uploads[0].bytes, new Uint8Array(expected));
+    assert.ok(bodyChunks > 0 && bodyChunks < 100, `got ${bodyChunks} multipart chunks`);
+  });
+
+  test(`${kind} buffered upload preserves mixed parts and file metadata`, async () => {
+    const { upload, uploads } = await createUploader(kind);
+    async function* parts() {
+      const buffer = new Uint8Array([0, 1, 2, 3]);
+      yield buffer.subarray(1, 3);
+      yield new Uint8Array(0);
+      buffer.fill(255);
+      yield new DataView(buffer.buffer, 1, 1);
+      yield "é";
+    }
+    await upload(parts());
+    assert.equal(uploads.length, 1);
+    assert.equal(uploads[0].name, "chunks.bin");
+    assert.equal(uploads[0].type, "application/octet-stream");
+    assert.deepEqual(uploads[0].bytes, new Uint8Array([1, 2, 255, 195, 169]));
+  });
+
   test(`${kind} buffered upload propagates producer errors before sending`, async () => {
     const { upload, uploads } = await createUploader(kind);
     const failure = new Error("producer failed");
@@ -215,6 +267,28 @@ for (const kind of ["browser", "isolated", "node"]) {
     await assert.rejects(() => upload(source()), (error) => error === failure);
     assert.equal(finalized, true);
     assert.deepEqual(uploads, []);
+  });
+
+  test(`${kind} buffered upload cancels an open stream on an invalid chunk`, async () => {
+    const uploader = await createUploader(kind);
+    let cancellations = 0;
+    const source = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new Blob(["invalid"]));
+      },
+      cancel() {
+        cancellations++;
+        throw new Error("cancel failed");
+      },
+    });
+
+    await assert.rejects(() => uploader.upload(source), {
+      name: "TypeError",
+      message: /Cannot upload a stream chunk of type Blob/,
+    });
+    assert.equal(cancellations, 1);
+    assert.equal(source.locked, false);
+    assert.equal(uploader.uploadRequests, 0);
   });
 
   test(`${kind} buffered upload releases an errored stream reader`, async () => {

@@ -41,7 +41,7 @@ import type {
   WriteEntry,
 } from "../models/filesystem.js";
 import { replaceItemsByPath } from "./replaceItems.js";
-import { toUploadBytes } from "./uploadChunk.js";
+import { collectUploadBlob, isAsyncIterable, isReadableStream } from "./uploadChunk.js";
 import { throwOnUploadFailure } from "./uploadFailure.js";
 import { createReadBytesResponse, readResponseBody } from "./downloadResponse.js";
 
@@ -57,54 +57,6 @@ function toUploadBlob(data: Blob | Uint8Array | ArrayBuffer | string): Blob {
   if (data instanceof ArrayBuffer) return new Blob([data]);
   const copied = Uint8Array.from(data);
   return new Blob([copied.buffer]);
-}
-
-function isReadableStream(v: unknown): v is ReadableStream<Uint8Array> {
-  return !!v && typeof (v as any).getReader === "function";
-}
-
-function isAsyncIterable(v: unknown): v is AsyncIterable<Uint8Array> {
-  return !!v && typeof (v as any)[Symbol.asyncIterator] === "function";
-}
-
-async function collectBytes(
-  source: ReadableStream<Uint8Array> | AsyncIterable<Uint8Array>,
-): Promise<Uint8Array> {
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  if (isReadableStream(source)) {
-    const reader = source.getReader();
-    let completed = false;
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) {
-          completed = true;
-          break;
-        }
-        if (value) {
-          const buf = toUploadBytes(value);
-          chunks.push(buf);
-          total += buf.length;
-        }
-      }
-    } finally {
-      if (!completed) {
-        await reader.cancel().catch(() => undefined);
-      }
-      reader.releaseLock();
-    }
-  } else {
-    for await (const chunk of source) {
-      const buf = toUploadBytes(chunk);
-      chunks.push(buf);
-      total += buf.length;
-    }
-  }
-  const out = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) { out.set(chunk, offset); offset += chunk.length; }
-  return out;
 }
 
 function basename(p: string): string {
@@ -355,8 +307,8 @@ export class IsolatedFilesystemAdapter implements SandboxFiles {
     data: Blob | Uint8Array | ArrayBuffer | string | AsyncIterable<Uint8Array> | ReadableStream<Uint8Array>,
   ): Promise<void> {
     if (isReadableStream(data) || isAsyncIterable(data)) {
-      const bytes = await collectBytes(data);
-      return await this.uploadFile(meta, bytes);
+      const blob = await collectUploadBlob(data);
+      return await this.uploadFile(meta, blob);
     }
     const url = joinUrl(
       this.opts.baseUrl,

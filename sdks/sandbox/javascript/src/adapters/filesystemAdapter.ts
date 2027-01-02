@@ -36,7 +36,7 @@ import type {
   WriteEntry,
 } from "../models/filesystem.js";
 import { replaceItemsByPath } from "./replaceItems.js";
-import { encodeUtf8, toUploadBytes } from "./uploadChunk.js";
+import { collectUploadBlob, encodeUtf8, isAsyncIterable, isReadableStream, toUploadBytes } from "./uploadChunk.js";
 import { throwOnUploadFailure } from "./uploadFailure.js";
 import { createReadBytesResponse, readResponseBody } from "./downloadResponse.js";
 import { readFilesystemEvents } from "./filesystemWatch.js";
@@ -56,62 +56,9 @@ function toUploadBlob(data: Blob | Uint8Array | ArrayBuffer | string): Blob {
   return new Blob([copied.buffer]);
 }
 
-function isReadableStream(v: unknown): v is ReadableStream<Uint8Array> {
-  return !!v && typeof (v as any).getReader === "function";
-}
-
-function isAsyncIterable(v: unknown): v is AsyncIterable<Uint8Array> {
-  return !!v && typeof (v as any)[Symbol.asyncIterator] === "function";
-}
-
 function isNodeRuntime(): boolean {
   const p = (globalThis as any)?.process;
   return !!(p?.versions?.node);
-}
-
-async function collectBytes(
-  source: ReadableStream<Uint8Array> | AsyncIterable<Uint8Array>
-): Promise<Uint8Array> {
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-
-  if (isReadableStream(source)) {
-    const reader = source.getReader();
-    let completed = false;
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) {
-          completed = true;
-          break;
-        }
-        if (value) {
-          const buf = toUploadBytes(value);
-          chunks.push(buf);
-          total += buf.length;
-        }
-      }
-    } finally {
-      if (!completed) {
-        await reader.cancel().catch(() => undefined);
-      }
-      reader.releaseLock();
-    }
-  } else {
-    for await (const chunk of source) {
-      const buf = toUploadBytes(chunk);
-      chunks.push(buf);
-      total += buf.length;
-    }
-  }
-
-  const out = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    out.set(chunk, offset);
-    offset += chunk.length;
-  }
-  return out;
 }
 
 function toReadableStream(
@@ -543,8 +490,8 @@ export class FilesystemAdapter implements SandboxFiles {
       // Browsers do not allow streaming multipart requests with custom boundaries.
       // Fall back to in-memory uploads when streaming is unavailable.
       if (!isNodeRuntime()) {
-        const bytes = await collectBytes(data);
-        return await this.uploadFile(meta, bytes);
+        const blob = await collectUploadBlob(data);
+        return await this.uploadFile(meta, blob);
       }
       const boundary = `opensandbox_${Math.random()
         .toString(16)
