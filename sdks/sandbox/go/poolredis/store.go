@@ -89,16 +89,54 @@ local now_ms = tonumber(redis_time[1]) * 1000 + math.floor(tonumber(redis_time[2
 local min_remaining_ttl_ms = tonumber(ARGV[1]) or 0
 local cutoff_ms = now_ms + min_remaining_ttl_ms
 local discarded_alive = {}
+local pending = {}
+local count = 0
 local entries = redis.call('HGETALL', KEYS[2])
 for i = 1, #entries, 2 do
   local sandbox_id = entries[i]
   local exp = tonumber(entries[i + 1])
   if exp <= cutoff_ms then
-    redis.call('HDEL', KEYS[2], sandbox_id)
-    redis.call('LREM', KEYS[1], 0, sandbox_id)
+    -- Surface LREM permission and key type errors before deleting more hash fields.
+    if count == 0 then
+      redis.call('HDEL', KEYS[2], sandbox_id)
+      redis.call('LREM', KEYS[1], 0, sandbox_id)
+    else
+      pending[sandbox_id] = true
+    end
+    count = count + 1
     if exp > now_ms then
       table.insert(discarded_alive, sandbox_id)
     end
+  end
+end
+
+local function pop_expired_prefix()
+  -- A surviving head rules out a batch without copying the entire queue.
+  local head = redis.pcall('LRANGE', KEYS[1], 0, 0)
+  if head.err or not pending[head[1]] then
+    return false
+  end
+  -- Check the whole queue: a duplicate after a survivor also needs removal.
+  local ids = redis.call('LRANGE', KEYS[1], 0, -1)
+  local prefix = 0
+  for i, id in ipairs(ids) do
+    if pending[id] then
+      if i ~= prefix + 1 then
+        return false
+      end
+      prefix = i
+    end
+  end
+  -- LPOP with a count requires Redis 6.2 and may be denied by ACLs.
+  return not redis.pcall('LPOP', KEYS[1], prefix).err
+end
+
+-- Avoid copying the queue into Lua for small batches.
+local popped = count > 16 and pop_expired_prefix()
+for id in pairs(pending) do
+  redis.call('HDEL', KEYS[2], id)
+  if not popped then
+    redis.call('LREM', KEYS[1], 0, id)
   end
 end
 return discarded_alive

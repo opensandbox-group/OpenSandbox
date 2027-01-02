@@ -19,6 +19,8 @@ package poolredis
 import (
 	"context"
 	"errors"
+	"reflect"
+	"sort"
 	"strconv"
 	"sync"
 	"testing"
@@ -355,6 +357,62 @@ func TestRedisStore_ReapExpired(t *testing.T) {
 	}
 	if entries[0].SandboxID != "sb-survive" {
 		t.Fatalf("expected sb-survive, got %q", entries[0].SandboxID)
+	}
+}
+
+func TestRedisStore_ReapExpiredIdleWithMinTTL(t *testing.T) {
+	store := newRedisTestStore(t)
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name      string
+		before    int
+		survivors []string
+	}{
+		{"prefix", 32, []string{"first", "second"}},
+		{"mixed", 16, []string{"first", "second"}},
+		{"all", 32, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pool := t.Name()
+			t.Cleanup(func() { cleanupPool(t, store, pool) })
+			put := func(ttl time.Duration, ids []string) {
+				t.Helper()
+				if err := store.SetIdleEntryTTL(ctx, pool, ttl); err != nil {
+					t.Fatal(err)
+				}
+				for _, id := range ids {
+					if err := store.PutIdle(ctx, pool, id); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			near := make([]string, 32)
+			for i := range near {
+				near[i] = "sb-" + strconv.Itoa(i)
+			}
+			put(time.Minute, near[:tc.before])
+			put(time.Hour, tc.survivors)
+			put(time.Minute, near[tc.before:])
+
+			result, err := store.ReapExpiredIdleWithMinTTL(ctx, pool, time.Now(), 5*time.Minute)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sort.Strings(near)
+			sort.Strings(result.DiscardedAliveSandboxIDs)
+			if !reflect.DeepEqual(result.DiscardedAliveSandboxIDs, near) {
+				t.Fatalf("discarded IDs = %v, want %v", result.DiscardedAliveSandboxIDs, near)
+			}
+
+			// A stale queue entry would let the reinserted ID jump ahead of "new".
+			put(time.Hour, []string{"new", "sb-1"})
+			for _, want := range append(tc.survivors, "new", "sb-1", "") {
+				got, err := store.TryTakeIdle(ctx, pool)
+				if err != nil || got != want {
+					t.Fatalf("TryTakeIdle = %q, %v, want %q, nil", got, err, want)
+				}
+			}
+		})
 	}
 }
 
