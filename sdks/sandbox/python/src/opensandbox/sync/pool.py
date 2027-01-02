@@ -978,6 +978,19 @@ class SandboxPoolSync:
         asyncio.set_event_loop(loop)
         loop.run_forever()
 
+    @staticmethod
+    def _stop_warmup_loop(loop: asyncio.AbstractEventLoop) -> None:
+        # Runs on the warmup loop. A warmup cancelled before its first step gives
+        # up its token at once, but its task may still be on the loop. Stop only
+        # when such tasks are done, or closing the loop would destroy them.
+        tasks = asyncio.all_tasks(loop)
+        if not tasks:
+            loop.stop()
+            return
+        asyncio.gather(*tasks, return_exceptions=True).add_done_callback(
+            lambda _: loop.stop()
+        )
+
     def _warmup_done(self, future: Future[None], token: int) -> None:
         with self._warming_lock:
             self._warmup_futures.discard(future)
@@ -1641,7 +1654,7 @@ class SandboxPoolSync:
                     f"Pool shutdown leaving warmup loop running for in-flight warmup: pool_name={self._config.pool_name} outstanding_warmups={len(outstanding_tokens)}"
                 )
             elif loop is not None:
-                loop.call_soon_threadsafe(loop.stop)
+                loop.call_soon_threadsafe(self._stop_warmup_loop, loop)
                 if (
                     loop_thread is not None
                     and loop_thread is not threading.current_thread()
