@@ -265,6 +265,13 @@ _SENTINEL_SECRET = "super-secret-value"
 _MALFORMED_VAULT_RESPONSES = [
     pytest.param(200, b"not-json", ValueError, "invalid JSON", id="invalid-json"),
     pytest.param(200, b"\xff\xfe", ValueError, "invalid JSON", id="invalid-utf8"),
+    pytest.param(
+        200,
+        b"[" * 5000 + b"]" * 5000,
+        RecursionError,
+        "invalid JSON",
+        id="deeply-nested-json",
+    ),
     pytest.param(200, b"", type(None), "empty response", id="empty-200"),
     pytest.param(204, b"", type(None), "empty response", id="no-content-204"),
     pytest.param(

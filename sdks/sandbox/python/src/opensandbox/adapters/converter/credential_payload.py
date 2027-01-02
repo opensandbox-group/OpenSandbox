@@ -65,7 +65,7 @@ def decode_vault_response(
         )
     try:
         payload = response.json()
-    except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError, RecursionError) as exc:
         raise SandboxApiException(
             message=f"{operation} failed: invalid JSON response",
             cause=exc,
