@@ -312,15 +312,28 @@ func (r *SandboxSnapshotReconciler) handleDeletion(ctx context.Context, snapshot
 	return ctrl.Result{}, nil
 }
 
+func isOwnedRunningPod(pod *corev1.Pod, bs *sandboxv1alpha1.BatchSandbox) bool {
+	return pod.Status.Phase == corev1.PodRunning &&
+		pod.DeletionTimestamp == nil &&
+		bs.UID != "" &&
+		metav1.IsControlledBy(pod, bs)
+}
+
 // findPodForSandbox returns (nil, nil) only when the lookups found no running Pod.
 // Read errors must reach the reconciler so a temporary failure cannot fail the snapshot.
 func (r *SandboxSnapshotReconciler) findPodForSandbox(ctx context.Context, bs *sandboxv1alpha1.BatchSandbox, namespace string) (*corev1.Pod, error) {
-	getRunningPod := func(name string) (*corev1.Pod, error) {
+	getRunningPod := func(name string, requireControlled bool) (*corev1.Pod, error) {
 		pod := &corev1.Pod{}
 		if err := r.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, pod); err != nil {
 			return nil, client.IgnoreNotFound(err)
 		}
-		if pod.Status.Phase != corev1.PodRunning {
+		if requireControlled {
+			if !isOwnedRunningPod(pod, bs) {
+				return nil, nil
+			}
+			return pod, nil
+		}
+		if pod.Status.Phase != corev1.PodRunning || pod.DeletionTimestamp != nil {
 			return nil, nil
 		}
 		return pod, nil
@@ -328,7 +341,7 @@ func (r *SandboxSnapshotReconciler) findPodForSandbox(ctx context.Context, bs *s
 
 	if alloc, err := parseSandboxAllocation(bs); err == nil {
 		for _, name := range alloc.Pods {
-			if pod, err := getRunningPod(name); err != nil || pod != nil {
+			if pod, err := getRunningPod(name, false); err != nil || pod != nil {
 				return pod, err
 			}
 		}
@@ -342,12 +355,12 @@ func (r *SandboxSnapshotReconciler) findPodForSandbox(ctx context.Context, bs *s
 		return nil, fmt.Errorf("failed to list pods: %w", err)
 	}
 	for i := range podList.Items {
-		if podList.Items[i].Status.Phase == corev1.PodRunning {
+		if isOwnedRunningPod(&podList.Items[i], bs) {
 			return &podList.Items[i], nil
 		}
 	}
 
-	return getRunningPod(batchSandboxPodName(bs, batchSandboxFirstPodIndex))
+	return getRunningPod(batchSandboxPodName(bs, batchSandboxFirstPodIndex), true)
 }
 
 func snapshotImageTag(snapshot *sandboxv1alpha1.SandboxSnapshot, bs *sandboxv1alpha1.BatchSandbox) string {

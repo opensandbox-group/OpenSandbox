@@ -166,11 +166,19 @@ func TestSandboxSnapshotHandlePending_ImageURITemplate(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			controller := true
-			bs := &sandboxv1alpha1.BatchSandbox{ObjectMeta: metav1.ObjectMeta{Name: "sandbox", Namespace: "team", Generation: 3}}
+			bs := &sandboxv1alpha1.BatchSandbox{ObjectMeta: metav1.ObjectMeta{Name: "sandbox", Namespace: "team", Generation: 3, UID: "sandbox-uid"}}
 			pod := &corev1.Pod{
-				ObjectMeta: metav1.ObjectMeta{Name: "source", Namespace: "team", UID: "pod-uid", Labels: map[string]string{labelBatchSandboxNameKey: bs.Name}},
-				Spec:       corev1.PodSpec{NodeName: "node", Containers: []corev1.Container{{Name: "main"}, {Name: "sidecar"}}},
-				Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "source",
+					Namespace: "team",
+					UID:       "pod-uid",
+					Labels:    map[string]string{labelBatchSandboxNameKey: bs.Name},
+					OwnerReferences: []metav1.OwnerReference{
+						*metav1.NewControllerRef(bs, sandboxv1alpha1.GroupVersion.WithKind("BatchSandbox")),
+					},
+				},
+				Spec:   corev1.PodSpec{NodeName: "node", Containers: []corev1.Container{{Name: "main"}, {Name: "sidecar"}}},
+				Status: corev1.PodStatus{Phase: corev1.PodRunning},
 			}
 			if tc.qemu {
 				pod.Annotations = map[string]string{
@@ -265,11 +273,15 @@ func TestSandboxSnapshotHandlePending_RetriesStatusUpdateErrors(t *testing.T) {
 		{name: "existing commit Job", existingJob: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			bs := &sandboxv1alpha1.BatchSandbox{ObjectMeta: metav1.ObjectMeta{Name: "sandbox", Namespace: "team"}}
+			bs := &sandboxv1alpha1.BatchSandbox{ObjectMeta: metav1.ObjectMeta{Name: "sandbox", Namespace: "team", UID: "sandbox-uid"}}
 			pod := &corev1.Pod{
 				ObjectMeta: metav1.ObjectMeta{
-					Name: "source", Namespace: "team",
-					Labels: map[string]string{labelBatchSandboxNameKey: bs.Name},
+					Name:      "source",
+					Namespace: "team",
+					Labels:    map[string]string{labelBatchSandboxNameKey: bs.Name},
+					OwnerReferences: []metav1.OwnerReference{
+						*metav1.NewControllerRef(bs, sandboxv1alpha1.GroupVersion.WithKind("BatchSandbox")),
+					},
 				},
 				Spec:   corev1.PodSpec{NodeName: "node", Containers: []corev1.Container{{Name: "main"}}},
 				Status: corev1.PodStatus{Phase: corev1.PodRunning},

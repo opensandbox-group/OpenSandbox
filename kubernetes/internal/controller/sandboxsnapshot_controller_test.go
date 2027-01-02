@@ -826,7 +826,7 @@ func TestSnapshotSourceLookup(t *testing.T) {
 	// Seed acknowledged Pending snapshots before starting the manager. This
 	// keeps finalizer and generation updates from masking a missing retry.
 	for _, tc := range cases {
-		bs := &sandboxv1alpha1.BatchSandbox{ObjectMeta: metav1.ObjectMeta{Name: tc.name, Namespace: "default"}}
+		bs := &sandboxv1alpha1.BatchSandbox{ObjectMeta: metav1.ObjectMeta{Name: tc.name, Namespace: "default", UID: types.UID(tc.name + "-uid")}}
 		podName := tc.name + "-0"
 		if tc.name == "allocated" {
 			bs.Spec.PoolRef = "pool"
@@ -840,6 +840,9 @@ func TestSnapshotSourceLookup(t *testing.T) {
 			pod := &corev1.Pod{
 				ObjectMeta: metav1.ObjectMeta{Name: podName, Namespace: bs.Namespace},
 				Spec:       corev1.PodSpec{NodeName: "node", Containers: []corev1.Container{{Name: "main", Image: "test"}}},
+			}
+			if tc.name != "allocated" {
+				require.NoError(t, ctrl.SetControllerReference(bs, pod, mgr.GetScheme()))
 			}
 			require.NoError(t, live.Create(ctx, pod))
 			pod.Status.Phase = corev1.PodRunning
@@ -1217,6 +1220,7 @@ func TestSandboxSnapshotHandlePending_PublicSnapshotUsesSnapshotIDTag(t *testing
 			Name:       "test-bs",
 			Namespace:  "default",
 			Generation: 7,
+			UID:        types.UID("test-bs-uid"),
 		},
 		Spec: sandboxv1alpha1.BatchSandboxSpec{
 			Template: &corev1.PodTemplateSpec{
@@ -1234,6 +1238,9 @@ func TestSandboxSnapshotHandlePending_PublicSnapshotUsesSnapshotIDTag(t *testing
 			Namespace: "default",
 			Labels: map[string]string{
 				labelBatchSandboxNameKey: "test-bs",
+			},
+			OwnerReferences: []metav1.OwnerReference{
+				*metav1.NewControllerRef(bs, sandboxv1alpha1.GroupVersion.WithKind("BatchSandbox")),
 			},
 		},
 		Spec: corev1.PodSpec{
@@ -1512,9 +1519,16 @@ func snapshotFilterFixture(names ...string) (*sandboxv1alpha1.BatchSandbox, *cor
 		bs.Spec.Template.Spec.Containers = append(bs.Spec.Template.Spec.Containers, corev1.Container{Name: name, Image: name + ":v1"})
 	}
 	pod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: bs.Name + "-0", Namespace: bs.Namespace, UID: "source-uid"},
-		Spec:       corev1.PodSpec{NodeName: "node-a", Containers: bs.Spec.Template.Spec.Containers},
-		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      bs.Name + "-0",
+			Namespace: bs.Namespace,
+			UID:       "source-uid",
+			OwnerReferences: []metav1.OwnerReference{
+				*metav1.NewControllerRef(bs, sandboxv1alpha1.GroupVersion.WithKind("BatchSandbox")),
+			},
+		},
+		Spec:   corev1.PodSpec{NodeName: "node-a", Containers: bs.Spec.Template.Spec.Containers},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
 	}
 	snapshot := &sandboxv1alpha1.SandboxSnapshot{
 		ObjectMeta: metav1.ObjectMeta{Name: "osb-snap-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Namespace: bs.Namespace},
@@ -1823,4 +1837,132 @@ func TestSandboxSnapshotHandlePending_RetriesFilterFailureStatusUpdateError(t *t
 	_, err = r.handlePending(context.Background(), snapshot)
 	require.NoError(t, err)
 	requireSnapshotFilterFailure(t, r, snapshot, "primary workload")
+}
+
+func TestSandboxSnapshotFindPodForSandbox_IgnoresPreviousSameNameBatchSandboxPod(t *testing.T) {
+	oldBS := &sandboxv1alpha1.BatchSandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "same-name",
+			Namespace: "default",
+			UID:       types.UID("old-sandbox-uid"),
+		},
+	}
+	newBS := &sandboxv1alpha1.BatchSandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "same-name",
+			Namespace: "default",
+			UID:       types.UID("new-sandbox-uid"),
+		},
+	}
+	makePod := func(name string, owner *sandboxv1alpha1.BatchSandbox) *corev1.Pod {
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: "default",
+				UID:       types.UID(name + "-uid"),
+				Labels: map[string]string{
+					labelBatchSandboxNameKey: "same-name",
+				},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+		if owner != nil {
+			pod.OwnerReferences = []metav1.OwnerReference{
+				*metav1.NewControllerRef(owner, sandboxv1alpha1.GroupVersion.WithKind("BatchSandbox")),
+			}
+		}
+		return pod
+	}
+
+	t.Run("skips previous instance pod in list lookup", func(t *testing.T) {
+		oldPod := makePod("same-name-0", oldBS)
+		currentPod := makePod("z-current-0", newBS)
+		uncontrolledPod := makePod("a-uncontrolled-0", nil)
+		r := newTestSnapshotReconciler(newBS, uncontrolledPod, oldPod, currentPod)
+
+		got, err := r.findPodForSandbox(context.Background(), newBS, "default")
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		assert.Equal(t, "z-current-0", got.Name)
+	})
+
+	t.Run("rejects previous instance pod on fallback name lookup", func(t *testing.T) {
+		oldPod := makePod("same-name-0", oldBS)
+		r := newTestSnapshotReconciler(newBS, oldPod)
+
+		got, err := r.findPodForSandbox(context.Background(), newBS, "default")
+		require.NoError(t, err)
+		assert.Nil(t, got)
+	})
+
+	t.Run("rejects uncontrolled pod matching name and label", func(t *testing.T) {
+		uncontrolledPod := makePod("same-name-0", nil)
+		r := newTestSnapshotReconciler(newBS, uncontrolledPod)
+
+		got, err := r.findPodForSandbox(context.Background(), newBS, "default")
+		require.NoError(t, err)
+		assert.Nil(t, got)
+	})
+}
+
+func TestSandboxSnapshotFindPodForSandbox_IgnoresTerminatingPods(t *testing.T) {
+	now := metav1.Now()
+	bs := &sandboxv1alpha1.BatchSandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "same-name",
+			Namespace: "default",
+			UID:       types.UID("current-uid"),
+		},
+	}
+
+	t.Run("skips terminating dedicated pod", func(t *testing.T) {
+		terminating := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              "same-name-0",
+				Namespace:         "default",
+				UID:               types.UID("terminating-uid"),
+				Finalizers:        []string{"test.opensandbox.io/finalizer"},
+				DeletionTimestamp: &now,
+				Labels:            map[string]string{labelBatchSandboxNameKey: bs.Name},
+				OwnerReferences: []metav1.OwnerReference{
+					*metav1.NewControllerRef(bs, sandboxv1alpha1.GroupVersion.WithKind("BatchSandbox")),
+				},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+		r := newTestSnapshotReconciler(bs, terminating)
+
+		got, err := r.findPodForSandbox(context.Background(), bs, "default")
+		require.NoError(t, err)
+		assert.Nil(t, got)
+	})
+
+	t.Run("skips terminating pooled pod while accepting running pooled pod", func(t *testing.T) {
+		pooledBS := bs.DeepCopy()
+		setSandboxAllocation(pooledBS, sandboxAllocation{Pods: []string{"pool-term", "pool-live"}})
+		terminatingPoolPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              "pool-term",
+				Namespace:         "default",
+				UID:               types.UID("pool-term-uid"),
+				Finalizers:        []string{"test.opensandbox.io/finalizer"},
+				DeletionTimestamp: &now,
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+		livePoolPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "pool-live",
+				Namespace: "default",
+				UID:       types.UID("pool-live-uid"),
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+		r := newTestSnapshotReconciler(pooledBS, terminatingPoolPod, livePoolPod)
+
+		got, err := r.findPodForSandbox(context.Background(), pooledBS, "default")
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		assert.Equal(t, "pool-live", got.Name)
+	})
 }
