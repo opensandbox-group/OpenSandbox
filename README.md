@@ -294,3 +294,5 @@ Pin production images by digest and check the [release verification guide](docs/
 OpenSandbox is a project of the [Agentic AI Foundation (AAIF)](https://aaif.io/projects/opensandbox), governed under its [Technical Charter](CHARTER.md) and [Project Governance](GOVERNANCE.md) (see [Maintainers](MAINTAINERS.md)).
 
 Code is licensed under the [Apache 2.0 License](LICENSE). See the [contribution guide](CONTRIBUTING.md#license) for documentation licensing and contribution terms, and [SECURITY.md](SECURITY.md) for vulnerability reporting.
+
+<!-- Temporary publisher verification 1. Do not merge. -->
