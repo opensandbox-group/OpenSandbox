@@ -23,7 +23,7 @@ level = "DEBUG"
 
 [runtime]
 type = "docker"
-execd_image = "opensandbox/execd:release-1.3.1"
+execd_image = "opensandbox/execd:release-1.3.2"
 
 [docker]
 network_mode = "bridge"
