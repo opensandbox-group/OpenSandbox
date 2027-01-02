@@ -101,20 +101,14 @@ async def delete_sandbox(
     require_tenant_session(payload)
     client = LifecycleClient(get_settings())
     api_key = tenant_api_key(payload)
-    final_sandbox: dict | None = None
-    get_resp = await client.request(api_key, "GET", f"/sandboxes/{sandbox_id}")
-    if get_resp.status_code < 400:
-        try:
-            final_sandbox = get_resp.json()
-        except Exception:
-            final_sandbox = None
+    final_sandbox = await history_tasks.fetch_final_sandbox(client, api_key, sandbox_id)
     resp = await client.request(api_key, "DELETE", f"/sandboxes/{sandbox_id}")
     if resp.status_code < 400:
         history_tasks.schedule_mark_deleted(
             sandbox_id,
             tenant=str(payload.get("tenant") or ""),
             namespace=str(payload.get("namespace") or ""),
-            final_sandbox=final_sandbox if isinstance(final_sandbox, dict) else None,
+            final_sandbox=final_sandbox,
         )
     return await passthrough_json(resp)
 
