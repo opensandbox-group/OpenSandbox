@@ -15,11 +15,16 @@
 #
 from __future__ import annotations
 
+from contextlib import aclosing
 from datetime import datetime, timezone
 
+import httpx
 import pytest
 
 from opensandbox.adapters.sandboxes_adapter import SandboxesAdapter
+from opensandbox.api.lifecycle.api.templates import list_templates
+from opensandbox.api.lifecycle.client import Client
+from opensandbox.api.lifecycle.models.error_response import ErrorResponse
 from opensandbox.config import ConnectionConfig
 from opensandbox.config.connection_sync import ConnectionConfigSync
 from opensandbox.exceptions import SandboxApiException
@@ -173,6 +178,68 @@ async def test_get_template_converts_succeeded_status(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_generated_list_templates_parses_bad_request(
+    strict: bool, use_async: bool
+) -> None:
+    payload = {"code": "INVALID_METADATA_FORMAT", "message": "Invalid metadata format"}
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        assert request.url.path == "/v1/templates"
+        return httpx.Response(400, json=payload)
+
+    client = Client(
+        base_url="http://sandbox.test/v1",
+        raise_on_unexpected_status=strict,
+        httpx_args={"transport": httpx.MockTransport(handle)},
+    )
+    if use_async:
+        async with client:
+            response = await list_templates.asyncio_detailed(
+                client=client, metadata="env=prod&broken"
+            )
+    else:
+        with client:
+            response = list_templates.sync_detailed(client=client, metadata="env=prod&broken")
+
+    assert response.status_code == 400
+    assert isinstance(response.parsed, ErrorResponse)
+    assert response.parsed.to_dict() == payload
+
+
+def test_generated_list_templates_preserves_plain_text_400_in_strict_mode() -> None:
+    transport = httpx.MockTransport(
+        lambda _: httpx.Response(400, text="Proxy rejected request")
+    )
+    with Client(
+        base_url="http://sandbox.test/v1",
+        raise_on_unexpected_status=True,
+        httpx_args={"transport": transport},
+    ) as client:
+        response = list_templates.sync_detailed(client=client)
+
+    assert response.status_code == 400
+    assert response.parsed is None
+    assert response.content == b"Proxy rejected request"
+
+
+@pytest.mark.asyncio
+async def test_list_templates_preserves_bad_request_error_code() -> None:
+    payload = {"code": "INVALID_METADATA_FORMAT", "message": "Invalid metadata format"}
+    transport = httpx.MockTransport(lambda _: httpx.Response(400, json=payload))
+    config = ConnectionConfig(domain="sandbox.test", transport=transport)
+
+    async with transport, aclosing(SandboxesAdapter(config)) as adapter:
+        with pytest.raises(SandboxApiException) as exc_info:
+            await adapter.list_templates(TemplateFilter(metadata={"env": "prod"}))
+
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.error.code == "INVALID_METADATA_FORMAT"
+
+
+@pytest.mark.asyncio
 async def test_list_templates_joins_metadata_and_converts_pagination(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -307,8 +374,6 @@ async def test_delete_template_calls_openapi(monkeypatch: pytest.MonkeyPatch) ->
 async def test_create_template_conflict_maps_to_sandbox_exception(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from opensandbox.api.lifecycle.models.error_response import ErrorResponse
-
     async def _fake_asyncio_detailed(*, client, body):
         return _Resp(
             status_code=409,

@@ -3460,6 +3460,7 @@ export interface operations {
                     "application/json": components["schemas"]["ListFsbTemplatesResponse"];
                 };
             };
+            400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
             501: components["responses"]["InternalServerError"];
         };
