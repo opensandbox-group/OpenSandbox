@@ -33,7 +33,7 @@ import (
 // QueryResult represents a SQL query response.
 type QueryResult struct {
 	Columns []string `json:"columns,omitempty"`
-	Rows    [][]any  `json:"rows,omitempty"`
+	Rows    [][]any  `json:"rows"`
 	Error   string   `json:"error,omitempty"`
 }
 
@@ -78,7 +78,7 @@ func (c *Controller) executeSelectSQLQuery(ctx context.Context, request *Execute
 		return nil
 	}
 
-	var result [][]any
+	result := [][]any{} // not nil, so that no rows is written as []
 	values := make([]any, len(columns))
 	scanArgs := make([]any, len(columns))
 	for i := range values {

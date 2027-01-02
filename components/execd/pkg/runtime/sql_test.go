@@ -90,6 +90,28 @@ func TestExecuteSelectSQLQuery_Success(t *testing.T) {
 	require.Equal(t, "bob", qr.Rows[1][1])
 }
 
+func TestExecuteSelectSQLQuery_KeepsRowsWhenEmpty(t *testing.T) {
+	c := NewController("", "")
+	c.db = newStubDB(t, &stubDriver{columns: []string{"id", "name"}})
+
+	var gotResult map[string]any
+	req := &ExecuteCodeRequest{
+		Code: "SELECT * FROM users WHERE id = 0",
+		Hooks: ExecuteResultHook{
+			OnExecuteResult: func(result map[string]any, _ int) {
+				gotResult = result
+			},
+			OnExecuteError: func(err *execute.ErrorOutput) {
+				t.Errorf("unexpected error hook: %v", err)
+			},
+			OnExecuteComplete: func(time.Duration) {},
+		},
+	}
+
+	require.NoError(t, c.executeSelectSQLQuery(context.Background(), req))
+	require.Equal(t, `{"columns":["id","name"],"rows":[]}`, gotResult["text/plain"])
+}
+
 func TestExecuteSelectSQLQuery_RendersByteColumnsAsText(t *testing.T) {
 	driver := &stubDriver{
 		columns: []string{"id", "name", "note"},
