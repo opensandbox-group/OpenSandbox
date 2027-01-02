@@ -108,6 +108,8 @@ class EndpointCache:
         if not is_owner:
             inf.event.wait()
             if inf.error is not None:
+                # Coalesced waiters intentionally re-raise the owner's exception instance
+                # across threads (sharing __traceback__), matching AsyncEndpointCache.
                 raise inf.error
             return inf.result.model_copy(deep=True)  # type: ignore[union-attr]
 
@@ -129,13 +131,12 @@ class EndpointCache:
 
 
 class _InflightEntry:
-    __slots__ = ("event", "result", "error", "owner")
+    __slots__ = ("event", "result", "error")
 
     def __init__(self) -> None:
         self.event = threading.Event()
         self.result: SandboxEndpoint | None = None
         self.error: BaseException | None = None
-        self.owner: bool = False
 
 
 class _FetchCancelled(Exception):
