@@ -32,6 +32,7 @@ import (
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -1293,6 +1294,98 @@ func TestContinueResume_UsesPatchedTemplateWhenCacheReturnsStaleObject(t *testin
 	assert.Equal(t, "", bs.Spec.PoolRef)
 	require.NotNil(t, bs.Spec.Replicas)
 	assert.Equal(t, int32(1), *bs.Spec.Replicas)
+}
+
+func TestReconcile_ResumeRollbackRetriesBeforeScaling(t *testing.T) {
+	testEnvironment := &envtest.Environment{
+		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "crd", "bases")},
+		ErrorIfCRDPathMissing: true,
+		BinaryAssetsDirectory: getFirstFoundEnvTestBinaryDir(),
+	}
+	config, err := testEnvironment.Start()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, testEnvironment.Stop()) })
+
+	api, err := client.NewWithWatch(config, client.Options{Scheme: testscheme})
+	require.NoError(t, err)
+	// Use the controller's owner index for Pod lists, and read status directly
+	// from the API server so each retry observes the previous write.
+	podCache, err := cache.New(config, cache.Options{Scheme: testscheme})
+	require.NoError(t, err)
+	require.NoError(t, fieldindex.RegisterFieldIndexes(podCache))
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- podCache.Start(ctx) }()
+	t.Cleanup(func() { cancel(); require.NoError(t, <-done) })
+	require.True(t, podCache.WaitForCacheSync(ctx))
+
+	for _, scenario := range []string{"unavailable", "conflict"} {
+		t.Run(scenario, func(t *testing.T) {
+			bs := &sandboxv1alpha1.BatchSandbox{
+				ObjectMeta: metav1.ObjectMeta{Name: "resume-" + scenario, Namespace: "default"},
+				Spec: sandboxv1alpha1.BatchSandboxSpec{
+					Replicas: ptr.To(int32(1)),
+					Pause:    ptr.To(false),
+					Template: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+						Containers: []corev1.Container{{Name: "main", Image: "busybox:original"}},
+					}},
+				},
+			}
+			require.NoError(t, api.Create(ctx, bs))
+			bs.Status.Phase = sandboxv1alpha1.BatchSandboxPhaseResuming
+			bs.Status.PauseObservedGeneration = bs.Generation
+			require.NoError(t, api.Status().Update(ctx, bs))
+			key := client.ObjectKeyFromObject(bs)
+			blockRollback := true
+			cl := interceptor.NewClient(api, interceptor.Funcs{
+				List: func(ctx context.Context, _ client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					return podCache.List(ctx, list, opts...)
+				},
+				SubResourceUpdate: func(ctx context.Context, c client.Client, name string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+					if blockRollback && obj.(*sandboxv1alpha1.BatchSandbox).Status.Phase == sandboxv1alpha1.BatchSandboxPhasePaused {
+						if scenario == "unavailable" {
+							return apierrors.NewServiceUnavailable("rollback temporarily unavailable")
+						}
+						// Advance the resourceVersion between the read and the status write.
+						latest := &sandboxv1alpha1.BatchSandbox{}
+						require.NoError(t, api.Get(ctx, key, latest))
+						latest.Annotations = map[string]string{"test.example.com/previous": latest.ResourceVersion}
+						require.NoError(t, api.Update(ctx, latest))
+					}
+					return c.SubResource(name).Update(ctx, obj, opts...)
+				},
+			})
+			r := &BatchSandboxReconciler{
+				Client: cl, APIReader: api, Scheme: testscheme, Recorder: record.NewFakeRecorder(10),
+				StatusRVExpectation: expectations.NewResourceVersionExpectation(),
+			}
+			req := ctrl.Request{NamespacedName: key}
+			assertNoPod := func() {
+				t.Helper()
+				podKey := client.ObjectKey{Namespace: bs.Namespace, Name: batchSandboxPodName(bs, batchSandboxFirstPodIndex)}
+				err := api.Get(ctx, podKey, &corev1.Pod{})
+				assert.True(t, apierrors.IsNotFound(err), "unexpected Pod lookup result: %v", err)
+			}
+			_, err := r.Reconcile(ctx, req)
+			if scenario == "unavailable" {
+				assert.True(t, apierrors.IsServiceUnavailable(err), "got %v", err)
+			} else {
+				assert.True(t, apierrors.IsConflict(err), "got %v", err)
+			}
+			assertNoPod()
+			require.NoError(t, api.Get(ctx, key, bs))
+			assert.Equal(t, sandboxv1alpha1.BatchSandboxPhaseResuming, bs.Status.Phase)
+			assert.False(t, hasTrueBatchSandboxCondition(bs.Status.Conditions, sandboxv1alpha1.BatchSandboxConditionResumeFailed))
+
+			blockRollback = false
+			_, err = r.Reconcile(ctx, req)
+			require.NoError(t, err)
+			assertNoPod()
+			require.NoError(t, api.Get(ctx, key, bs))
+			assert.Equal(t, sandboxv1alpha1.BatchSandboxPhasePaused, bs.Status.Phase)
+			assert.True(t, hasTrueBatchSandboxCondition(bs.Status.Conditions, sandboxv1alpha1.BatchSandboxConditionResumeFailed))
+		})
+	}
 }
 
 func TestContinueResume_SnapshotNotFound(t *testing.T) {
