@@ -61,6 +61,14 @@ function utf8ByteLength(text: string): number {
   return new TextEncoder().encode(text).byteLength;
 }
 
+function parseTailCursorHeader(raw: string | null): number | undefined {
+  if (raw == null) return undefined;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return undefined;
+  const parsed = Number(trimmed);
+  return Number.isSafeInteger(parsed) ? parsed : undefined;
+}
+
 export interface IsolatedSessionsAdapterOptions {
   baseUrl: string;
   fetch?: typeof fetch;
@@ -324,12 +332,8 @@ export class IsolatedSessionsAdapter implements IsolationService {
     }
 
     const text = await res.text();
-    const headerValue = res.headers.get(TAIL_CURSOR_HEADER);
-    const parsedHeader = headerValue != null ? Number(headerValue) : NaN;
-    const nextCursor =
-      Number.isInteger(parsedHeader) && parsedHeader >= 0
-        ? parsedHeader
-        : cursor + utf8ByteLength(text);
+    const parsedHeader = parseTailCursorHeader(res.headers.get(TAIL_CURSOR_HEADER));
+    const nextCursor = parsedHeader ?? cursor + utf8ByteLength(text);
     return { text, cursor: nextCursor };
   }
 

@@ -35,6 +35,14 @@ function joinUrl(baseUrl: string, pathname: string): string {
   return `${base}${path}`;
 }
 
+function parseTailCursorHeader(raw: string | null): number | undefined {
+  if (raw == null) return undefined;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return undefined;
+  const parsed = Number(trimmed);
+  return Number.isSafeInteger(parsed) ? parsed : undefined;
+}
+
 /** Request body for POST /command (from generated spec; includes uid, gid, envs). */
 type ApiRunCommandRequest = Omit<
   ExecdPaths["/command"]["post"]["requestBody"]["content"]["application/json"],
@@ -351,10 +359,9 @@ export class CommandsAdapter implements ExecdCommands {
     }
 
     const cursorHeader = response.headers.get("EXECD-COMMANDS-TAIL-CURSOR");
-    const parsedCursor = cursorHeader != null && cursorHeader !== "" ? Number(cursorHeader) : undefined;
     return {
       content,
-      cursor: Number.isFinite(parsedCursor ?? NaN) ? parsedCursor : undefined,
+      cursor: parseTailCursorHeader(cursorHeader),
     };
   }
 
