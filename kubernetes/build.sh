@@ -28,6 +28,11 @@ PUSH=${PUSH:-true}
 GHCR_REPO=${GHCR_REPO:-}
 BUILD_METADATA_FILE=${BUILD_METADATA_FILE:-build/${COMPONENT}-image-metadata.json}
 BUILD_ARGS=()
+# IMAGE_REVISION (the release workflow sets it) records the source commit, so a
+# reused image can prove which commit it was built from.
+if [[ -n "${IMAGE_REVISION:-}" ]]; then
+  BUILD_ARGS+=(--label "org.opencontainers.image.revision=${IMAGE_REVISION}")
+fi
 for name in GOFLAGS LDFLAGS CGO_ENABLED CC CXX CFLAGS CXXFLAGS CGO_CFLAGS CGO_CXXFLAGS CGO_LDFLAGS APT_MIRROR; do
     build_arg_if_set "${name}"
 done
