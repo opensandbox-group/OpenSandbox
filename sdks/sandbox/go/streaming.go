@@ -163,6 +163,7 @@ func streamSSE(ctx context.Context, resp *http.Response, handler EventHandler) e
 // a complete event when the server keeps the stream open without more data.
 func splitSSELines(readErr func() error) bufio.SplitFunc {
 	skipLF := false
+	scanned := 0
 	return func(data []byte, atEOF bool) (advance int, token []byte, err error) {
 		start := 0
 		if skipLF && len(data) > 0 {
@@ -171,20 +172,23 @@ func splitSSELines(readErr func() error) bufio.SplitFunc {
 				start = 1
 			}
 		}
-		for i := start; i < len(data); i++ {
+		// Scanner retains the unfinished line across reads. Only scan the
+		// newly appended bytes, excluding any LF consumed after a CR.
+		for i := start + scanned; i < len(data); i++ {
 			switch data[i] {
-			case '\r':
-				skipLF = true
-				return i + 1, data[start:i], nil
-			case '\n':
+			case '\r', '\n':
+				scanned = 0
+				skipLF = data[i] == '\r'
 				return i + 1, data[start:i], nil
 			}
 		}
 		// Scanner sets atEOF for read errors too. Only a clean EOF can
 		// terminate a line without a delimiter.
 		if atEOF && len(data) > start && readErr() == nil {
+			scanned = 0
 			return len(data), data[start:], nil
 		}
+		scanned = len(data) - start
 		return start, nil, nil
 	}
 }
