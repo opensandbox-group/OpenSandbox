@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 )
 
 type Client struct {
@@ -89,7 +90,7 @@ func (c *Client) ListKernels() ([]*Kernel, error) {
 }
 
 func (c *Client) GetKernel(kernelId string) (*Kernel, error) {
-	url := fmt.Sprintf("%s/api/kernels/%s", c.baseURL, kernelId)
+	url := fmt.Sprintf("%s/api/kernels/%s", c.baseURL, url.PathEscape(kernelId))
 
 	resp, err := c.httpClient.Get(url)
 	if err != nil {
@@ -156,7 +157,7 @@ func (c *Client) StartKernel(name string) (*Kernel, error) {
 }
 
 func (c *Client) RestartKernel(kernelId string) (bool, error) {
-	url := fmt.Sprintf("%s/api/kernels/%s/restart", c.baseURL, kernelId)
+	url := fmt.Sprintf("%s/api/kernels/%s/restart", c.baseURL, url.PathEscape(kernelId))
 
 	req, err := http.NewRequest(http.MethodPost, url, nil)
 	if err != nil {
@@ -188,7 +189,7 @@ func (c *Client) RestartKernel(kernelId string) (bool, error) {
 }
 
 func (c *Client) InterruptKernel(kernelId string) error {
-	url := fmt.Sprintf("%s/api/kernels/%s/interrupt", c.baseURL, kernelId)
+	url := fmt.Sprintf("%s/api/kernels/%s/interrupt", c.baseURL, url.PathEscape(kernelId))
 
 	req, err := http.NewRequest(http.MethodPost, url, nil)
 	if err != nil {

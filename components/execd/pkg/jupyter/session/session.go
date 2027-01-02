@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 )
 
 // ErrSessionNotFound reports that Jupyter has no session with the given ID.
@@ -67,7 +68,7 @@ func (c *Client) ListSessions() ([]*Session, error) {
 }
 
 func (c *Client) GetSession(sessionId string) (*Session, error) {
-	url := fmt.Sprintf("%s/api/sessions/%s", c.baseURL, sessionId)
+	url := fmt.Sprintf("%s/api/sessions/%s", c.baseURL, url.PathEscape(sessionId))
 
 	resp, err := c.httpClient.Get(url)
 	if err != nil {
@@ -139,7 +140,7 @@ func (c *Client) CreateSession(name, ipynb, kernel string) (*Session, error) {
 }
 
 func (c *Client) DeleteSession(sessionId string) error {
-	url := fmt.Sprintf("%s/api/sessions/%s", c.baseURL, sessionId)
+	url := fmt.Sprintf("%s/api/sessions/%s", c.baseURL, url.PathEscape(sessionId))
 
 	req, err := http.NewRequest(http.MethodDelete, url, nil)
 	if err != nil {

@@ -130,23 +130,23 @@ func (c *Client) DeleteSession(sessionId string) error {
 	return c.sessionClient.DeleteSession(sessionId)
 }
 
-func (c *Client) ConnectToKernel(kernelId string) error {
-	parsedURL, err := url.Parse(normalizeBaseURL(c.BaseURL))
+func buildKernelChannelsURL(baseURL, kernelID, sessionID, token string) (string, error) {
+	parsedURL, err := url.Parse(normalizeBaseURL(baseURL))
 	if err != nil {
-		return fmt.Errorf("invalid base URL: %w", err)
+		return "", fmt.Errorf("invalid base URL: %w", err)
 	}
 
 	scheme := "ws"
-	if strings.EqualFold(parsedURL.Scheme, "https") || strings.EqualFold(parsedURL.Scheme, "wss") {
+	if parsedURL.Scheme == "https" || parsedURL.Scheme == "wss" {
 		scheme = "wss"
 	}
 
 	query := url.Values{}
-	if sessionID := c.executeClient.SessionID(); sessionID != "" {
+	if sessionID != "" {
 		query.Set("session_id", sessionID)
 	}
-	if c.Auth != nil && c.Auth.Token != "" {
-		query.Set("token", c.Auth.Token)
+	if token != "" {
+		query.Set("token", token)
 	}
 
 	basePath := parsedURL.Path
@@ -158,12 +158,30 @@ func (c *Client) ConnectToKernel(kernelId string) error {
 	wsURL := url.URL{
 		Scheme:   scheme,
 		Host:     parsedURL.Host,
-		Path:     basePath + "/api/kernels/" + kernelId + "/channels",
-		RawPath:  baseEscapedPath + "/api/kernels/" + url.PathEscape(kernelId) + "/channels",
+		Path:     basePath + "/api/kernels/" + kernelID + "/channels",
+		RawPath:  baseEscapedPath + "/api/kernels/" + url.PathEscape(kernelID) + "/channels",
 		RawQuery: query.Encode(),
 	}
 
-	return c.executeClient.Connect(wsURL.String())
+	return wsURL.String(), nil
+}
+
+func (c *Client) ConnectToKernel(kernelId string) error {
+	var sessionID, token string
+	if c.executeClient != nil {
+		sessionID = c.executeClient.SessionID()
+	}
+	if c.Auth != nil {
+		token = c.Auth.Token
+	}
+
+	// Re-normalize because BaseURL is exported and callers may mutate it after NewClient.
+	wsURL, err := buildKernelChannelsURL(c.BaseURL, kernelId, sessionID, token)
+	if err != nil {
+		return err
+	}
+
+	return c.executeClient.Connect(wsURL)
 }
 
 func (c *Client) IsConnected() bool {

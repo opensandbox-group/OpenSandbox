@@ -21,6 +21,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
@@ -72,7 +73,11 @@ func TestClientConnectToKernelPreservesBasePath(t *testing.T) {
 
 	require.NoError(t, client.ConnectToKernel("kernel-1"))
 	client.DisconnectFromKernel()
-	<-wsDone
+	select {
+	case <-wsDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for websocket handler to close")
+	}
 
 	require.Equal(t, "/jupyter/api/kernels/kernel-1/channels", gotWSPath)
 	require.Equal(t, "secret-token", gotWSToken)
@@ -131,9 +136,13 @@ func TestClientConnectToKernelEscapesKernelIDAndTrimsTrailingSlash(t *testing.T)
 	client := NewClient("http://"+ln.Addr().String()+"/prefix/", WithToken("my-token"))
 	_ = client.ConnectToKernel("k/1?x=2")
 
-	got := <-gotCh
-	require.Equal(t, "/prefix/api/kernels/k%2F1%3Fx=2/channels", got.escapedPath)
-	require.Equal(t, "my-token", got.token)
+	select {
+	case got := <-gotCh:
+		require.Equal(t, "/prefix/api/kernels/k%2F1%3Fx=2/channels", got.escapedPath)
+		require.Equal(t, "my-token", got.token)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for raw TCP WebSocket upgrade request")
+	}
 }
 
 func TestClientConnectToKernelPreservesPercentEncodedTrailingSlashPrefix(t *testing.T) {
@@ -158,5 +167,103 @@ func TestClientConnectToKernelPreservesPercentEncodedTrailingSlashPrefix(t *test
 	client := NewClient("http://"+ln.Addr().String()+"/prefix%2F", WithToken("my-token"))
 	_ = client.ConnectToKernel("k/1")
 
-	require.Equal(t, "/prefix%2F/api/kernels/k%2F1/channels", <-gotCh)
+	select {
+	case got := <-gotCh:
+		require.Equal(t, "/prefix%2F/api/kernels/k%2F1/channels", got)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for raw TCP WebSocket upgrade request")
+	}
+}
+
+func TestBuildKernelChannelsURL(t *testing.T) {
+	tests := []struct {
+		name      string
+		baseURL   string
+		kernelID  string
+		sessionID string
+		token     string
+		want      string
+	}{
+		{
+			name:     "bare http host without path",
+			baseURL:  "http://127.0.0.1:8888",
+			kernelID: "kernel-1",
+			want:     "ws://127.0.0.1:8888/api/kernels/kernel-1/channels",
+		},
+		{
+			name:     "https upgrades to wss",
+			baseURL:  "https://jupyter.example.com",
+			kernelID: "kernel-1",
+			token:    "tok-1",
+			want:     "wss://jupyter.example.com/api/kernels/kernel-1/channels?token=tok-1",
+		},
+		{
+			name:     "https with path prefix and trailing slashes",
+			baseURL:  "https://jupyter.example.com/jupyter///",
+			kernelID: "k/1",
+			token:    "tok-1",
+			want:     "wss://jupyter.example.com/jupyter/api/kernels/k%2F1/channels?token=tok-1",
+		},
+		{
+			name:      "wss preserves scheme and encodes kernel ID",
+			baseURL:   "wss://jupyter.example.com/proxy%2F/",
+			kernelID:  "k/1?x=2",
+			sessionID: "sess-1",
+			want:      "wss://jupyter.example.com/proxy%2F/api/kernels/k%2F1%3Fx=2/channels?session_id=sess-1",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := buildKernelChannelsURL(tc.baseURL, tc.kernelID, tc.sessionID, tc.token)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestClientRESTCallsEscapeKernelAndSessionIDs(t *testing.T) {
+	var seenEscapedPaths []string
+	var seenMethods []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenEscapedPaths = append(seenEscapedPaths, r.URL.EscapedPath())
+		seenMethods = append(seenMethods, r.Method)
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method {
+		case http.MethodGet:
+			_, _ = w.Write([]byte(`{"id":"ok"}`))
+		case http.MethodPost:
+			_, _ = w.Write([]byte(`{"restarted":true}`))
+		case http.MethodDelete:
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.Error(w, "unexpected method", http.StatusMethodNotAllowed)
+		}
+	}))
+	defer server.Close()
+
+	client := NewClient(server.URL + "/jupyter")
+	_, err := client.GetKernel("k/1?x=2")
+	require.NoError(t, err)
+	_, err = client.RestartKernel("k/1?x=2")
+	require.NoError(t, err)
+	require.NoError(t, client.InterruptKernel("k/1?x=2"))
+	_, err = client.GetSession("s/1?y=3")
+	require.NoError(t, err)
+	require.NoError(t, client.DeleteSession("s/1?y=3"))
+
+	require.Equal(t, []string{
+		"/jupyter/api/kernels/k%2F1%3Fx=2",
+		"/jupyter/api/kernels/k%2F1%3Fx=2/restart",
+		"/jupyter/api/kernels/k%2F1%3Fx=2/interrupt",
+		"/jupyter/api/sessions/s%2F1%3Fy=3",
+		"/jupyter/api/sessions/s%2F1%3Fy=3",
+	}, seenEscapedPaths)
+	require.Equal(t, []string{
+		http.MethodGet,
+		http.MethodPost,
+		http.MethodPost,
+		http.MethodGet,
+		http.MethodDelete,
+	}, seenMethods)
 }
