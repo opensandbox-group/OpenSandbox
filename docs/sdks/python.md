@@ -247,6 +247,47 @@ async with await SandboxManager.create(connection_config=config) as manager:
 
 ## Advanced Workflows
 
+### Fork a Workspace for Parallel Agents
+
+Use `sandbox.fork(count=3)` to capture one snapshot and restore three independent sandboxes. Each agent can edit the same files without changing the source or the other branches. Save work to the sandbox filesystem before capture. Docker and Kubernetes snapshots preserve files only. Fast Sandbox full snapshots also preserve memory and processes.
+
+```python
+import asyncio
+
+from opensandbox import Sandbox
+from opensandbox.exceptions import SandboxException
+
+
+async def explore(branch, candidate):
+    if isinstance(branch, SandboxException):
+        return branch
+    return await branch.commands.run(f"python /tmp/score.py {candidate}")
+
+
+source = await Sandbox.create("python:3.11", connection_config=config)
+try:
+    await source.files.write_file("/tmp/score.py", "import sys\nprint(int(sys.argv[1]) ** 2)")
+    forks = await source.fork(count=3, max_concurrency=2)
+    try:
+        results = await asyncio.gather(
+            *(explore(branch, i) for i, branch in enumerate(forks)),
+            return_exceptions=True,
+        )
+        for result in results:
+            print(result if isinstance(result, Exception) else result.logs.stdout)
+    finally:
+        await forks.destroy()
+finally:
+    await source.destroy()
+```
+
+- `max_concurrency` limits simultaneous restores (default 4). `ready_timeout` (default two minutes) applies separately to snapshot readiness and each branch's startup.
+- A snapshot failure raises before any branch starts. If a timeout leaves a snapshot in `Creating`, use the ID from the error to call `await manager.delete_snapshot(snapshot_id)` once creation finishes.
+- Iterate over `forks` or index `forks.results` to get a sandbox or a `SandboxException` for each requested branch in order. `await forks.destroy()` terminates successful branches and deletes their shared snapshot. The source has its own lifetime.
+- For blocking code use `SandboxSync.fork()` and `forks.destroy()` without `await`.
+
+Branches use snapshot restore defaults. Set `resource`, `network_policy`, `secure_access`, and `extensions` explicitly when required. The SDK does not copy these settings or reattach volumes from the source. With Fast Sandbox [rootfs-only snapshots](/guides/rootfs-only-snapshots), omitted CPU and memory limits inherit the snapshot's sizing.
+
 ### Snapshots, Templates & Metadata
 
 | Task | Method | Guide |

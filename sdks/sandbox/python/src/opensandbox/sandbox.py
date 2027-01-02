@@ -20,7 +20,9 @@ Main Sandbox client implementation.
 import asyncio
 import logging
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import AsyncExitStack
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal, TypeVar
 
@@ -30,8 +32,17 @@ from opensandbox.config import ConnectionConfig
 from opensandbox.constants import DEFAULT_EGRESS_PORT, DEFAULT_EXECD_PORT
 from opensandbox.exceptions import (
     InvalidArgumentException,
+    SandboxApiException,
     SandboxException,
     SandboxInternalException,
+)
+from opensandbox.internal.fork import (
+    ignore_not_found,
+    is_snapshot_delete_conflict,
+    snapshot_budget,
+    snapshot_delete_budget,
+    snapshot_ready,
+    validate_fork,
 )
 from opensandbox.internal.lifecycle_metrics import report_sandbox_create_metric
 from opensandbox.internal.readiness import (
@@ -39,6 +50,7 @@ from opensandbox.internal.readiness import (
     validate_polling_interval,
     validate_ready_timeout,
 )
+from opensandbox.manager import SandboxManager
 from opensandbox.models.diagnostics import DiagnosticContent, DiagnosticContext
 from opensandbox.models.sandboxes import (
     CreateSnapshotRequest,
@@ -89,7 +101,9 @@ async def _gather_fail_fast(*awaitables: Awaitable[_T]) -> list[_T]:
     """
     tasks = [asyncio.ensure_future(awaitable) for awaitable in awaitables]
     try:
-        return list(await asyncio.gather(*tasks))
+        # Cancel children only in the handler below. Otherwise gather can cancel
+        # them first and a second cancel can interrupt an in-flight rollback.
+        return list(await asyncio.gather(*(asyncio.shield(task) for task in tasks)))
     except BaseException:
         for task in tasks:
             if not task.done():
@@ -367,14 +381,91 @@ class Sandbox:
     ) -> SnapshotInfo:
         """Create a persistent snapshot from this sandbox.
 
-        ``mode`` selects what the snapshot persists: ``"full"`` (default)
-        also captures memory and process state; ``"rootfsOnly"`` keeps only
-        the writable filesystem — restoring boots a fresh sandbox, re-runs
-        the entrypoint, and requires the fast-sandbox backend.
+        ``"full"`` (default) captures the filesystem on Docker and Kubernetes
+        and also captures memory and processes on Fast Sandbox. Fast Sandbox
+        supports ``"rootfsOnly"`` to boot from the writable filesystem and
+        re-run the entrypoint.
         """
         return await self._sandbox_service.create_snapshot(
             self.id, CreateSnapshotRequest(name=name, mode=mode)
         )
+
+    async def fork(
+        self,
+        count: int = 1,
+        *,
+        max_concurrency: int = 4,
+        timeout: timedelta | None = timedelta(minutes=10),
+        ready_timeout: timedelta = timedelta(minutes=2),
+        resource: dict[str, str] | None = None,
+        mode: Literal["full", "rootfsOnly"] | None = None,
+        network_policy: NetworkPolicy | None = None,
+        secure_access: bool = False,
+        extensions: dict[str, str] | None = None,
+    ) -> "SandboxFork":
+        """Capture once and restore up to ``max_concurrency`` branches at a time.
+
+        Iteration yields a sandbox or a SandboxException per requested branch,
+        in request order. Snapshot errors raise before any branches start.
+        Call ``await forks.destroy()`` to release the branches and shared snapshot.
+
+        See :meth:`create_snapshot` for runtime-specific capture modes.
+        Set network and access policies explicitly for the new sandboxes.
+        ``timeout`` controls each branch's lifetime. ``ready_timeout`` applies
+        separately to snapshot readiness and to each branch's readiness.
+        """
+        validate_fork(count, max_concurrency, ready_timeout, extensions)
+        config = self.connection_config
+        if config.owns_transport:
+            # Each branch must outlive the parent and its siblings' HTTP pools.
+            config = config.model_copy(update={"transport": None})
+        snapshot = await self.create_snapshot(mode=mode)
+        snapshot_id = snapshot.id
+        limit = asyncio.Semaphore(max_concurrency)
+        created: list[Sandbox] = []
+
+        async def restore() -> Sandbox | SandboxException:
+            async with limit:
+                try:
+                    branch = await Sandbox.create(
+                        snapshot_id=snapshot_id,
+                        timeout=timeout,
+                        ready_timeout=ready_timeout,
+                        resource=resource,
+                        inherit_snapshot_resources=mode == "rootfsOnly",
+                        network_policy=network_policy,
+                        secure_access=secure_access,
+                        extensions=extensions,
+                        connection_config=config,
+                    )
+                except SandboxException as error:
+                    return error
+                created.append(branch)
+                return branch
+
+        try:
+            with snapshot_budget(snapshot_id, ready_timeout) as budget:
+                while not snapshot_ready(snapshot):
+                    await asyncio.sleep(min(budget.interval, budget.remaining()))
+                    snapshot = await budget.run(
+                        lambda: self._sandbox_service.get_snapshot(snapshot_id)
+                    )
+
+            results = tuple(await _gather_fail_fast(*(restore() for _ in range(count))))
+            return SandboxFork(snapshot_id, results, config)
+        except BaseException:
+            try:
+                if snapshot.status.state == "Ready":
+                    await SandboxFork(snapshot_id, tuple(created), config).destroy()
+                else:
+                    # Do not start another wait after snapshot readiness timed out.
+                    with ignore_not_found():
+                        await self._sandbox_service.delete_snapshot(snapshot_id)
+            except Exception:
+                logger.warning(
+                    "Failed to clean up fork of snapshot %s", snapshot_id, exc_info=True
+                )
+            raise
 
     async def get_egress_policy(self) -> NetworkPolicy:
         """
@@ -1144,3 +1235,47 @@ class Sandbox:
     async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         """Async context manager exit."""
         await self.close()
+
+
+@dataclass(frozen=True)
+class SandboxFork:
+    """Ordered outcomes of one fork and the snapshot shared by its branches."""
+
+    snapshot_id: str
+    results: tuple[Sandbox | SandboxException, ...]
+    _config: ConnectionConfig = field(repr=False)
+
+    def __iter__(self) -> Iterator[Sandbox | SandboxException]:
+        return iter(self.results)
+
+    async def destroy(self) -> None:
+        """Terminate all successful branches before deleting their shared snapshot."""
+        async with await SandboxManager.create(connection_config=self._config) as manager:
+
+            async def remove(branch: Sandbox) -> None:
+                try:
+                    with ignore_not_found():
+                        await manager.kill_sandbox(branch.id)
+                finally:
+                    await branch.close()
+
+            # Attempt every branch even if one fails. A failed kill can be retried
+            # with this manager API after the branch's own clients are closed.
+            async with AsyncExitStack() as cleanup:
+                for branch in self.results:
+                    if isinstance(branch, Sandbox):
+                        cleanup.push_async_callback(remove, branch)
+            with snapshot_delete_budget(
+                self.snapshot_id, self._config.request_timeout
+            ) as budget:
+                while True:
+                    try:
+                        await budget.run(
+                            lambda: manager.delete_snapshot(self.snapshot_id)
+                        )
+                        return
+                    except SandboxApiException as error:
+                        if not is_snapshot_delete_conflict(error):
+                            raise
+                        budget.last_error = error
+                    await asyncio.sleep(min(budget.interval, budget.remaining()))
