@@ -1740,3 +1740,55 @@ func requireLinuxProcessReaped(t *testing.T, pid int) {
 	require.NotEmpty(t, fields, "unexpected /proc stat format: %q", string(data))
 	require.NotEqual(t, "Z", fields[0], "process %d was left as an unreaped zombie", pid)
 }
+
+// Each run's shell inherits execd's environment again, so a variable that the
+// session has unset must not come back.
+func TestBashSession_UnsetInheritedVarPersists(t *testing.T) {
+	requireBash(t)
+	t.Setenv("OSB_INHERITED", "from-execd")
+	// Too long to persist, so it is missing from s.env without being unset.
+	t.Setenv("OSB_BIG", strings.Repeat("a", maxPersistedEnvValueSize+1))
+
+	c := NewController("", "")
+	id, err := c.CreateBashSession(&CreateContextRequest{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = c.DeleteBashSession(id) })
+	run := func(code string) string {
+		var out strings.Builder
+		require.NoError(t, c.RunInBashSession(context.Background(), &ExecuteCodeRequest{
+			Context: id,
+			Code:    code,
+			Timeout: 10 * time.Second,
+			Hooks: ExecuteResultHook{
+				OnExecuteStdout: func(s string) { out.WriteString(s) },
+				OnExecuteStderr: func(s string) { out.WriteString("stderr: " + s) },
+				OnExecuteError:  func(e *execute.ErrorOutput) { t.Errorf("run failed: %+v", e) },
+			},
+		}))
+		return strings.TrimSpace(out.String())
+	}
+	show := `echo "${OSB_INHERITED-unset} ${#OSB_BIG}"`
+	big := fmt.Sprintf(" %d", maxPersistedEnvValueSize+1)
+
+	require.Equal(t, "from-execd"+big, run(show))
+	require.Empty(t, run("unset OSB_INHERITED"))
+	require.Equal(t, "unset"+big, run(show))
+	require.Equal(t, "unset"+big, run(show), "it must stay unset in later runs")
+	require.Empty(t, run("OSB_INHERITED=not-exported"))
+	require.Equal(t, "unset"+big, run(show), "only an export replaces it")
+	require.Empty(t, run("export OSB_INHERITED=again"))
+	require.Equal(t, "again"+big, run(show))
+}
+
+// Background output can end up in front of a line of the dump. A variable whose
+// export line is garbled is still set, so the next run must not unset it.
+func TestUpdateUnsetVars_IgnoresGarbledDump(t *testing.T) {
+	lines := []string{
+		unsetMarkerPrefix + "GONE",
+		`.declare -x PATH="/bin"`,
+		"." + unsetMarkerPrefix + "EARLIER",
+		`declare -x BACK="1"`,
+	}
+	require.Equal(t, []string{"EARLIER", "GONE"},
+		updateUnsetVars([]string{"EARLIER", "BACK"}, lines, parseExportDump(lines)))
+}

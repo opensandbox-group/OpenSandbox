@@ -113,7 +113,9 @@ type bashSession struct {
 	mu      sync.Mutex
 	started bool
 	env     map[string]string
-	cwd     string
+	// unset holds inherited variables the session removed.
+	unset []string
+	cwd   string
 
 	// activeRuns holds a termination callback for each active run. Runs may
 	// overlap, so each run adds its callback after cmd.Start() and removes it
