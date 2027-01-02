@@ -105,7 +105,7 @@ The following table lists the configurable parameters of the chart and their def
 | controller.snapshot.containerdSocketPath | string | `""` | Containerd socket path of host. Defaults to empty so the controller uses its built-in default (/var/run/containerd/containerd.sock) without passing the `--containerd-socket-path` flag. |
 | controller.snapshot.excludeContainers | list | `[]` | Container names excluded from SandboxSnapshot commits (`--snapshot-exclude-containers`, e.g. `["egress"]`). An empty list excludes nothing. |
 | controller.snapshot.imageCommitterImage | string | `"sandbox-registry.cn-zhangjiakou.cr.aliyuncs.com/opensandbox/image-committer:release-1.3.2"` | Image used for commit operations. DockerHub: opensandbox/image-committer:release-1.3.2 |
-| controller.snapshot.imageCommitterPodTemplate | object | `{}` | PodTemplateSpec overlay for image-committer commit Job Pods. |
+| controller.snapshot.imageCommitterPodTemplate | object | `{}` | PodTemplateSpec overlay for image-committer commit and recovery (unpause) Job Pods. |
 | controller.snapshot.imageCommitterPullSecret | string | `""` | Secret name for pulling the image-committer image in commit Jobs. Required when imageCommitterImage is stored in a private registry. |
 | controller.snapshot.imageURITemplate | string | `""` | Go named-field template for snapshot image URIs. Empty preserves default naming. |
 | controller.snapshot.registry | string | `""` | OCI registry prefix used for snapshot images. |
