@@ -260,3 +260,32 @@ func TestSSEConcurrentRuntimeCompatibility(t *testing.T) {
 		require.NotContains(t, message, "private-sse-stderr-payload")
 	}
 }
+
+func TestSSESummaryOnlyWhenLogged(t *testing.T) {
+	path, child := captureSSECorrelationLog(t, 6)
+	if !child {
+		return
+	}
+	ctx, _ := newTestContext(http.MethodGet, "/files/watch", nil)
+	controller := NewFilesystemController(ctx)
+	calls := 0
+	summary := func() string {
+		calls++
+		return "event summary"
+	}
+
+	controller.writeSingleEvent("silent", nil, false, summary)
+	require.Zero(t, calls)
+	controller.writeSingleEvent("verbose", nil, true, summary)
+	require.Equal(t, 1, calls)
+	ctx.Writer = &correlationFailureWriter{ResponseWriter: ctx.Writer, short: true}
+	controller.writeSingleEvent("short", nil, false, summary)
+	require.Equal(t, 2, calls)
+	controller.writeWatchEvent(model.FilesystemWatchEvent{Type: "create", Path: "/work/file"})
+
+	records := correlationLogRecords(t, path)
+	require.Len(t, records, 3)
+	require.Equal(t, "sse: verbose write event summary", records[0]["msg"])
+	require.Equal(t, "sse: short write event summary: short write", records[1]["msg"])
+	require.Equal(t, "sse: Watch write create /work/file: short write", records[2]["msg"])
+}

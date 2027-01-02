@@ -323,7 +323,7 @@ func (c *IsolatedSessionController) Run() {
 			Text:      line,
 			Timestamp: time.Now().UnixMilli(),
 		}
-		c.writeSingleEvent("IsolatedStdout", event.ToJSON(), false, event.Summary())
+		c.writeSingleEvent("IsolatedStdout", event.ToJSON(), false, event.Summary)
 	}
 
 	startTime := time.Now()
@@ -357,7 +357,7 @@ func (c *IsolatedSessionController) Run() {
 		Type:      model.StreamEventTypeComplete,
 		Timestamp: time.Now().UnixMilli(),
 	}
-	c.writeSingleEvent("IsolatedComplete", event.ToJSON(), true, event.Summary())
+	c.writeSingleEvent("IsolatedComplete", event.ToJSON(), true, event.Summary)
 }
 
 // writeIsolatedRunError emits a terminal IsolatedError SSE event; only call
@@ -372,7 +372,7 @@ func (c *IsolatedSessionController) writeIsolatedRunError(ename, evalue string) 
 			EValue: evalue,
 		},
 	}
-	c.writeSingleEvent("IsolatedError", event.ToJSON(), true, event.Summary())
+	c.writeSingleEvent("IsolatedError", event.ToJSON(), true, event.Summary)
 }
 
 func (c *IsolatedSessionController) respondRunError(err error) {

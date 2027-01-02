@@ -92,7 +92,7 @@ func (c *CodeInterpretingController) setServerEventsHandler(ctx context.Context)
 				Timestamp: time.Now().UnixMilli(),
 			}
 			payload := event.ToJSON()
-			c.writeSingleEvent("OnExecuteInit", payload, true, event.Summary())
+			c.writeSingleEvent("OnExecuteInit", payload, true, event.Summary)
 
 			pingWg.Add(1)
 			safego.Go(func() {
@@ -121,7 +121,7 @@ func (c *CodeInterpretingController) setServerEventsHandler(ctx context.Context)
 					Timestamp:      time.Now().UnixMilli(),
 				}
 				payload := event.ToJSON()
-				c.writeSingleEvent("OnExecuteResult", payload, true, event.Summary())
+				c.writeSingleEvent("OnExecuteResult", payload, true, event.Summary)
 			}
 			if len(mutated) > 0 {
 				event := model.ServerStreamEvent{
@@ -130,7 +130,7 @@ func (c *CodeInterpretingController) setServerEventsHandler(ctx context.Context)
 					Timestamp: time.Now().UnixMilli(),
 				}
 				payload := event.ToJSON()
-				c.writeSingleEvent("OnExecuteResult", payload, true, event.Summary())
+				c.writeSingleEvent("OnExecuteResult", payload, true, event.Summary)
 			}
 		},
 		OnExecuteComplete: func(executionTime time.Duration) {
@@ -147,7 +147,7 @@ func (c *CodeInterpretingController) setServerEventsHandler(ctx context.Context)
 				Timestamp: time.Now().UnixMilli(),
 			})
 			payload := event.ToJSON()
-			c.writeSingleEvent("OnExecuteError", payload, true, event.Summary())
+			c.writeSingleEvent("OnExecuteError", payload, true, event.Summary)
 		},
 		OnExecuteStatus: func(status string) {
 			event := model.ServerStreamEvent{
@@ -156,7 +156,7 @@ func (c *CodeInterpretingController) setServerEventsHandler(ctx context.Context)
 				Timestamp: time.Now().UnixMilli(),
 			}
 			payload := event.ToJSON()
-			c.writeSingleEvent("OnExecuteStatus", payload, true, event.Summary())
+			c.writeSingleEvent("OnExecuteStatus", payload, true, event.Summary)
 		},
 		OnExecuteStdout: func(text string) {
 			if text == "" {
@@ -169,7 +169,7 @@ func (c *CodeInterpretingController) setServerEventsHandler(ctx context.Context)
 				Timestamp: time.Now().UnixMilli(),
 			}
 			payload := event.ToJSON()
-			c.writeSingleEvent("OnExecuteStdout", payload, false, event.Summary())
+			c.writeSingleEvent("OnExecuteStdout", payload, false, event.Summary)
 		},
 		OnExecuteStderr: func(text string) {
 			if text == "" {
@@ -182,7 +182,7 @@ func (c *CodeInterpretingController) setServerEventsHandler(ctx context.Context)
 				Timestamp: time.Now().UnixMilli(),
 			}
 			payload := event.ToJSON()
-			c.writeSingleEvent("OnExecuteStderr", payload, false, event.Summary())
+			c.writeSingleEvent("OnExecuteStderr", payload, false, event.Summary)
 		},
 	}
 
@@ -284,10 +284,12 @@ func (c *CodeInterpretingController) writeExecutionComplete(executionTime time.D
 		ExitCode:      exitCode,
 		Timestamp:     time.Now().UnixMilli(),
 	})
-	c.writeSingleEvent("OnExecuteComplete", event.ToJSON(), true, event.Summary())
+	c.writeSingleEvent("OnExecuteComplete", event.ToJSON(), true, event.Summary)
 }
 
-func (c *basicController) writeSingleEvent(handler string, data []byte, verbose bool, summary string) {
+// writeSingleEvent calls summary under the chunkWriter lock when logging.
+// Supply a non-nil, cheap formatter that never writes to this stream.
+func (c *basicController) writeSingleEvent(handler string, data []byte, verbose bool, summary func() string) {
 	if c == nil || c.ctx == nil || c.ctx.Writer == nil {
 		return
 	}
@@ -318,10 +320,10 @@ func (c *basicController) writeSingleEvent(handler string, data []byte, verbose 
 	}
 
 	if err != nil {
-		log.ErrorWithCommandID(c.commandID, "sse: %s write %s: %v", handler, summary, err)
+		log.ErrorWithCommandID(c.commandID, "sse: %s write %s: %v", handler, summary(), err)
 	} else {
 		if verbose {
-			log.InfoWithCommandID(c.commandID, "sse: %s write %s", handler, summary)
+			log.InfoWithCommandID(c.commandID, "sse: %s write %s", handler, summary())
 		}
 	}
 }
@@ -338,6 +340,6 @@ func (c *basicController) ping(ctx context.Context) {
 			Timestamp: time.Now().UnixMilli(),
 		}
 		payload := event.ToJSON()
-		c.writeSingleEvent("Ping", payload, false, event.Summary())
+		c.writeSingleEvent("Ping", payload, false, event.Summary)
 	}, ssePingInterval, ctx.Done())
 }
