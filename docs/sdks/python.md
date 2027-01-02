@@ -192,6 +192,8 @@ For mount- and user-namespace isolation inside a sandbox, see [Isolation Session
 
 ### File Operations
 
+On Unix, omit `mode` in `write_file` or `WriteEntry` to keep an existing file's permissions. New files use `0666` masked by the sandbox's umask, which gives `0644` with umask `022`. If you relied on uploaded scripts being executable, pass `mode=755` explicitly.
+
 ```python
 from contextlib import aclosing
 from opensandbox.models.filesystem import DirectoryListEntry, SearchEntry, WriteEntry

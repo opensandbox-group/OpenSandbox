@@ -66,6 +66,29 @@ class FilesystemAdapterTest {
     }
 
     @Test
+    fun `only explicit upload modes are sent on ordinary and isolated routes`() {
+        val isolated =
+            IsolatedFilesystemAdapter(
+                httpClientProvider,
+                SandboxEndpoint("${mockWebServer.hostName}:${mockWebServer.port}"),
+                "0f7d1c1e-2a2c-4f0a-9b3e-3b6f3d8a1c2d",
+            )
+        val plain = WriteEntry.builder().path("/tmp/plain").data("hello").build()
+        val executable = WriteEntry.builder().path("/tmp/run").data("run").mode(755).build()
+        assertEquals(755, plain.mode)
+
+        for (files in listOf(filesystemAdapter, isolated)) {
+            mockWebServer.enqueue(MockResponse().setBody("{}"))
+            files.writeFile(plain)
+            assertFalse(mockWebServer.takeRequest().body.readUtf8().contains("\"mode\""))
+
+            mockWebServer.enqueue(MockResponse().setBody("{}"))
+            files.writeFile(executable)
+            assertTrue(mockWebServer.takeRequest().body.readUtf8().contains("\"mode\":755"))
+        }
+    }
+
+    @Test
     fun identityClientPreservesProxyPathHeadersAndOriginalClient() {
         val endpoint =
             SandboxEndpoint(

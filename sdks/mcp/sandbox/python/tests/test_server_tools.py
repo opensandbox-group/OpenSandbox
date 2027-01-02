@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import asyncio
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -105,6 +106,25 @@ def server(monkeypatch):
         fake, connection_config=ConnectionConfig().with_transport_if_missing()
     )
     return fake, state
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("options", [{}, {"mode": None}, {"mode": 755}, {"mode": 640}])
+async def test_file_write_only_forwards_explicit_modes(server, options) -> None:
+    fake, state = server
+    sandbox = _FakeSandbox("sbx-files")
+    sandbox.files = AsyncMock()
+    state.sandboxes[sandbox.id] = sandbox
+
+    result = await fake.tools["file_write"](
+        sandbox.id, "/tmp/example", "content", owner="alice", **options
+    )
+
+    assert result.status == "written"
+    expected = {} if options.get("mode") is None else options
+    sandbox.files.write_file.assert_awaited_once_with(
+        "/tmp/example", "content", encoding="utf-8", owner="alice", group=None, **expected
+    )
 
 
 @pytest.mark.asyncio

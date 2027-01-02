@@ -17,6 +17,7 @@
 package isolation
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -43,6 +44,41 @@ func TestMergedView_KernelWhiteoutHidesLowerFile(t *testing.T) {
 	mkKernelWhiteout(t, filepath.Join(mv.UpperDir, "f.txt"))
 
 	assertNotInView(t, mv, "f.txt")
+}
+
+func TestMergedView_WriteFileReaderRecreatesDeletedFileOverKernelWhiteout(t *testing.T) {
+	mv := newTestMergedView(t, WorkspaceOverlay)
+	lower := filepath.Join(mv.LowerDir, "tool")
+	require.NoError(t, os.WriteFile(lower, []byte("deleted"), 0o755))
+	require.NoError(t, os.Chmod(lower, 0o755))
+	mkKernelWhiteout(t, filepath.Join(mv.UpperDir, "tool"))
+
+	_, err := mv.WriteFileReader("tool", &hookedReader{err: io.ErrUnexpectedEOF}, 0o666)
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	assertNotInView(t, mv, "tool")
+
+	_, err = mv.WriteFileReader("tool", strings.NewReader("fresh"), 0o666)
+	require.NoError(t, err)
+	data, err := mv.ReadFile("tool")
+	require.NoError(t, err)
+	require.Equal(t, "fresh", string(data))
+
+	// Compare against creat under the process umask without changing it.
+	control := filepath.Join(mv.UpperDir, "control")
+	require.NoError(t, os.WriteFile(control, nil, 0o666))
+	want, err := os.Stat(control)
+	require.NoError(t, err)
+	got, err := mv.Stat("tool")
+	require.NoError(t, err)
+	require.Equal(t, want.Mode(), got.Mode())
+}
+
+func TestBindView_WriteFileReaderRejectsWhiteoutDevice(t *testing.T) {
+	dir := t.TempDir()
+	mkKernelWhiteout(t, filepath.Join(dir, "device"))
+	bind := NewBindView(dir, false, uint32(os.Getuid()), uint32(os.Getgid()))
+	_, err := bind.WriteFileReader("device", strings.NewReader("data"), 0o666)
+	require.ErrorIs(t, err, ErrNotRegularFile)
 }
 
 func TestMergedView_KernelWhiteoutHidesLowerDirectory(t *testing.T) {

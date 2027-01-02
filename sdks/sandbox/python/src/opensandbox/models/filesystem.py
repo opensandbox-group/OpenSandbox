@@ -209,7 +209,14 @@ class WriteEntry(BaseModel):
     data: str | bytes | IOBase | None = Field(
         default=None, description="Content to write - can be str or bytes"
     )
-    mode: int = Field(default=755, description="Unix file permissions as integer")
+    mode: int = Field(
+        default=755,
+        description=(
+            "Unix permissions as octal digits, for example 644 or 755. "
+            "When omitted, upload metadata leaves the field out so a new "
+            "file uses 0666 masked by umask and an existing file keeps its mode."
+        ),
+    )
     owner: str | None = Field(
         default=None, description="Owner name or decimal UID string on ordinary Unix routes"
     )

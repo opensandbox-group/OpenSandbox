@@ -306,6 +306,11 @@ def test_filesystem_models_aliases_and_validation() -> None:
     with pytest.raises(ValueError):
         WriteEntry(path="  ", data="x")
 
+    assert WriteEntry(path="/tmp/notes.txt", data="hello").mode == 755
+    assert WriteEntry(path="/tmp/private", mode=700).mode == 700
+    with pytest.raises(ValueError):
+        WriteEntry(path="/tmp/notes.txt", data="x", mode=-1)
+
 
 
 

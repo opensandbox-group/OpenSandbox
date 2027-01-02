@@ -129,6 +129,60 @@ def _headers(request: httpx.Request) -> dict[str, str]:
     return {k.lower(): v for k, v in request.headers.items()}
 
 
+@pytest.mark.parametrize("route", ["direct", "proxy", "isolated"])
+async def test_async_upload_forwards_only_explicit_modes(route: str) -> None:
+    transport = _CaptureAsyncTransport()
+    config = ConnectionConfig(
+        protocol="http", transport=transport, use_server_proxy=route == "proxy"
+    )
+    endpoint = SandboxEndpoint(endpoint="localhost:44772")
+    adapter = (
+        IsolatedFilesystemAdapter(config, endpoint, SESSION_ID)
+        if route == "isolated"
+        else FilesystemAdapter(config, endpoint)
+    )
+    try:
+        await adapter.write_file("/tmp/plain", "hello")
+        assert b'"mode"' not in transport.body
+        await adapter.write_file("/tmp/script", "hello", mode=755)
+        assert b'"mode": 755' in transport.body
+        await adapter.write_files([
+            WriteEntry(path="/tmp/plain", data="hello"),
+            WriteEntry(path="/tmp/private", data="hello", mode=600),
+        ])
+        assert transport.body.count(b'"mode"') == 1
+        assert b'"mode": 600' in transport.body
+    finally:
+        await adapter._httpx_client.aclose()
+
+
+@pytest.mark.parametrize("route", ["direct", "proxy", "isolated"])
+def test_sync_upload_forwards_only_explicit_modes(route: str) -> None:
+    transport = _CaptureSyncTransport()
+    config = ConnectionConfigSync(
+        protocol="http", transport=transport, use_server_proxy=route == "proxy"
+    )
+    endpoint = SandboxEndpoint(endpoint="localhost:44772")
+    adapter = (
+        IsolatedFilesystemAdapterSync(config, endpoint, SESSION_ID)
+        if route == "isolated"
+        else FilesystemAdapterSync(config, endpoint)
+    )
+    try:
+        adapter.write_file("/tmp/plain", "hello")
+        assert b'"mode"' not in transport.body
+        adapter.write_file("/tmp/script", "hello", mode=755)
+        assert b'"mode": 755' in transport.body
+        adapter.write_files([
+            WriteEntry(path="/tmp/plain", data="hello"),
+            WriteEntry(path="/tmp/private", data="hello", mode=600),
+        ])
+        assert transport.body.count(b'"mode"') == 1
+        assert b'"mode": 600' in transport.body
+    finally:
+        adapter._httpx_client.close()
+
+
 @pytest.mark.asyncio
 async def test_async_write_files_direct_execd_uses_chunked_upload() -> None:
     transport = _CaptureAsyncTransport()

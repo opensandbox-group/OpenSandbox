@@ -136,7 +136,7 @@ class Filesystem(Protocol):
         data: str | bytes | IOBase,
         *,
         encoding: str = "utf-8",
-        mode: int = 755,
+        mode: int = ...,
         owner: str | None = None,
         group: str | None = None,
     ) -> None:
@@ -149,7 +149,9 @@ class Filesystem(Protocol):
             path: Destination file path
             data: Content to write
             encoding: Character encoding
-            mode: Unix file permissions
+            mode: Octal permission digits, for example 755 for an executable.
+                Omit to preserve an existing file's mode or create a new file
+                with 0666 masked by the sandbox umask.
             owner: Owner name or decimal UID string on ordinary Unix routes
             group: Group name or decimal GID string on ordinary Unix routes
 

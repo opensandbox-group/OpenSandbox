@@ -271,9 +271,7 @@ class IsolatedFilesystemAdapter(Filesystem):
 
                 metadata = {
                     "path": entry.path,
-                    "owner": entry.owner,
-                    "group": entry.group,
-                    "mode": entry.mode,
+                    **FilesystemModelConverter.to_upload_permissions(entry),
                 }
                 multipart_parts.append(
                     ("metadata", ("metadata", json.dumps(metadata), "application/json"))
@@ -318,12 +316,17 @@ class IsolatedFilesystemAdapter(Filesystem):
         data: str | bytes | IOBase,
         *,
         encoding: str = "utf-8",
-        mode: int = 755,
+        mode: int | None = None,
         owner: str | None = None,
         group: str | None = None,
     ) -> None:
         entry = WriteEntry(
-            path=path, data=data, mode=mode, owner=owner, group=group, encoding=encoding
+            path=path,
+            data=data,
+            owner=owner,
+            group=group,
+            encoding=encoding,
+            **FilesystemModelConverter.upload_mode(mode),
         )
         await self.write_files([entry])
 

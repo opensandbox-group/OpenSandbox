@@ -22,7 +22,7 @@ similar to SandboxModelConverter.
 This converter is designed to work with openapi-python-client generated models.
 """
 
-from typing import Any
+from typing import Any, TypedDict
 
 from opensandbox.api.execd.models import FileInfo
 from opensandbox.api.execd.types import UNSET
@@ -35,6 +35,10 @@ from opensandbox.models.filesystem import (
     SetPermissionEntry,
     WriteEntry,
 )
+
+
+class _UploadMode(TypedDict, total=False):
+    mode: int
 
 
 class FilesystemModelConverter:
@@ -89,6 +93,21 @@ class FilesystemModelConverter:
                     result[path] = FilesystemModelConverter.to_entry_info(info_data)
 
         return result
+
+    @staticmethod
+    def upload_mode(mode: int | None) -> _UploadMode:
+        return {} if mode is None else {"mode": mode}
+
+    @staticmethod
+    def to_upload_permissions(entry: WriteEntry) -> dict[str, str | int | None]:
+        """Only an explicitly supplied mode may override the sandbox's create mask."""
+        permissions: dict[str, str | int | None] = {
+            "owner": entry.owner,
+            "group": entry.group,
+        }
+        if "mode" in entry.model_fields_set:
+            permissions["mode"] = entry.mode
+        return permissions
 
     @staticmethod
     def to_api_make_dirs_body(entries: list[WriteEntry]):

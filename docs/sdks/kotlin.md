@@ -191,6 +191,8 @@ For mount- and user-namespace isolation inside a sandbox, see [Isolation Session
 
 ### File Operations
 
+On Unix, omit `.mode(...)` from the `WriteEntry` builder to keep an existing file's permissions. New files use `0666` masked by the sandbox's umask, which gives `0644` with umask `022`. If you relied on uploaded scripts being executable, call `.mode(755)` explicitly.
+
 ```java
 import java.util.List;
 import com.alibaba.opensandbox.sandbox.domain.models.execd.filesystem.*;

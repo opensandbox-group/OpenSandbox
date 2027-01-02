@@ -228,7 +228,7 @@ internal class FilesystemAdapter(
                         put("path", path)
                         put("owner", entry.owner)
                         put("group", entry.group)
-                        put("mode", entry.mode)
+                        if (entry.modeExplicit) put("mode", entry.mode)
                     }
 
                 val metadataJson = metadataJsonObject.toString()

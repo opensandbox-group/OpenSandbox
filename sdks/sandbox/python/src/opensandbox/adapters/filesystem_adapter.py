@@ -410,9 +410,7 @@ class FilesystemAdapter(Filesystem):
 
             metadata = {
                 "path": entry.path,
-                "owner": entry.owner,
-                "group": entry.group,
-                "mode": entry.mode,
+                **FilesystemModelConverter.to_upload_permissions(entry),
             }
             metadata_json = json.dumps(metadata)
             multipart_parts.append(
@@ -471,9 +469,7 @@ class FilesystemAdapter(Filesystem):
 
                 metadata = {
                     "path": entry.path,
-                    "owner": entry.owner,
-                    "group": entry.group,
-                    "mode": entry.mode,
+                    **FilesystemModelConverter.to_upload_permissions(entry),
                 }
                 metadata_json = json.dumps(metadata)
 
@@ -546,7 +542,7 @@ class FilesystemAdapter(Filesystem):
         data: str | bytes | IOBase,
         *,
         encoding: str = "utf-8",
-        mode: int = 755,
+        mode: int | None = None,
         owner: str | None = None,
         group: str | None = None,
     ) -> None:
@@ -554,10 +550,10 @@ class FilesystemAdapter(Filesystem):
         entry = WriteEntry(
             path=path,
             data=data,
-            mode=mode,
             owner=owner,
             group=group,
             encoding=encoding,
+            **FilesystemModelConverter.upload_mode(mode),
         )
         await self.write_files([entry])
 
