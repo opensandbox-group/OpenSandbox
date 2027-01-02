@@ -16,14 +16,22 @@
 from __future__ import annotations
 
 import json
+import logging
 
 import httpx
 import pytest
+from pydantic import ValidationError
 
 from opensandbox.adapters.network_policy_adapter import NetworkPolicyAdapter
 from opensandbox.config import ConnectionConfig
-from opensandbox.exceptions import SandboxApiException
+from opensandbox.config.connection_sync import ConnectionConfigSync
+from opensandbox.exceptions import (
+    InvalidArgumentException,
+    SandboxApiException,
+    SandboxError,
+)
 from opensandbox.models.sandboxes import NetworkRule
+from opensandbox.sync.adapters.network_policy_adapter import NetworkPolicyAdapterSync
 
 
 class _Resp:
@@ -384,3 +392,272 @@ def test_sync_credential_vault_round_trip() -> None:
     assert requests[0].url.path == "/v1/sandboxes/sbx-1/credential-vault"
     assert json.loads(requests[0].content)["expectedRevision"] == 6
     assert requests[1].url.path == "/v1/sandboxes/sbx-1/credential-vault"
+
+
+_SENTINEL_SECRET = "super-secret-value"
+
+_MALFORMED_VAULT_RESPONSES = [
+    pytest.param(200, b"not-json", ValueError, "invalid JSON", id="invalid-json"),
+    pytest.param(200, b"\xff\xfe", ValueError, "invalid JSON", id="invalid-utf8"),
+    pytest.param(
+        200,
+        b"[" * 5000 + b"]" * 5000,
+        RecursionError,
+        "invalid JSON",
+        id="deeply-nested-json",
+    ),
+    pytest.param(200, b"", type(None), "empty response", id="empty-200"),
+    pytest.param(204, b"", type(None), "empty response", id="no-content-204"),
+    pytest.param(
+        200,
+        f'{{"secret": "{_SENTINEL_SECRET}"}}'.encode(),
+        ValidationError,
+        "unexpected response shape",
+        id="unexpected-object",
+    ),
+]
+
+
+class _StaticSyncTransport(httpx.BaseTransport):
+    def __init__(self, status_code: int, body: bytes, request_id: str) -> None:
+        self.status_code = status_code
+        self.body = body
+        self.request_id = request_id
+        self.requests: list[httpx.Request] = []
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        return httpx.Response(
+            self.status_code,
+            content=self.body,
+            headers={"X-Request-ID": self.request_id},
+            request=request,
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status_code", "body", "cause_type", "expected_message"),
+    _MALFORMED_VAULT_RESPONSES,
+)
+async def test_async_network_policy_malformed_vault_response_maps_to_api_exception(
+    caplog: pytest.LogCaptureFixture,
+    status_code: int,
+    body: bytes,
+    cause_type: type[BaseException],
+    expected_message: str,
+) -> None:
+    def _handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            status_code,
+            content=body,
+            headers={"X-Request-ID": "req-np-async"},
+            request=request,
+        )
+
+    adapter = NetworkPolicyAdapter(
+        ConnectionConfig(
+            domain="example.com:8080",
+            transport=httpx.MockTransport(_handler),
+        ),
+        "sbx-1",
+    )
+    try:
+        with caplog.at_level(logging.WARNING):
+            with pytest.raises(SandboxApiException) as exc_info:
+                await adapter.get()
+    finally:
+        await adapter.aclose()
+
+    exc = exc_info.value
+    assert exc.status_code == status_code
+    assert exc.request_id == "req-np-async"
+    assert exc.error.code == SandboxError.UNEXPECTED_RESPONSE
+    assert exc.response_body == body
+    assert expected_message in str(exc)
+    assert _SENTINEL_SECRET not in str(exc)
+    assert _SENTINEL_SECRET not in caplog.text
+    if cause_type is type(None):
+        assert exc.__cause__ is None
+    else:
+        assert isinstance(exc.__cause__, cause_type)
+
+
+@pytest.mark.parametrize(
+    ("status_code", "body", "cause_type", "expected_message"),
+    _MALFORMED_VAULT_RESPONSES,
+)
+def test_sync_network_policy_malformed_vault_response_maps_to_api_exception(
+    caplog: pytest.LogCaptureFixture,
+    status_code: int,
+    body: bytes,
+    cause_type: type[BaseException],
+    expected_message: str,
+) -> None:
+    transport = _StaticSyncTransport(status_code, body, "req-np-sync")
+    adapter = NetworkPolicyAdapterSync(
+        ConnectionConfigSync(domain="example.com:8080", transport=transport),
+        "sbx-1",
+    )
+    try:
+        with caplog.at_level(logging.WARNING):
+            with pytest.raises(SandboxApiException) as exc_info:
+                adapter.get()
+    finally:
+        adapter.close()
+
+    exc = exc_info.value
+    assert exc.status_code == status_code
+    assert exc.request_id == "req-np-sync"
+    assert exc.error.code == SandboxError.UNEXPECTED_RESPONSE
+    assert exc.response_body == body
+    assert expected_message in str(exc)
+    assert _SENTINEL_SECRET not in str(exc)
+    assert _SENTINEL_SECRET not in caplog.text
+    if cause_type is type(None):
+        assert exc.__cause__ is None
+    else:
+        assert isinstance(exc.__cause__, cause_type)
+
+
+@pytest.mark.asyncio
+async def test_async_network_policy_all_vault_methods_map_bad_responses() -> None:
+    def _handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content=b"not-json",
+            headers={"X-Request-ID": "req-np-all-async"},
+            request=request,
+        )
+
+    adapter = NetworkPolicyAdapter(
+        ConnectionConfig(
+            domain="example.com:8080",
+            transport=httpx.MockTransport(_handler),
+        ),
+        "sbx-1",
+    )
+    try:
+        calls = [
+            lambda: adapter.create(credentials=[], bindings=[]),
+            lambda: adapter.get(),
+            lambda: adapter.patch(expected_revision=1),
+            lambda: adapter.list_credentials(),
+            lambda: adapter.get_credential("tok"),
+            lambda: adapter.list_bindings(),
+            lambda: adapter.get_binding("bind"),
+        ]
+        for call in calls:
+            with pytest.raises(SandboxApiException) as exc_info:
+                await call()
+            assert exc_info.value.status_code == 200
+            assert exc_info.value.request_id == "req-np-all-async"
+            assert exc_info.value.error.code == SandboxError.UNEXPECTED_RESPONSE
+    finally:
+        await adapter.aclose()
+
+
+def test_sync_network_policy_all_vault_methods_map_bad_responses() -> None:
+    transport = _StaticSyncTransport(200, b"not-json", "req-np-all-sync")
+    adapter = NetworkPolicyAdapterSync(
+        ConnectionConfigSync(domain="example.com:8080", transport=transport),
+        "sbx-1",
+    )
+    try:
+        calls = [
+            lambda: adapter.create(credentials=[], bindings=[]),
+            lambda: adapter.get(),
+            lambda: adapter.patch(expected_revision=1),
+            lambda: adapter.list_credentials(),
+            lambda: adapter.get_credential("tok"),
+            lambda: adapter.list_bindings(),
+            lambda: adapter.get_binding("bind"),
+        ]
+        for call in calls:
+            with pytest.raises(SandboxApiException) as exc_info:
+                call()
+            assert exc_info.value.status_code == 200
+            assert exc_info.value.request_id == "req-np-all-sync"
+            assert exc_info.value.error.code == SandboxError.UNEXPECTED_RESPONSE
+    finally:
+        adapter.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [200, 204])
+async def test_async_network_policy_delete_allows_empty_2xx(status_code: int) -> None:
+    requests: list[httpx.Request] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(status_code, content=b"", request=request)
+
+    adapter = NetworkPolicyAdapter(
+        ConnectionConfig(
+            domain="example.com:8080",
+            transport=httpx.MockTransport(_handler),
+        ),
+        "sbx-1",
+    )
+    try:
+        await adapter.delete()
+    finally:
+        await adapter.aclose()
+    assert len(requests) == 1
+    assert requests[0].method == "DELETE"
+
+
+@pytest.mark.parametrize("status_code", [200, 204])
+def test_sync_network_policy_delete_allows_empty_2xx(status_code: int) -> None:
+    transport = _StaticSyncTransport(status_code, b"", "req-np-del")
+    adapter = NetworkPolicyAdapterSync(
+        ConnectionConfigSync(domain="example.com:8080", transport=transport),
+        "sbx-1",
+    )
+    try:
+        adapter.delete()
+    finally:
+        adapter.close()
+    assert len(transport.requests) == 1
+    assert transport.requests[0].method == "DELETE"
+
+
+@pytest.mark.asyncio
+async def test_network_policy_invalid_input_still_raises_invalid_argument_without_request() -> None:
+    requests: list[httpx.Request] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, content=b"{}", request=request)
+
+    async_adapter = NetworkPolicyAdapter(
+        ConnectionConfig(
+            domain="example.com:8080",
+            transport=httpx.MockTransport(_handler),
+        ),
+        "sbx-1",
+    )
+    try:
+        with pytest.raises(InvalidArgumentException):
+            await async_adapter.create(
+                credentials=[{"name": "   ", "source": {"value": "secret"}}],
+                bindings=[],
+            )
+    finally:
+        await async_adapter.aclose()
+    assert requests == []
+
+    sync_transport = _StaticSyncTransport(200, b"{}", "req-unused")
+    sync_adapter = NetworkPolicyAdapterSync(
+        ConnectionConfigSync(domain="example.com:8080", transport=sync_transport),
+        "sbx-1",
+    )
+    try:
+        with pytest.raises(InvalidArgumentException):
+            sync_adapter.create(
+                credentials=[{"name": "tok", "source": {"value": ""}}],
+                bindings=[],
+            )
+    finally:
+        sync_adapter.close()
+    assert sync_transport.requests == []

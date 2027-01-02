@@ -41,6 +41,7 @@ from opensandbox._httpx import (
     non_closing_async_transport,
 )
 from opensandbox.adapters.converter.credential_payload import (
+    decode_vault_response,
     dump_binding_mutation_set,
     dump_bindings,
     dump_credential_mutation_set,
@@ -217,15 +218,13 @@ class NetworkPolicyAdapter(Egress):
         *,
         operation: str,
         json_body: object | None = None,
-    ) -> object:
+    ) -> httpx.Response:
         path = _VAULT_PATH.format(sandbox_id=quote(self.sandbox_id, safe="")) + suffix
         response = await self._httpx_client.request(method, path, json=json_body)
         if response.status_code < 200 or response.status_code >= 300:
             logger.debug(f"{operation} failed with HTTP {response.status_code}")
             raise build_api_exception_from_httpx(response, operation)
-        if response.status_code == 204 or not response.content:
-            return None
-        return response.json()
+        return response
 
     async def create(
         self,
@@ -234,7 +233,7 @@ class NetworkPolicyAdapter(Egress):
         bindings: list[CredentialBinding | dict[str, object]],
     ) -> CredentialVaultState:
         try:
-            payload = await self._vault_request(
+            response = await self._vault_request(
                 "POST",
                 "",
                 operation="Create credential vault",
@@ -243,7 +242,9 @@ class NetworkPolicyAdapter(Egress):
                     "bindings": dump_bindings(bindings),
                 },
             )
-            return CredentialVaultState.model_validate(payload)
+            return decode_vault_response(
+                response, CredentialVaultState, operation="Create credential vault"
+            )
         except SandboxApiException as e:
             logger.warning("Failed to create credential vault for sandbox %s: HTTP %s", self.sandbox_id, e.status_code)
             raise
@@ -253,10 +254,12 @@ class NetworkPolicyAdapter(Egress):
 
     async def get(self) -> CredentialVaultState:
         try:
-            payload = await self._vault_request(
+            response = await self._vault_request(
                 "GET", "", operation="Get credential vault"
             )
-            return CredentialVaultState.model_validate(payload)
+            return decode_vault_response(
+                response, CredentialVaultState, operation="Get credential vault"
+            )
         except SandboxApiException as e:
             logger.warning("Failed to get credential vault for sandbox %s: HTTP %s", self.sandbox_id, e.status_code)
             raise
@@ -281,13 +284,15 @@ class NetworkPolicyAdapter(Egress):
             binding_mutations = dump_binding_mutation_set(bindings)
             if binding_mutations is not None:
                 body["bindings"] = binding_mutations
-            payload = await self._vault_request(
+            response = await self._vault_request(
                 "PATCH",
                 "",
                 operation="Patch credential vault",
                 json_body=body,
             )
-            return CredentialVaultState.model_validate(payload)
+            return decode_vault_response(
+                response, CredentialVaultState, operation="Patch credential vault"
+            )
         except SandboxApiException as e:
             logger.warning("Failed to patch credential vault for sandbox %s: HTTP %s", self.sandbox_id, e.status_code)
             raise
@@ -309,12 +314,16 @@ class NetworkPolicyAdapter(Egress):
 
     async def list_credentials(self) -> list[CredentialMetadata]:
         try:
-            payload = await self._vault_request(
+            response = await self._vault_request(
                 "GET",
                 "/credentials",
                 operation="List credential vault credentials",
             )
-            return CredentialListResponse.model_validate(payload).credentials
+            return decode_vault_response(
+                response,
+                CredentialListResponse,
+                operation="List credential vault credentials",
+            ).credentials
         except SandboxApiException as e:
             logger.warning("Failed to list credential vault credentials for sandbox %s: HTTP %s", self.sandbox_id, e.status_code)
             raise
@@ -324,12 +333,16 @@ class NetworkPolicyAdapter(Egress):
 
     async def get_credential(self, name: str) -> CredentialMetadata:
         try:
-            payload = await self._vault_request(
+            response = await self._vault_request(
                 "GET",
                 f"/credentials/{quote(name, safe='')}",
                 operation="Get credential vault credential",
             )
-            return CredentialMetadata.model_validate(payload)
+            return decode_vault_response(
+                response,
+                CredentialMetadata,
+                operation="Get credential vault credential",
+            )
         except SandboxApiException as e:
             logger.warning("Failed to get credential vault credential for sandbox %s: HTTP %s", self.sandbox_id, e.status_code)
             raise
@@ -339,12 +352,16 @@ class NetworkPolicyAdapter(Egress):
 
     async def list_bindings(self) -> list[CredentialBindingMetadata]:
         try:
-            payload = await self._vault_request(
+            response = await self._vault_request(
                 "GET",
                 "/bindings",
                 operation="List credential vault bindings",
             )
-            return CredentialBindingListResponse.model_validate(payload).bindings
+            return decode_vault_response(
+                response,
+                CredentialBindingListResponse,
+                operation="List credential vault bindings",
+            ).bindings
         except SandboxApiException as e:
             logger.warning("Failed to list credential vault bindings for sandbox %s: HTTP %s", self.sandbox_id, e.status_code)
             raise
@@ -354,12 +371,16 @@ class NetworkPolicyAdapter(Egress):
 
     async def get_binding(self, name: str) -> CredentialBindingMetadata:
         try:
-            payload = await self._vault_request(
+            response = await self._vault_request(
                 "GET",
                 f"/bindings/{quote(name, safe='')}",
                 operation="Get credential vault binding",
             )
-            return CredentialBindingMetadata.model_validate(payload)
+            return decode_vault_response(
+                response,
+                CredentialBindingMetadata,
+                operation="Get credential vault binding",
+            )
         except SandboxApiException as e:
             logger.warning("Failed to get credential vault binding for sandbox %s: HTTP %s", self.sandbox_id, e.status_code)
             raise
