@@ -132,8 +132,22 @@ class CommandsAdapterTest {
     }
 
     @Test
-    fun `run does not resend a stream start that was redirected before the wake answer`() {
+    fun `run rejects a redirect that would change a command POST to GET`() {
         mockWebServer.enqueue(MockResponse().setResponseCode(303).setHeader("Location", "/elsewhere"))
+        mockWebServer.enqueue(MockResponse().setBody("""data: {"type":"execution_complete","timestamp":1}""" + "\n\n"))
+
+        val error =
+            assertThrows<SandboxApiException> {
+                commandsAdapter.run(RunCommandRequest.builder().command("echo test").build())
+            }
+
+        assertEquals(303, error.statusCode)
+        assertEquals(1, mockWebServer.requestCount)
+    }
+
+    @Test
+    fun `run does not resend a stream start that was redirected before the wake answer`() {
+        mockWebServer.enqueue(MockResponse().setResponseCode(307).setHeader("Location", "/elsewhere"))
         mockWebServer.enqueue(
             MockResponse()
                 .setResponseCode(503)

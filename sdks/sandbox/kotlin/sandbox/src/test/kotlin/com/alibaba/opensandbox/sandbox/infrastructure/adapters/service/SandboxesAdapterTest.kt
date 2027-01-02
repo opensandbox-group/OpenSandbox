@@ -18,6 +18,7 @@ package com.alibaba.opensandbox.sandbox.infrastructure.adapters.service
 
 import com.alibaba.opensandbox.sandbox.HttpClientProvider
 import com.alibaba.opensandbox.sandbox.api.SandboxesApi
+import com.alibaba.opensandbox.sandbox.api.infrastructure.ClientException
 import com.alibaba.opensandbox.sandbox.api.models.ResumeSandboxRequest
 import com.alibaba.opensandbox.sandbox.config.ConnectionConfig
 import com.alibaba.opensandbox.sandbox.domain.exceptions.InvalidArgumentException
@@ -44,6 +45,8 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.jupiter.api.AfterEach
@@ -82,6 +85,67 @@ class SandboxesAdapterTest {
     fun tearDown() {
         mockWebServer.shutdown()
         httpClientProvider.close()
+    }
+
+    @Test
+    fun `killSandbox rejects a redirect even if the target would return success`() {
+        mockWebServer.enqueue(
+            MockResponse()
+                .setResponseCode(302)
+                .setHeader("Location", "/elsewhere")
+                .setHeader("X-Request-ID", "redirect-1"),
+        )
+        mockWebServer.enqueue(MockResponse().setResponseCode(200))
+
+        val error = assertThrows(SandboxApiException::class.java) { sandboxesAdapter.killSandbox("sandbox-1") }
+
+        assertEquals(302, error.statusCode)
+        assertEquals("redirect-1", error.requestId)
+        assertFalse(error.isRetryable)
+        assertTrue(error.message.orEmpty().contains("DELETE"))
+        assertEquals(1, mockWebServer.requestCount)
+        assertEquals("DELETE", mockWebServer.takeRequest().method)
+    }
+
+    @Test
+    fun `standalone generated client also refuses a write downgrade`() {
+        mockWebServer.enqueue(MockResponse().setResponseCode(301).setHeader("Location", "/elsewhere"))
+        mockWebServer.enqueue(MockResponse().setResponseCode(200))
+        val api = SandboxesApi(mockWebServer.url("/v1").toString())
+
+        val error = assertThrows(ClientException::class.java) { api.sandboxesSandboxIdPausePost("sandbox-1") }
+
+        assertEquals(301, error.statusCode)
+        assertEquals(1, mockWebServer.requestCount)
+        assertEquals("POST", mockWebServer.takeRequest().method)
+    }
+
+    @Test
+    fun `generated client respects an explicit no-follow policy`() {
+        repeat(2) { mockWebServer.enqueue(MockResponse().setResponseCode(302).setHeader("Location", "/elsewhere")) }
+        val client = OkHttpClient.Builder().followRedirects(false).build()
+        val api = SandboxesApi(mockWebServer.url("/v1").toString(), client)
+
+        val response = api.sandboxesSandboxIdDeleteWithHttpInfo("sandbox-1")
+
+        assertEquals(302, response.statusCode)
+        assertEquals(listOf("/elsewhere"), response.headers["location"])
+        assertThrows(UnsupportedOperationException::class.java) { api.sandboxesSandboxIdDelete("sandbox-1") }
+        assertEquals(2, mockWebServer.requestCount)
+    }
+
+    @Test
+    fun `generated client preserves custom call factory overrides`() {
+        mockWebServer.enqueue(MockResponse().setResponseCode(204))
+        val client =
+            object : OkHttpClient() {
+                override fun newCall(request: Request) = super.newCall(request.newBuilder().header("X-Custom", "caller").build())
+            }
+        val api = SandboxesApi(mockWebServer.url("/v1").toString(), client)
+
+        api.sandboxesSandboxIdDelete("sandbox-1")
+
+        assertEquals("caller", mockWebServer.takeRequest().getHeader("X-Custom"))
     }
 
     @Test

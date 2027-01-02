@@ -16,6 +16,7 @@
 
 package com.alibaba.opensandbox.sandbox.infrastructure.adapters.converter
 
+import com.alibaba.opensandbox.sandbox.api.infrastructure.ApiResponse
 import com.alibaba.opensandbox.sandbox.api.infrastructure.ClientError
 import com.alibaba.opensandbox.sandbox.api.infrastructure.ClientException
 import com.alibaba.opensandbox.sandbox.api.infrastructure.ServerError
@@ -47,10 +48,12 @@ import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.time.Duration
 import javax.net.ssl.SSLException
+import com.alibaba.opensandbox.sandbox.api.diagnostic.infrastructure.ApiResponse as DiagnosticApiResponse
 import com.alibaba.opensandbox.sandbox.api.diagnostic.infrastructure.ClientError as DiagnosticClientError
 import com.alibaba.opensandbox.sandbox.api.diagnostic.infrastructure.ClientException as DiagnosticClientException
 import com.alibaba.opensandbox.sandbox.api.diagnostic.infrastructure.ServerError as DiagnosticServerError
 import com.alibaba.opensandbox.sandbox.api.diagnostic.infrastructure.ServerException as DiagnosticServerException
+import com.alibaba.opensandbox.sandbox.api.egress.infrastructure.ApiResponse as EgressApiResponse
 import com.alibaba.opensandbox.sandbox.api.egress.infrastructure.ClientError as EgressClientError
 import com.alibaba.opensandbox.sandbox.api.egress.infrastructure.ClientException as EgressClientException
 import com.alibaba.opensandbox.sandbox.api.egress.infrastructure.ServerError as EgressServerError
@@ -325,14 +328,10 @@ private fun Exception.toApiException(): SandboxApiException {
 
     val headers: Map<String, List<String>>? =
         when (rawResponse) {
-            is ClientError<*> -> rawResponse.headers
-            is ServerError<*> -> rawResponse.headers
-            is ExecdClientError<*> -> rawResponse.headers
-            is ExecdServerError<*> -> rawResponse.headers
-            is DiagnosticClientError<*> -> rawResponse.headers
-            is DiagnosticServerError<*> -> rawResponse.headers
-            is EgressClientError<*> -> rawResponse.headers
-            is EgressServerError<*> -> rawResponse.headers
+            is ApiResponse<*> -> rawResponse.headers
+            is ExecdApiResponse<*> -> rawResponse.headers
+            is DiagnosticApiResponse<*> -> rawResponse.headers
+            is EgressApiResponse<*> -> rawResponse.headers
             else -> null
         }
 
