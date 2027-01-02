@@ -23,6 +23,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import timedelta
 
+import anyio
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from opensandbox import Sandbox, SandboxManager
@@ -64,14 +65,28 @@ class ServerState:
     connecting: dict[str, asyncio.Task[Sandbox | Exception]] = field(
         default_factory=dict
     )
+    # Pausing or killing a sandbox ends coalescing, not the worker's lifetime.
+    _connect_tasks: set[asyncio.Task[Sandbox | Exception]] = field(
+        default_factory=set, init=False, repr=False
+    )
     kill_epochs: dict[str, int] = field(default_factory=dict)
     # What advanced kill_epochs last, for the error an interrupted connect reports.
     epoch_reasons: dict[str, str] = field(default_factory=dict)
+    _closed: bool = field(default=False, init=False, repr=False)
 
     async def add(self, sandbox: Sandbox) -> None:
         async with self.lock:
-            old = self.sandboxes.get(sandbox.id)
-            self.sandboxes[sandbox.id] = sandbox
+            if self._closed:
+                closed = True
+                old: Sandbox | None = None
+            else:
+                closed = False
+                old = self.sandboxes.get(sandbox.id)
+                self.sandboxes[sandbox.id] = sandbox
+        if closed:
+            with contextlib.suppress(Exception):
+                await sandbox.close()
+            raise ToolError("Sandbox registry is closed")
         if old is not None and old is not sandbox:
             await old.close()
 
@@ -85,25 +100,61 @@ class ServerState:
 
     async def aclose(self) -> None:
         async with self.lock:
+            self._closed = True
             sandboxes = list(self.sandboxes.values())
             self.sandboxes.clear()
-        for sandbox in sandboxes:
-            with contextlib.suppress(Exception):
-                await sandbox.close()
-        await self.connection_config.close_transport_if_owned()
+            connecting = list(self._connect_tasks)
+            self.connecting.clear()
+        try:
+            try:
+                for task in connecting:
+                    task.cancel()
+                if connecting:
+                    await asyncio.gather(*connecting, return_exceptions=True)
+            finally:
+                for sandbox in sandboxes:
+                    with contextlib.suppress(Exception):
+                        await sandbox.close()
+        finally:
+            await self.connection_config.close_transport_if_owned()
 
 
 def _discard_connecting(
     state: ServerState, sandbox_id: str, task: asyncio.Task[Sandbox | Exception]
 ) -> None:
+    state._connect_tasks.discard(task)
     # Only pop if this task is still the mapped entry (a stale callback
     # must not evict a newer connect).
     if state.connecting.get(sandbox_id) is task:
         state.connecting.pop(sandbox_id)
 
 
-def _connect_interrupted_error(state: ServerState, sandbox_id: str) -> ToolError:
-    reason = state.epoch_reasons.get(sandbox_id, "killed")
+async def _close_detached(sandbox: Sandbox) -> None:
+    # Shutdown can cancel the worker after this handle has left the registry.
+    with anyio.CancelScope(shield=True):
+        closing = asyncio.create_task(sandbox.close())
+        try:
+            with contextlib.suppress(Exception):
+                await asyncio.shield(closing)
+        except asyncio.CancelledError:
+            with contextlib.suppress(Exception):
+                await closing
+            raise
+
+
+def _interruption_reason(
+    state: ServerState, sandbox_id: str, expected_epoch: int
+) -> str | None:
+    if state._closed:
+        return "closed"
+    if state.kill_epochs.get(sandbox_id, 0) != expected_epoch:
+        return state.epoch_reasons.get(sandbox_id, "killed")
+    return None
+
+
+def _interruption_error(sandbox_id: str, reason: str) -> ToolError:
+    if reason == "closed":
+        return ToolError("Sandbox registry is closed")
     return ToolError(f"Sandbox {sandbox_id} was {reason} while connection was in progress")
 
 
@@ -190,18 +241,24 @@ def register_tools(
         except Exception as exc:
             return exc
         old: Sandbox | None = None
-        interrupted_while_connecting = False
-        async with state.lock:
-            if state.kill_epochs.get(sandbox_id, 0) != expected_epoch:
-                interrupted_while_connecting = True
-            else:
-                old = state.sandboxes.get(sandbox.id)
-                state.sandboxes[sandbox.id] = sandbox
-        if interrupted_while_connecting:
-            await sandbox.close()
-            return _connect_interrupted_error(state, sandbox_id)
+        interrupted_reason: str | None = None
+        try:
+            async with state.lock:
+                interrupted_reason = _interruption_reason(
+                    state, sandbox_id, expected_epoch
+                )
+                if interrupted_reason is None:
+                    old = state.sandboxes.get(sandbox.id)
+                    state.sandboxes[sandbox.id] = sandbox
+        except BaseException:
+            with contextlib.suppress(Exception):
+                await sandbox.close()
+            raise
+        if interrupted_reason is not None:
+            await _close_detached(sandbox)
+            return _interruption_error(sandbox_id, interrupted_reason)
         if old is not None and old is not sandbox:
-            await old.close()
+            await _close_detached(old)
         return sandbox
 
     async def _get_or_connect_sandbox(
@@ -213,6 +270,8 @@ def register_tools(
         # runs outside the lock so a slow connect can't stall unrelated
         # tool calls. Same-id connects still coalesce onto one task.
         async with state.lock:
+            if state._closed:
+                raise ToolError("Sandbox registry is closed")
             sandbox = state.sandboxes.get(sandbox_id)
             if sandbox is not None:
                 return sandbox
@@ -228,6 +287,7 @@ def register_tools(
                     _connect_and_register(sandbox_id, epoch)
                 )
                 state.connecting[sandbox_id] = task
+                state._connect_tasks.add(task)
                 task.add_done_callback(
                     lambda t: _discard_connecting(state, sandbox_id, t)
                 )
@@ -250,40 +310,56 @@ def register_tools(
         # Check 1 (before validation): a sandbox killed or paused while its
         # handle was being obtained must not issue get_info() through the
         # handle or touch the registry.
-        async with state.lock:
-            killed = state.kill_epochs.get(sandbox_id, 0) != expected_epoch
-        if killed:
-            with contextlib.suppress(Exception):
-                await sandbox.close()
-            raise _connect_interrupted_error(state, sandbox_id)
+        try:
+            async with state.lock:
+                interrupted_reason = _interruption_reason(
+                    state, sandbox_id, expected_epoch
+                )
+            if interrupted_reason is not None:
+                raise _interruption_error(sandbox_id, interrupted_reason)
+        except BaseException:
+            with anyio.CancelScope(shield=True):
+                with contextlib.suppress(Exception):
+                    await sandbox.close()
+            raise
         # Validate the new handle before it replaces, and closes, a previously
         # registered one: a failed get_info() must leave the existing entry
         # usable instead of emptying the registry.
         try:
             info = await sandbox.get_info()
         except BaseException as exc:
-            with contextlib.suppress(Exception):
-                await sandbox.close()
-            # Check 2: a kill or pause can make get_info() itself fail; it
-            # still deserves the interrupted error rather than the API failure.
-            async with state.lock:
-                killed = state.kill_epochs.get(sandbox_id, 0) != expected_epoch
-            if killed:
-                raise _connect_interrupted_error(state, sandbox_id) from exc
+            with anyio.CancelScope(shield=True):
+                with contextlib.suppress(Exception):
+                    await sandbox.close()
+            if isinstance(exc, Exception):
+                # Check 2: a kill, pause, or shutdown can make get_info() itself fail; it
+                # still deserves the interrupted error rather than the API failure.
+                async with state.lock:
+                    interrupted_reason = _interruption_reason(
+                        state, sandbox_id, expected_epoch
+                    )
+                if interrupted_reason is not None:
+                    raise _interruption_error(sandbox_id, interrupted_reason) from exc
             raise
         # Check 3: a kill or pause between validation and registration. One
         # after registration is covered by sandbox_kill and sandbox_pause
         # popping the entry.
         old: Sandbox | None = None
-        async with state.lock:
-            killed = state.kill_epochs.get(sandbox_id, 0) != expected_epoch
-            if not killed:
-                old = state.sandboxes.get(sandbox.id)
-                state.sandboxes[sandbox.id] = sandbox
-        if killed:
-            with contextlib.suppress(Exception):
-                await sandbox.close()
-            raise _connect_interrupted_error(state, sandbox_id)
+        try:
+            async with state.lock:
+                interrupted_reason = _interruption_reason(
+                    state, sandbox_id, expected_epoch
+                )
+                if interrupted_reason is None:
+                    old = state.sandboxes.get(sandbox.id)
+                    state.sandboxes[sandbox.id] = sandbox
+            if interrupted_reason is not None:
+                raise _interruption_error(sandbox_id, interrupted_reason)
+        except BaseException:
+            with anyio.CancelScope(shield=True):
+                with contextlib.suppress(Exception):
+                    await sandbox.close()
+            raise
         if old is not None and old is not sandbox:
             with contextlib.suppress(Exception):
                 await old.close()
@@ -397,6 +473,9 @@ def register_tools(
         image_spec = (
             SandboxImageSpec(image=image, auth=image_auth) if image is not None else None
         )
+        async with state.lock:
+            if state._closed:
+                raise ToolError("Sandbox registry is closed")
         if ctx:
             await ctx.report_progress(
                 progress=0.3, total=1.0, message="Creating sandbox"
@@ -434,7 +513,35 @@ def register_tools(
                 skip_health_check=skip_health_check,
                 connection_config=connection_config,
             )
-        await state.add(sandbox)
+        closed = False
+        old: Sandbox | None = None
+        try:
+            async with state.lock:
+                if state._closed:
+                    closed = True
+                else:
+                    old = state.sandboxes.get(sandbox.id)
+                    state.sandboxes[sandbox.id] = sandbox
+        except BaseException:
+            with anyio.CancelScope(shield=True):
+                try:
+                    with contextlib.suppress(Exception):
+                        await sandbox.kill()
+                finally:
+                    with contextlib.suppress(Exception):
+                        await sandbox.close()
+            raise
+        if closed:
+            try:
+                with contextlib.suppress(Exception):
+                    await sandbox.kill()
+            finally:
+                with contextlib.suppress(Exception):
+                    await sandbox.close()
+            raise ToolError("Sandbox registry is closed")
+        if old is not None and old is not sandbox:
+            with contextlib.suppress(Exception):
+                await old.close()
         try:
             if ctx:
                 await ctx.report_progress(
@@ -482,6 +589,8 @@ def register_tools(
             result = await sandbox_connect(sandbox_id="sbx_123")
         """
         async with state.lock:
+            if state._closed:
+                raise ToolError("Sandbox registry is closed")
             expected_epoch = state.kill_epochs.get(sandbox_id, 0)
         sandbox = await Sandbox.connect(
             sandbox_id,
@@ -559,6 +668,8 @@ def register_tools(
             result = await sandbox_resume(sandbox_id="sbx_123")
         """
         async with state.lock:
+            if state._closed:
+                raise ToolError("Sandbox registry is closed")
             expected_epoch = state.kill_epochs.get(sandbox_id, 0)
         sandbox = await Sandbox.resume(
             sandbox_id,
