@@ -46,3 +46,4 @@ This is the complete list of OpenSandbox Enhancement Proposals:
 | [OSEP-0038](0038-openkruise-agents-workload-provider.md) | OpenKruise Agents Workload Provider | draft | 2026-12-10 |
 | [OSEP-0039](0039-pre-pause-memory-reclaim-for-fast-sandbox.md) | Opt-In Pre-Pause Memory Reclaim for Fast Sandbox | provisional | 2026-12-22 |
 | [OSEP-0040](0040-credential-vault-snapshot-encryption.md) | Credential Vault At-Rest Encryption for Snapshot and Egress Persistence | implemented | 2026-12-28 |
+| [OSEP-0051](0051-sandbox-identity-tokens.md) | Server-Issued Sandbox Identity Tokens with a JWKS Endpoint | draft | 2026-12-20 |
