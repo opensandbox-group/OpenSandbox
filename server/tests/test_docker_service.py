@@ -35,6 +35,7 @@ from opensandbox_server.config import (
     EgressConfig,
     EgressUpstreamProxyConfig,
     RuntimeConfig,
+    SecureRuntimeConfig,
     ServerConfig,
     StorageConfig,
     IngressConfig,
@@ -1360,6 +1361,44 @@ async def test_network_policy_requires_egress_image(mock_docker):
 
     assert exc.value.status_code == status.HTTP_400_BAD_REQUEST
     assert exc.value.detail["code"] == SandboxErrorCodes.INVALID_PARAMETER
+
+
+@pytest.mark.parametrize(
+    "runtime_type, docker_runtime", [("gvisor", "runsc"), ("kata", "kata-runtime")]
+)
+@pytest.mark.asyncio
+@patch("opensandbox_server.services.docker.docker_service.docker")
+async def test_network_policy_rejected_with_secure_runtime(
+    mock_docker, runtime_type, docker_runtime
+):
+    mock_client = MagicMock()
+    mock_client.containers.list.return_value = []
+    mock_docker.from_env.return_value = mock_client
+
+    cfg = _app_config()
+    cfg.docker.network_mode = "bridge"
+    cfg.egress = EgressConfig(image="egress:latest")
+    cfg.secure_runtime = SecureRuntimeConfig(type=runtime_type, docker_runtime=docker_runtime)
+    service = DockerSandboxService(config=cfg)
+
+    request = CreateSandboxRequest(
+        image=ImageSpec(uri="python:3.11"),
+        timeout=120,
+        resourceLimits=ResourceLimits(root={}),
+        env={},
+        metadata={},
+        entrypoint=["python"],
+        networkPolicy=NetworkPolicy(default_action="deny", egress=[]),
+    )
+
+    with pytest.raises(HTTPException) as exc:
+        await service.create_sandbox(request)
+
+    assert exc.value.status_code == status.HTTP_400_BAD_REQUEST
+    assert exc.value.detail["code"] == SandboxErrorCodes.INVALID_PARAMETER
+    assert f"secure_runtime.type='{runtime_type}'" in exc.value.detail["message"]
+    mock_client.api.create_container.assert_not_called()
+    mock_client.containers.create.assert_not_called()
 
 
 @pytest.mark.asyncio

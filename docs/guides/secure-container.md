@@ -16,7 +16,7 @@ If you want sub-second Firecracker microVM startup, memory+disk pause/resume, an
 `[secure_runtime]` is configured **on the Lifecycle Server by administrators** — sandbox creation requests, SDK calls, and `osb` CLI commands require **no code changes**.
 
 - If your platform deploys multiple Server endpoints for different security tiers (for example, `opensandbox-runc` vs. `opensandbox-kata`), select the runtime by pointing `ConnectionConfig(domain=...)` at the corresponding Server endpoint and keep all lifecycle calls for that sandbox on the same endpoint.
-- Check the [Compatibility Matrix](#compatibility-matrix) before combining gVisor with outbound `networkPolicy` or Kubernetes pause/resume snapshots.
+- Check the [Compatibility Matrix](#compatibility-matrix) before combining gVisor with outbound `networkPolicy` or Kubernetes pause/resume snapshots, and before combining Kata with `networkPolicy` on Docker.
 
 ### Compatibility Matrix
 
@@ -24,7 +24,7 @@ If you want sub-second Firecracker microVM startup, memory+disk pause/resume, an
 |---|---|---|---|---|
 | **Isolation boundary** | Host kernel namespaces + cgroups | User-space kernel | Dedicated guest Linux VM | Dedicated microVM |
 | **Syscall compatibility** | Full | Partial (user-space netstack/VFS) | Full | Limited |
-| **Egress Sidecar (`networkPolicy` / [Credential Vault](/guides/credential-vault))** | Yes | **No** (rejected with `400`; gVisor lacks iptables/nft `nat` table) | Yes | Yes |
+| **Egress Sidecar (`networkPolicy` / [Credential Vault](/guides/credential-vault))** | Yes | **No** (rejected with `400`; gVisor lacks iptables/nft `nat` table) | Kubernetes only (rejected with `400` on Docker, where VM traffic bypasses the sidecar) | Yes |
 | **Kubernetes [Pause & Resume](/guides/pause-resume) (rootfs OCI commit)** | Yes | **No** (rejected with `409`) | Yes | Yes |
 | **Docker snapshot (`docker commit`)** | Yes | Requires `--overlay2=none` on `runsc` | Yes | Not supported on Docker |
 | **GPU passthrough** | Yes | Yes (with `nvproxy`) | Yes | No |
@@ -170,6 +170,6 @@ kubectl get pod <pod-name> -n <namespace> -o jsonpath='{.spec.runtimeClassName}'
 | Symptom | Common Cause | Resolution |
 |---|---|---|
 | Server fails to start (`runtime ... is not available` / `RuntimeClass ... does not exist`) | Docker `daemon.json` missing runtime or Kubernetes `RuntimeClass` not created | Register the runtime and restart Docker, or `kubectl apply` the `RuntimeClass`. |
-| Sandbox creation fails with `400` when `networkPolicy` is set | `secure_runtime.type = "gvisor"` does not support the `nat` table required by the Egress sidecar | Switch to `secure_runtime.type = "kata"`, enforce FQDN policies at the CNI layer (e.g. Cilium), or omit `networkPolicy`. |
+| Sandbox creation fails with `400` when `networkPolicy` is set | `secure_runtime.type = "gvisor"` does not support the `nat` table required by the Egress sidecar; on Docker, no secure runtime (gVisor or Kata) shares the sidecar's network stack | On Kubernetes, switch to `secure_runtime.type = "kata"` or enforce FQDN policies at the CNI layer (e.g. Cilium); on Docker, use the default `runc` runtime; otherwise omit `networkPolicy`. |
 | Pod stuck in `ContainerCreating` | Node lacks the containerd shim or Pod landed on a node without `/dev/kvm` | Add `scheduling.nodeSelector` to the `RuntimeClass` targeting nodes with the shim and KVM installed. |
 | Workload exits immediately under gVisor | Application invokes an unimplemented Linux syscall | Enable `runsc` `--strace` debug logging to identify the syscall, or run the workload on Kata Containers (full Linux guest kernel). |

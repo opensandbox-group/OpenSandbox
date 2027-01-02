@@ -116,5 +116,5 @@ data:
 ## Verification and Runtime Caveats
 
 - **Verify live nftables state**: Run `nft list table inet opensandbox` (sidecar) or `nft list table inet opensandbox-fast-sandbox` (Fastlet) to confirm the port-cap complement and deny sets, and monitor denied counters via [Telemetry](/guides/telemetry#egress-sidecar) and [Kernel Drop Telemetry](/guides/egress-drop-telemetry).
-- **Incompatible layers**: Egress `dns+nft` works with `runc` and Kata Containers, **not** gVisor (see [Compatibility Matrix](/guides/secure-container#compatibility-matrix)) and **not** transparent service-mesh sidecars (exclude sandbox Pods from Istio/Envoy injection).
+- **Incompatible layers**: Egress `dns+nft` works with `runc` and Kata Containers on Kubernetes, **not** gVisor or Kata on Docker (see [Compatibility Matrix](/guides/secure-container#compatibility-matrix)) and **not** transparent service-mesh sidecars (exclude sandbox Pods from Istio/Envoy injection).
 - **Revoking established connections**: On classic Pod sidecars, pass `?dropEstablished=true` when calling `PATCH` or `DELETE /sandboxes/{sandboxId}/networkpolicy` to sever existing keep-alive connections to newly denied destinations immediately.

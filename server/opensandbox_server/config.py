@@ -2115,8 +2115,9 @@ class AppConfig(BaseModel):
     def _validate_egress_forward_runtime(self) -> None:
         # Forward mode needs the sidecar nftables capture plane (OSEP-0030).
         # Docker bridge and Kubernetes non-pooled runtimes are supported;
-        # gVisor lacks nftables, and Fast Sandbox is rejected per-request until
-        # its shared-egress data plane lands.
+        # gVisor lacks nftables, a Docker sandbox under any secure runtime does
+        # not share the runc sidecar's network stack, and Fast Sandbox is
+        # rejected per-request until its shared-egress data plane lands.
         if self.runtime.type not in ("docker", "kubernetes"):
             raise ValueError(
                 f'egress.mode = "forward" is not yet supported with runtime.type = {self.runtime.type!r}'
@@ -2126,6 +2127,11 @@ class AppConfig(BaseModel):
                 'egress.mode = "forward" is not compatible with secure_runtime.type = "gvisor"'
             )
         if self.runtime.type == "docker":
+            if self.secure_runtime is not None and self.secure_runtime.type:
+                raise ValueError(
+                    'egress.mode = "forward" is not compatible with secure_runtime.type = '
+                    f'"{self.secure_runtime.type}" on runtime.type = "docker"'
+                )
             if (self.docker.network_mode or "").lower() != "bridge":
                 raise ValueError(
                     'egress.mode = "forward" requires docker.network_mode = "bridge"'

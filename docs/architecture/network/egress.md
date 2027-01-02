@@ -59,7 +59,7 @@ To balance L7 visibility against resource overhead and blast radius, OpenSandbox
 ## Service Mesh Compatibility
 
 ::: warning Incompatible with Transparent Mesh Sidecars and gVisor
-Egress assumes sole ownership of transparent `iptables`/`nftables` traffic redirection inside the sandbox network namespace. Injecting a transparent service-mesh sidecar (such as Istio/Envoy) into sandbox Pods conflicts with egress packet redirection — exclude sandbox namespaces/pods from mesh sidecar injection. Similarly, gVisor's user-space network stack lacks required `nftables` hooks; use **Kata Containers** or **Firecracker** when pairing egress enforcement with strong VM isolation ([Secure Container compatibility](/guides/secure-container#compatibility-matrix)).
+Egress assumes sole ownership of transparent `iptables`/`nftables` traffic redirection inside the sandbox network namespace. Injecting a transparent service-mesh sidecar (such as Istio/Envoy) into sandbox Pods conflicts with egress packet redirection — exclude sandbox namespaces/pods from mesh sidecar injection. Similarly, gVisor's user-space network stack lacks required `nftables` hooks; use **Kata Containers** or **Firecracker** on Kubernetes when pairing egress enforcement with strong VM isolation ([Secure Container compatibility](/guides/secure-container#compatibility-matrix)).
 :::
 
 ## Observability (OpenTelemetry)

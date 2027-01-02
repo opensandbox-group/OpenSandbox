@@ -123,6 +123,10 @@ def test_dns_upstreams_requires_forward_mode():
             "gvisor",
         ),
         (
+            {"secure_runtime": SecureRuntimeConfig(type="kata", docker_runtime="kata-runtime")},
+            'secure_runtime.type = "kata" on runtime.type = "docker"',
+        ),
+        (
             {
                 "runtime": RuntimeConfig(type="kubernetes", execd_image="execd:latest"),
                 "kubernetes": KubernetesRuntimeConfig(),

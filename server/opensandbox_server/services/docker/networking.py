@@ -68,7 +68,6 @@ from opensandbox_server.services.helpers import (
 from opensandbox_server.services.validators import (
     ensure_credential_proxy_configured,
     ensure_egress_configured,
-    ensure_egress_runtime_compatible,
 )
 
 logger = logging.getLogger(__name__)
@@ -256,7 +255,25 @@ class DockerNetworkingMixin:
         ensure_credential_proxy_configured(
             request.credential_proxy, request.network_policy, self.app_config.egress
         )
-        ensure_egress_runtime_compatible(request.network_policy, self.app_config.secure_runtime)
+        # The sandbox joins the runc egress sidecar's network namespace
+        # (network_mode="container:<id>"). A secure runtime runs the sandbox on
+        # its own network stack (gVisor netstack, Kata guest kernel), so its
+        # traffic never crosses the sidecar's nftables rules and the policy
+        # would silently not apply.
+        secure_runtime = self.app_config.secure_runtime
+        if secure_runtime is not None and secure_runtime.type:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "code": SandboxErrorCodes.INVALID_PARAMETER,
+                    "message": (
+                        f"networkPolicy is not supported with secure_runtime.type='{secure_runtime.type}' "
+                        "on the Docker runtime: the sandbox does not share the egress sidecar's "
+                        "network stack, so the policy would not be enforced. Remove networkPolicy, "
+                        "or use the default runc runtime or runtime.type='kubernetes'."
+                    ),
+                },
+            )
 
     def _ensure_secure_access_support(self, request) -> None:
         """Validate that secure access can be honored under the current Docker runtime."""

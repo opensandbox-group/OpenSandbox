@@ -14,7 +14,7 @@ Credential Vault brokers **outbound** credentials for sandboxed AI agents and CL
 - **Server egress configuration**: `[egress].image` set and `[egress].mode = "dns+nft"` (DNS-only and `forward` modes cannot enforce Credential Vault).
 - **Default-deny `networkPolicy` required**: Create the sandbox with `networkPolicy` (`defaultAction: "deny"`) explicitly allowing each bound target host, plus `credentialProxy` enabled (ignored on Fast Sandbox templates, where vaults are attached post-create via the same SDK API).
 - **Unsupported combinations**:
-  - `secure_runtime.type = "gvisor"` (rejected with `400`; use Kata Containers instead).
+  - `secure_runtime.type = "gvisor"`, or `"kata"` on Docker (rejected with `400`; use Kata Containers on Kubernetes instead).
   - Kubernetes `extensions.poolRef` pre-warmed `BatchSandbox` pools (rejected with `400`; use on-demand Pods or Fast Sandbox templates).
   - Pods injected with a transparent service-mesh sidecar (e.g., Istio/Envoy) in the same network namespace — disable mesh injection on sandbox Pods using Credential Vault.
 
