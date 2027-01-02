@@ -42,6 +42,7 @@ import (
 
 	"github.com/alibaba/opensandbox/execd/pkg/binding"
 	"github.com/alibaba/opensandbox/execd/pkg/flag"
+	"github.com/alibaba/opensandbox/execd/pkg/watch"
 	"github.com/alibaba/opensandbox/execd/pkg/web/model"
 )
 
@@ -261,6 +262,23 @@ func TestWatchFilesLimitsDirectories(t *testing.T) {
 	ctrl, rec := newFilesystemController(t, http.MethodGet, "/files/watch?recursive=true&path="+url.QueryEscape(root), nil)
 	ctrl.WatchFiles(binding.CurrentSnapshot())
 	require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+}
+
+func TestWatchFilesEndsWhenDirectoryLimitIsReached(t *testing.T) {
+	setWatchLimits(t, 1, 1)
+	root := t.TempDir()
+	events := openWatch(t, newWatchServer(t), url.Values{
+		"path":      {root},
+		"recursive": {"true"},
+		"events":    {"write"},
+	})
+	require.Equal(t, "init", nextWatchEvent(t, events).Type)
+
+	// The root occupies the only slot. The filter excludes the create event
+	// but must still let the terminal error through.
+	require.NoError(t, os.Mkdir(filepath.Join(root, "sub"), 0o755))
+	require.Equal(t, model.FilesystemWatchEvent{Type: "error", Error: watch.ErrLimit.Error()}, nextWatchEvent(t, events))
+	requireWatchEnded(t, events)
 }
 
 func TestWatchFilesEndsWhenAccessChanges(t *testing.T) {

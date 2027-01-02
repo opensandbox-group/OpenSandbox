@@ -80,7 +80,7 @@ Change events carry `is_dir`. execd also sends a `ping` every 3 seconds to keep 
 A watch ends in one of three ways:
 
 - **The watched directory was removed or moved away.** Its `remove` or `rename` is delivered, then the watch ends normally.
-- **execd ended it with an `error` event**, delivered first. This happens when the directory becomes unreadable or a limit is reached. On `GET /files/watch` it also happens when execd shuts down, or the sandbox moves to another allocation or rotates its access token; a [watch as another identity](#watching-as-another-identity) is cut off in those cases instead, without an `error` event.
+- **execd ended it with an `error` event**, delivered first. This happens when the directory becomes unreadable or a limit is reached. Even a temporary I/O error can end a recursive watch if it prevents execd from listing a directory or watching its subdirectories. On `GET /files/watch` the watch also ends with an `error` when execd shuts down, the sandbox moves to another allocation or its access token rotates. A [watch as another identity](#watching-as-another-identity) is cut off in those cases without an `error` event.
 - **The stream was cut off**, for example by a dropped connection. Events may have been lost in between.
 
 | SDK | Directory removed or moved | `error` event | Cut off |
