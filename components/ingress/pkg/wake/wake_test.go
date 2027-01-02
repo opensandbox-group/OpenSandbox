@@ -26,6 +26,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	fastpathv2 "github.com/alibaba/opensandbox/ingress/pkg/fastpath/v2"
@@ -56,6 +57,7 @@ type scriptedLifecycle struct {
 	resumeErrs  []error
 	resumeCalls int
 	resumeIDs   []string
+	resumeCkpts []string
 	lastReqID   string
 	lastCkpt    string
 	resumeHook  func() // optional; runs inside ResumeSandbox under lock
@@ -81,6 +83,7 @@ func (s *scriptedLifecycle) ResumeSandbox(_ context.Context, _ sandbox.EndpointT
 	s.mu.Lock()
 	s.resumeCalls++
 	s.resumeIDs = append(s.resumeIDs, requestID)
+	s.resumeCkpts = append(s.resumeCkpts, checkpointID)
 	s.lastReqID = requestID
 	s.lastCkpt = checkpointID
 	call := s.resumeCalls - 1
@@ -1346,6 +1349,299 @@ func TestWakeConvergingRunningSandboxAndTimeout(t *testing.T) {
 	require.ErrorIs(t, probeErr, ErrSandboxNotWakeable)
 }
 
+func TestWakeRestartsResumeWhenPollObservesNewCheckpoint(t *testing.T) {
+	t.Run("after accepted resume", func(t *testing.T) {
+		lifecycle := &scriptedLifecycle{
+			probes:     []probeCall{pausedProbe("ckpt-1"), pausedProbe("ckpt-2")},
+			resumeOut:  []sandbox.ResumeOutcome{sandbox.ResumeAccepted, sandbox.ResumeAccepted},
+			resumeErrs: []error{nil, nil},
+		}
+		lifecycle.probeHook = func() {
+			lifecycle.mu.Lock()
+			resumedSecond := lifecycle.resumeCalls >= 2
+			if resumedSecond {
+				lifecycle.probes = []probeCall{readyProbe()}
+			}
+			lifecycle.mu.Unlock()
+		}
+		waker, scripted := newTestWaker(t, Config{
+			ParkBudget:        200 * time.Millisecond,
+			MaxFlightLifetime: 2 * time.Second,
+			ParkMax:           4,
+			RetryInterval:     2 * time.Millisecond,
+		}, lifecycle)
+
+		require.NoError(t, waker.Wake(context.Background(), wakeTarget))
+
+		scripted.mu.Lock()
+		resumeIDs := append([]string(nil), scripted.resumeIDs...)
+		resumeCkpts := append([]string(nil), scripted.resumeCkpts...)
+		scripted.mu.Unlock()
+
+		require.Equal(t, []string{"ckpt-1", "ckpt-2"}, resumeCkpts)
+		require.Len(t, resumeIDs, 2)
+		require.NotEqual(t, resumeIDs[0], resumeIDs[1])
+	})
+
+	t.Run("after joining converging sandbox", func(t *testing.T) {
+		lifecycle := &scriptedLifecycle{
+			probes: []probeCall{
+				pausedProbe("ckpt-1"),
+				{probe: sandbox.SandboxProbe{
+					Phase:          sandbox.SandboxPhaseConverging,
+					RuntimeState:   fastpathv2.RuntimeState_RUNTIME_STATE_READY,
+					DataPlaneState: fastpathv2.DataPlaneState_DATA_PLANE_STATE_PUBLISHING,
+				}},
+				pausedProbe("ckpt-2"),
+			},
+			resumeOut:  []sandbox.ResumeOutcome{sandbox.ResumeConflict, sandbox.ResumeAccepted},
+			resumeErrs: []error{nil, nil},
+		}
+		lifecycle.probeHook = func() {
+			lifecycle.mu.Lock()
+			resumedSecond := lifecycle.resumeCalls >= 2
+			if resumedSecond {
+				lifecycle.probes = []probeCall{readyProbe()}
+			}
+			lifecycle.mu.Unlock()
+		}
+		waker, scripted := newTestWaker(t, Config{
+			ParkBudget:        200 * time.Millisecond,
+			MaxFlightLifetime: 2 * time.Second,
+			ParkMax:           4,
+			RetryInterval:     2 * time.Millisecond,
+		}, lifecycle)
+
+		require.NoError(t, waker.Wake(context.Background(), wakeTarget))
+
+		scripted.mu.Lock()
+		resumeIDs := append([]string(nil), scripted.resumeIDs...)
+		resumeCkpts := append([]string(nil), scripted.resumeCkpts...)
+		scripted.mu.Unlock()
+
+		require.Equal(t, []string{"ckpt-1", "ckpt-2"}, resumeCkpts)
+		require.Len(t, resumeIDs, 2)
+		require.NotEqual(t, resumeIDs[0], resumeIDs[1])
+	})
+
+	t.Run("deadline passes during checkpoint backoff", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			lifecycle := &scriptedLifecycle{
+				probes:     []probeCall{pausedProbe("ckpt-1"), pausedProbe("ckpt-2"), readyProbe()},
+				resumeOut:  []sandbox.ResumeOutcome{sandbox.ResumeAccepted},
+				resumeErrs: []error{nil},
+			}
+			waker, scripted := newTestWaker(t, Config{
+				ParkBudget:        10 * time.Millisecond,
+				RetryInterval:     20 * time.Millisecond,
+				MaxFlightLifetime: time.Second,
+				ParkMax:           1,
+			}, lifecycle)
+
+			require.ErrorIs(t, waker.Wake(context.Background(), wakeTarget), ErrBudgetExhausted)
+			// Let the background flight finish its backoff before counting requests.
+			time.Sleep(waker.cfg.RetryInterval)
+			synctest.Wait()
+			calls, checkpoint := scripted.snapshot()
+			require.Equal(t, 1, calls)
+			require.Equal(t, "ckpt-1", checkpoint)
+			require.Empty(t, waker.permits)
+		})
+	})
+
+	t.Run("stops and releases permit on new checkpoint after park budget expires", func(t *testing.T) {
+		var budgetExpired atomic.Bool
+		lifecycle := &scriptedLifecycle{
+			probes:     []probeCall{pausedProbe("ckpt-1")},
+			resumeOut:  []sandbox.ResumeOutcome{sandbox.ResumeAccepted},
+			resumeErrs: []error{nil},
+		}
+		lifecycle.probeHook = func() {
+			if budgetExpired.Load() {
+				lifecycle.mu.Lock()
+				lifecycle.probes = []probeCall{pausedProbe("ckpt-2")}
+				lifecycle.mu.Unlock()
+			}
+		}
+		waker, scripted := newTestWaker(t, Config{
+			ParkBudget:        40 * time.Millisecond,
+			MaxFlightLifetime: 2 * time.Second,
+			ParkMax:           4,
+			RestoreMax:        1,
+			RetryInterval:     5 * time.Millisecond,
+		}, lifecycle)
+
+		err := waker.Wake(context.Background(), wakeTarget)
+		require.ErrorIs(t, err, ErrBudgetExhausted)
+		budgetExpired.Store(true)
+
+		require.Eventually(t, func() bool { return len(waker.permits) == 0 }, time.Second, 5*time.Millisecond)
+		resumeCalls, lastCkpt := scripted.snapshot()
+		require.Equal(t, 1, resumeCalls)
+		require.Equal(t, "ckpt-1", lastCkpt)
+	})
+
+	t.Run("does not re-resume when already resuming a newly visible checkpoint", func(t *testing.T) {
+		lifecycle := &scriptedLifecycle{
+			probes: []probeCall{
+				{probe: sandbox.SandboxProbe{
+					Phase:        sandbox.SandboxPhaseWakeable,
+					RuntimeState: fastpathv2.RuntimeState_RUNTIME_STATE_PAUSING,
+				}},
+				{probe: sandbox.SandboxProbe{
+					Phase:        sandbox.SandboxPhaseWakeable,
+					RuntimeState: fastpathv2.RuntimeState_RUNTIME_STATE_RESUMING,
+					CheckpointID: "ckpt-1",
+				}},
+				readyProbe(),
+			},
+			resumeOut:  []sandbox.ResumeOutcome{sandbox.ResumeAccepted},
+			resumeErrs: []error{nil},
+		}
+		waker, scripted := newTestWaker(t, Config{
+			ParkBudget:        200 * time.Millisecond,
+			MaxFlightLifetime: 2 * time.Second,
+			ParkMax:           4,
+			RetryInterval:     2 * time.Millisecond,
+		}, lifecycle)
+
+		require.NoError(t, waker.Wake(context.Background(), wakeTarget))
+		resumeCalls, lastCkpt := scripted.snapshot()
+		require.Equal(t, 1, resumeCalls)
+		require.Equal(t, "", lastCkpt)
+	})
+}
+
 type recorderFunc func(namespace, sandboxID string)
 
 func (f recorderFunc) Record(namespace, sandboxID string) { f(namespace, sandboxID) }
+
+func TestWakeReprobeAfterCheckpointRace(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		budget   time.Duration
+		resuming bool
+		wantErr  error
+		want     int
+	}{
+		{"within budget", time.Second, false, nil, 3},
+		{"deadline during second backoff", 10 * time.Millisecond, false, ErrBudgetExhausted, 2},
+		{"already resuming", time.Second, true, nil, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				fresh := pausedProbe("ckpt-3")
+				if tc.resuming {
+					fresh.probe.RuntimeState = fastpathv2.RuntimeState_RUNTIME_STATE_RESUMING
+				}
+				lifecycle := &scriptedLifecycle{
+					probes: []probeCall{pausedProbe("ckpt-1"), pausedProbe("ckpt-2"), fresh, readyProbe()},
+					resumeOut: []sandbox.ResumeOutcome{
+						sandbox.ResumeAccepted, sandbox.ResumeConflict, sandbox.ResumeAccepted,
+					},
+					resumeErrs: []error{nil, nil, nil},
+				}
+				waker, scripted := newTestWaker(t, Config{
+					ParkBudget:        tc.budget,
+					RetryInterval:     6 * time.Millisecond,
+					RetryFactor:       1,
+					MaxFlightLifetime: 2 * time.Second,
+					ParkMax:           1,
+				}, lifecycle)
+
+				require.ErrorIs(t, waker.Wake(context.Background(), wakeTarget), tc.wantErr)
+				time.Sleep(50 * time.Millisecond)
+				synctest.Wait()
+				calls, checkpoint := scripted.snapshot()
+				require.Equal(t, tc.want, calls)
+				require.Equal(t, fmt.Sprintf("ckpt-%d", tc.want), checkpoint)
+				require.Empty(t, waker.permits)
+			})
+		})
+	}
+}
+
+func TestWakeReprobeAfterDeadlineDrainsExistingResume(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fresh := pausedProbe("ckpt-3")
+		fresh.probe.RuntimeState = fastpathv2.RuntimeState_RUNTIME_STATE_RESUMING
+		lifecycle := &scriptedLifecycle{
+			probes:     []probeCall{pausedProbe("ckpt-1"), pausedProbe("ckpt-2"), fresh, readyProbe()},
+			resumeOut:  []sandbox.ResumeOutcome{sandbox.ResumeAccepted, sandbox.ResumeConflict, sandbox.ResumeAccepted},
+			resumeErrs: []error{nil, nil, nil},
+		}
+		polling := make(chan struct{})
+		ready := make(chan struct{})
+		lifecycle.probeHook = func() {
+			lifecycle.mu.Lock()
+			call := lifecycle.probeCalls
+			lifecycle.mu.Unlock()
+			switch call {
+			case 3:
+				time.Sleep(20 * time.Millisecond) // Re-probe outlives the waiter.
+			case 4:
+				close(polling)
+				<-ready
+			}
+		}
+		waker, scripted := newTestWaker(t, Config{
+			ParkBudget:        10 * time.Millisecond,
+			RetryInterval:     6 * time.Millisecond,
+			RetryFactor:       1,
+			MaxFlightLifetime: time.Second,
+			ParkMax:           1,
+		}, lifecycle)
+
+		err := waker.Wake(context.Background(), wakeTarget)
+		time.Sleep(30 * time.Millisecond)
+		synctest.Wait()
+		select {
+		case <-polling:
+		default:
+			t.Error("the flight stopped before polling the existing resume")
+		}
+		held := len(waker.permits)
+		close(ready)
+		synctest.Wait()
+		require.ErrorIs(t, err, ErrBudgetExhausted)
+		require.Equal(t, 1, held)
+		require.Empty(t, waker.permits)
+		calls, checkpoint := scripted.snapshot()
+		require.Equal(t, 2, calls)
+		require.Equal(t, "ckpt-2", checkpoint)
+	})
+}
+
+func TestWakeReprobeRechecksPolicy(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		policy := &countingPolicy{allowed: map[string]bool{"tenant-a/sb-1": true}}
+		lifecycle := &scriptedLifecycle{
+			probes:     []probeCall{pausedProbe("ckpt-1"), pausedProbe("ckpt-2"), pausedProbe("ckpt-3"), readyProbe()},
+			resumeOut:  []sandbox.ResumeOutcome{sandbox.ResumeAccepted, sandbox.ResumeConflict, sandbox.ResumeAccepted},
+			resumeErrs: []error{nil, nil, nil},
+		}
+		lifecycle.probeHook = func() {
+			lifecycle.mu.Lock()
+			reprobed := lifecycle.probeCalls == 3
+			lifecycle.mu.Unlock()
+			if reprobed {
+				policy.mu.Lock()
+				delete(policy.allowed, "tenant-a/sb-1")
+				policy.mu.Unlock()
+			}
+		}
+		waker, scripted := newTestWakerWithPolicy(t, Config{
+			ParkBudget:    time.Second,
+			RetryInterval: time.Millisecond,
+			ParkMax:       1,
+		}, lifecycle, policy)
+
+		err := waker.Wake(context.Background(), wakeTarget)
+		synctest.Wait()
+		require.ErrorIs(t, err, sandbox.ErrSandboxNotReady)
+		calls, checkpoint := scripted.snapshot()
+		require.Equal(t, 2, calls)
+		require.Equal(t, "ckpt-2", checkpoint)
+		require.Empty(t, waker.permits)
+	})
+}
