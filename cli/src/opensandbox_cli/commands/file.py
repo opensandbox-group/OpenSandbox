@@ -21,6 +21,8 @@ import os
 import stat
 import sys
 from collections.abc import Callable
+from contextlib import ExitStack
+from io import IOBase
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -30,6 +32,7 @@ from opensandbox_cli.client import ClientContext
 from opensandbox_cli.utils import handle_errors, output_option, prepare_output
 
 _LINE_RANGE = click.IntRange(min=1, max=2**63 - 1)
+_PIPE_CHUNK_SIZE = 64 * 1024
 
 
 def _parse_permission_mode(mode: str) -> int:
@@ -116,32 +119,44 @@ def file_write(
 ) -> None:
     """Write content to a file in the sandbox."""
     prepare_output(obj, output_format, allowed=("table", "json", "yaml"), fallback="table")
-    file_content: str | bytes
-    if content is not None:
-        file_content = content
-    elif sys.stdin.isatty():
-        click.echo("Reading from stdin (Ctrl+D to finish):", err=True)
-        file_content = sys.stdin.read()
-    else:
-        # Text mode would decode the pipe with the ANSI code page on Windows
-        # and rewrite line endings, so keep the bytes.
-        if codecs.lookup(encoding).name != "utf-8":
-            obj.output.warning("--encoding does not convert piped input")
-        file_content = click.get_binary_stream("stdin").read()
+    with ExitStack() as resources:
+        file_content: str | bytes | IOBase
+        if content is not None:
+            file_content = content
+        elif sys.stdin.isatty():
+            click.echo("Reading from stdin (Ctrl+D to finish):", err=True)
+            file_content = sys.stdin.read()
+        else:
+            # Text mode would decode the pipe with the ANSI code page on Windows
+            # and rewrite line endings, so keep the bytes.
+            if codecs.lookup(encoding).name != "utf-8":
+                obj.output.warning("--encoding does not convert piped input")
+            # Spool piped input so uploads get a seekable stream of known length
+            # without holding the whole payload in memory. Use a regular file
+            # object rather than TemporaryFile, which wraps non-IOBase handles
+            # on platforms such as Windows.
+            temp_dir = resources.enter_context(TemporaryDirectory())
+            file_content = resources.enter_context(
+                (Path(temp_dir) / "stdin").open("w+b")
+            )
+            source = click.get_binary_stream("stdin")
+            while chunk := source.read(_PIPE_CHUNK_SIZE):
+                file_content.write(chunk)
+            file_content.seek(0)
 
-    sandbox = obj.connect_sandbox(sandbox_id)
-    try:
-        kwargs: dict = {"encoding": encoding}
-        if mode is not None:
-            kwargs["mode"] = mode
-        if owner is not None:
-            kwargs["owner"] = owner
-        if group is not None:
-            kwargs["group"] = group
-        sandbox.files.write_file(path, file_content, **kwargs)
-        obj.output.success(f"Written: {path}")
-    finally:
-        sandbox.close()
+        sandbox = obj.connect_sandbox(sandbox_id)
+        try:
+            kwargs: dict = {"encoding": encoding}
+            if mode is not None:
+                kwargs["mode"] = mode
+            if owner is not None:
+                kwargs["owner"] = owner
+            if group is not None:
+                kwargs["group"] = group
+            sandbox.files.write_file(path, file_content, **kwargs)
+            obj.output.success(f"Written: {path}")
+        finally:
+            sandbox.close()
 
 
 @file_group.command("upload")

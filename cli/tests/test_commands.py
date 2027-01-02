@@ -15,16 +15,23 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import sys
+import tempfile
 import time
-from contextlib import nullcontext
+import tracemalloc
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
+from email.parser import BytesParser
+from email.policy import default as email_policy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import IOBase
 from pathlib import Path
 from threading import Thread
-from typing import Literal
+from typing import Any, Literal
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -66,6 +73,7 @@ from opensandbox.sync.adapters.command_adapter import CommandsAdapterSync
 from opensandbox.sync.adapters.converter.execution_event_dispatcher import (
     ExecutionEventDispatcherSync,
 )
+from opensandbox.sync.adapters.filesystem_adapter import FilesystemAdapterSync
 
 from opensandbox_cli.client import ClientContext
 from opensandbox_cli.commands.terminal import (
@@ -1865,6 +1873,108 @@ def test_invalid_file_mode_fails_before_reading_or_connecting(command: str, mode
     assert not connect.return_value.files.mock_calls
 
 
+class _NonSeekablePipe:
+    """Non-seekable binary input that rejects unbounded reads."""
+
+    def __init__(self, data: bytes) -> None:
+        self._data = data
+        self._offset = 0
+        self.read_sizes: list[int | None] = []
+
+    def read(self, size: int | None = None) -> bytes:
+        self.read_sizes.append(size)
+        if size is None or size <= 0:
+            raise AssertionError("pipe reads must request a bounded size")
+        if self._offset >= len(self._data):
+            return b""
+        end = min(len(self._data), self._offset + size)
+        chunk = self._data[self._offset:end]
+        self._offset = end
+        return chunk
+
+
+def _invoke_piped_write(
+    runner: CliRunner,
+    args: list[str],
+    data: bytes,
+    *,
+    sandbox: MagicMock | None = None,
+) -> tuple[Result, _NonSeekablePipe, MagicMock]:
+    mock_sb = sandbox or MagicMock()
+    pipe = _NonSeekablePipe(data)
+    with patch(
+        "opensandbox_cli.commands.file.click.get_binary_stream", return_value=pipe
+    ):
+        result = _invoke(runner, args, sandbox=mock_sb)
+    return result, pipe, mock_sb
+
+
+def _capture_piped_upload(
+    sandbox: MagicMock,
+) -> list[tuple[str, bytes, dict[str, object]]]:
+    uploads: list[tuple[str, bytes, dict[str, object]]] = []
+
+    def _write_file(path: str, stream: object, **kwargs: object) -> None:
+        assert isinstance(stream, IOBase)
+        assert stream.seekable()
+        assert stream.tell() == 0
+        uploads.append((path, stream.read(), kwargs))
+
+    sandbox.files.write_file.side_effect = _write_file
+    return uploads
+
+
+class _FailingWriteFile:
+    def __init__(self, handle: IOBase) -> None:
+        self._handle = handle
+        self.closed = False
+
+    def __enter__(self) -> _FailingWriteFile:
+        return self
+
+    def __exit__(self, *exc_info: object) -> bool:
+        self.closed = True
+        self._handle.close()
+        return False
+
+    def write(self, data: bytes) -> int:
+        del data
+        raise OSError("No space left on device")
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        return self._handle.seek(offset, whence)
+
+
+@contextmanager
+def _track_spool(*, fail_write: bool = False) -> Iterator[tuple[list[Any], list[Any]]]:
+    opened: list[Any] = []
+    directories: list[tempfile.TemporaryDirectory[str]] = []
+    real_open = Path.open
+    real_tempdir = tempfile.TemporaryDirectory
+
+    def tracking_open(self: Path, *args: Any, **kwargs: Any) -> Any:
+        handle = real_open(self, *args, **kwargs)
+        if self.name != "stdin":
+            return handle
+        tracked = _FailingWriteFile(handle) if fail_write else handle
+        opened.append(tracked)
+        return tracked
+
+    def tracking_tempdir(*args: Any, **kwargs: Any) -> Any:
+        directory = real_tempdir(*args, **kwargs)
+        directories.append(directory)
+        return directory
+
+    with (
+        patch.object(Path, "open", tracking_open),
+        patch(
+            "opensandbox_cli.commands.file.TemporaryDirectory",
+            side_effect=tracking_tempdir,
+        ),
+    ):
+        yield opened, directories
+
+
 class TestFileWrite:
     def test_write_with_content_flag(self, runner: CliRunner) -> None:
         mock_sb = MagicMock()
@@ -1892,49 +2002,173 @@ class TestFileWrite:
             "/tmp/test.txt", "content here", encoding="utf-8", mode=expected
         )
 
+    def test_write_reads_interactive_stdin_as_text(self, runner: CliRunner) -> None:
+        class TtyStdin:
+            def isatty(self) -> bool:
+                return True
+
+            def read(self) -> str:
+                return "typed café\n"
+
+        mock_sys = MagicMock()
+        mock_sys.stdin = TtyStdin()
+        mock_sb = MagicMock()
+        with patch("opensandbox_cli.commands.file.sys", mock_sys):
+            result = _invoke(
+                runner,
+                ["file", "write", "sb-1", "/tmp/test.txt"],
+                sandbox=mock_sb,
+            )
+        assert result.exit_code == 0
+        assert "Reading from stdin" in result.stderr
+        mock_sb.files.write_file.assert_called_once_with(
+            "/tmp/test.txt", "typed café\n", encoding="utf-8"
+        )
+
     @pytest.mark.parametrize(
-        "data", ["café 中文 😀\n".encode(), b"a\r\nb\rc\n", b"\x89PNG\r\n\x1a\n\xff"]
+        "data",
+        [
+            b"",
+            "café 中文 😀\n".encode(),
+            b"a\r\nb\rc\n",
+            b"binary\x00with\x00nuls\xff\r\n\x1a",
+            b"\x89PNG\r\n\x1a\n\xff",
+        ],
     )
     def test_write_keeps_piped_bytes(self, data: bytes) -> None:
         mock_sb = MagicMock()
+        uploads = _capture_piped_upload(mock_sb)
         # The Windows ANSI code page of a Chinese system.
-        result = _invoke(
+        result, pipe, _ = _invoke_piped_write(
             CliRunner(charset="cp936"),
             ["file", "write", "sb-1", "/tmp/test.txt"],
+            data,
             sandbox=mock_sb,
-            input=data,
         )
         assert result.exit_code == 0
-        mock_sb.files.write_file.assert_called_once_with("/tmp/test.txt", data, encoding="utf-8")
+        assert uploads == [("/tmp/test.txt", data, {"encoding": "utf-8"})]
+        assert pipe.read_sizes
+        assert all(
+            size is not None and 0 < size <= 64 * 1024 for size in pipe.read_sizes
+        )
+
+    def test_write_streams_piped_input_in_bounded_chunks(self) -> None:
+        data = bytes(range(256)) * 5_000
+        mock_sb = MagicMock()
+        uploads = _capture_piped_upload(mock_sb)
+        result, pipe, _ = _invoke_piped_write(
+            CliRunner(),
+            ["file", "write", "sb-1", "/tmp/report.bin", "--mode", "640"],
+            data,
+            sandbox=mock_sb,
+        )
+        assert result.exit_code == 0
+        assert uploads == [
+            ("/tmp/report.bin", data, {"encoding": "utf-8", "mode": 640})
+        ]
+        assert len(pipe.read_sizes) > 1
+        assert all(
+            size is not None and 0 < size <= 64 * 1024 for size in pipe.read_sizes
+        )
+
+    def test_write_memory_peak_does_not_scale_with_piped_input(self) -> None:
+        def measure(total: int) -> int:
+            data = b"\xff\x00" * (total // 2)
+            mock_sb = MagicMock()
+            uploaded: list[tuple[str, int]] = []
+
+            def _write_file(path: str, stream: object, **kwargs: object) -> None:
+                del path, kwargs
+                digest = hashlib.sha256()
+                length = 0
+                while chunk := stream.read(64 * 1024):  # type: ignore[attr-defined]
+                    digest.update(chunk)
+                    length += len(chunk)
+                uploaded.append((digest.hexdigest(), length))
+
+            mock_sb.files.write_file.side_effect = _write_file
+            was_tracing = tracemalloc.is_tracing()
+            if not was_tracing:
+                tracemalloc.start()
+            try:
+                baseline = tracemalloc.get_traced_memory()[0]
+                tracemalloc.reset_peak()
+                result, _, _ = _invoke_piped_write(
+                    CliRunner(),
+                    ["file", "write", "sb-1", "/tmp/report.bin"],
+                    data,
+                    sandbox=mock_sb,
+                )
+                peak = tracemalloc.get_traced_memory()[1] - baseline
+            finally:
+                if not was_tracing:
+                    tracemalloc.stop()
+            assert result.exit_code == 0, result.output
+            expected_digest = hashlib.sha256(data).hexdigest()
+            assert uploaded == [(expected_digest, total)]
+            return peak
+
+        small_peak = measure(128 * 1024)
+        large_peak = measure(4 * 1024 * 1024)
+        assert large_peak < small_peak + 512 * 1024
 
     @pytest.mark.parametrize("source", ["gbk", "utf-8"])
     def test_write_does_not_convert_piped_bytes_to_encoding(self, source: str) -> None:
         mock_sb = MagicMock()
+        uploads = _capture_piped_upload(mock_sb)
         data = "中文\r\n".encode(source)
-        result = _invoke(
+        result, _, _ = _invoke_piped_write(
             CliRunner(charset="cp936"),
             ["file", "write", "sb-1", "/tmp/test.txt", "--encoding", "gbk"],
+            data,
             sandbox=mock_sb,
-            input=data,
         )
         assert result.exit_code == 0
         assert "--encoding does not convert piped input" in result.stderr
-        mock_sb.files.write_file.assert_called_once_with("/tmp/test.txt", data, encoding="gbk")
+        assert uploads == [("/tmp/test.txt", data, {"encoding": "gbk"})]
 
     @pytest.mark.parametrize("encoding", ["UTF-8", "utf8"])
     def test_write_does_not_warn_for_utf8_aliases(self, encoding: str) -> None:
         mock_sb = MagicMock()
-        result = _invoke(
+        uploads = _capture_piped_upload(mock_sb)
+        result, _, _ = _invoke_piped_write(
             CliRunner(),
             ["file", "write", "sb-1", "/tmp/test.txt", "--encoding", encoding],
+            b"data",
             sandbox=mock_sb,
-            input=b"data",
         )
         assert result.exit_code == 0
         assert "--encoding" not in result.stderr
-        mock_sb.files.write_file.assert_called_once_with(
-            "/tmp/test.txt", b"data", encoding=encoding
+        assert uploads == [("/tmp/test.txt", b"data", {"encoding": encoding})]
+
+    def test_write_passes_file_options_for_piped_input(self, runner: CliRunner) -> None:
+        mock_sb = MagicMock()
+        uploads = _capture_piped_upload(mock_sb)
+        result, _, _ = _invoke_piped_write(
+            runner,
+            [
+                "file",
+                "write",
+                "sb-1",
+                "/tmp/test.txt",
+                "--mode",
+                "0640",
+                "--owner",
+                "alice",
+                "--group",
+                "staff",
+            ],
+            b"payload\n",
+            sandbox=mock_sb,
         )
+        assert result.exit_code == 0
+        assert uploads == [
+            (
+                "/tmp/test.txt",
+                b"payload\n",
+                {"encoding": "utf-8", "mode": 640, "owner": "alice", "group": "staff"},
+            )
+        ]
 
     def test_write_rejects_unknown_encoding_for_piped_input(self, runner: CliRunner) -> None:
         mock_sb = MagicMock()
@@ -1947,6 +2181,182 @@ class TestFileWrite:
         assert result.exit_code == 1
         assert "unknown encoding: nope" in result.output
         mock_sb.files.write_file.assert_not_called()
+
+    def test_write_cleans_up_spool_after_pipe_read_error(self) -> None:
+        class FailingPipe:
+            def read(self, size: int | None = None) -> bytes:
+                del size
+                raise OSError("read failed")
+
+        ctx = _build_mock_client_context()
+        with (
+            _track_spool() as (opened, directories),
+            patch(
+                "opensandbox_cli.commands.file.click.get_binary_stream",
+                return_value=FailingPipe(),
+            ),
+            patch("opensandbox_cli.main.resolve_config", return_value=ctx.resolved_config),
+            patch("opensandbox_cli.main.ClientContext", return_value=ctx),
+        ):
+            result = CliRunner().invoke(cli, ["file", "write", "sb-1", "/tmp/test.txt"])
+
+        assert result.exit_code == 1
+        assert "read failed" in result.output
+        ctx.connect_sandbox.assert_not_called()
+        assert opened and all(handle.closed for handle in opened)
+        assert directories and all(not Path(directory.name).exists() for directory in directories)
+
+    def test_write_cleans_up_spool_when_temp_disk_fills(self) -> None:
+        ctx = _build_mock_client_context()
+        with (
+            _track_spool(fail_write=True) as (opened, directories),
+            patch(
+                "opensandbox_cli.commands.file.click.get_binary_stream",
+                return_value=_NonSeekablePipe(b"data"),
+            ),
+            patch("opensandbox_cli.main.resolve_config", return_value=ctx.resolved_config),
+            patch("opensandbox_cli.main.ClientContext", return_value=ctx),
+        ):
+            result = CliRunner().invoke(cli, ["file", "write", "sb-1", "/tmp/test.txt"])
+
+        assert result.exit_code == 1
+        assert "No space left on device" in result.output
+        ctx.connect_sandbox.assert_not_called()
+        assert opened and all(handle.closed for handle in opened)
+        assert directories and all(not Path(directory.name).exists() for directory in directories)
+
+    def test_write_cleans_up_spool_after_upload_error(self, runner: CliRunner) -> None:
+        mock_sb = MagicMock()
+        mock_sb.files.write_file.side_effect = OSError("upload failed")
+        with _track_spool() as (opened, directories):
+            result, _, _ = _invoke_piped_write(
+                runner,
+                ["file", "write", "sb-1", "/tmp/test.txt"],
+                b"data",
+                sandbox=mock_sb,
+            )
+
+        assert result.exit_code == 1
+        assert "upload failed" in result.output
+        assert opened and all(handle.closed for handle in opened)
+        assert directories and all(not Path(directory.name).exists() for directory in directories)
+        mock_sb.close.assert_called_once()
+
+    def test_write_cleans_up_spool_on_interrupt(self, runner: CliRunner) -> None:
+        mock_sb = MagicMock()
+        mock_sb.files.write_file.side_effect = KeyboardInterrupt()
+        with _track_spool() as (opened, directories):
+            result, _, _ = _invoke_piped_write(
+                runner,
+                ["file", "write", "sb-1", "/tmp/test.txt"],
+                b"data",
+                sandbox=mock_sb,
+            )
+
+        assert result.exit_code != 0
+        assert "Aborted!" in result.output
+        assert opened and all(handle.closed for handle in opened)
+        assert directories and all(not Path(directory.name).exists() for directory in directories)
+        mock_sb.close.assert_called_once()
+
+    @pytest.mark.parametrize("use_server_proxy", [False, True])
+    def test_write_piped_input_through_sdk_upload_transport(
+        self, runner: CliRunner, use_server_proxy: bool
+    ) -> None:
+        payload = b"\x00\xffline\r\n" * 20_000
+        requests: list[httpx.Request] = []
+        bodies: list[bytes] = []
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            bodies.append(request.read())
+            requests.append(request)
+            return httpx.Response(200, request=request, content=b"{}")
+
+        sandbox = MagicMock()
+        adapter = FilesystemAdapterSync(
+            ConnectionConfigSync(
+                protocol="http",
+                transport=httpx.MockTransport(respond),
+                use_server_proxy=use_server_proxy,
+            ),
+            SandboxEndpoint(endpoint="localhost:44772"),
+        )
+        sandbox.files = adapter
+
+        def windows_like_temporary_file(*args: Any, **kwargs: Any) -> Any:
+            return tempfile.NamedTemporaryFile(*args, delete=False, **kwargs)
+
+        # Simulate Windows, where TemporaryFile returns a wrapper that is not
+        # an IOBase and therefore fails real SDK WriteEntry validation.
+        with (
+            patch(
+                "tempfile.TemporaryFile",
+                side_effect=windows_like_temporary_file,
+            ),
+            patch(
+                "opensandbox_cli.commands.file.TemporaryFile",
+                side_effect=windows_like_temporary_file,
+                create=True,
+            ),
+        ):
+            try:
+                result, _, _ = _invoke_piped_write(
+                    runner,
+                    [
+                        "file",
+                        "write",
+                        "sb-1",
+                        "/tmp/report.bin",
+                        "--mode",
+                        "0640",
+                        "--owner",
+                        "alice",
+                        "--group",
+                        "staff",
+                    ],
+                    payload,
+                    sandbox=sandbox,
+                )
+            finally:
+                adapter._httpx_client.close()
+
+        assert result.exit_code == 0, result.output
+        assert len(requests) == 1
+        assert len(bodies) == 1
+        headers = {key.lower(): value for key, value in requests[0].headers.items()}
+        if use_server_proxy:
+            assert "transfer-encoding" not in headers
+            assert headers["content-length"] == str(len(bodies[0]))
+        else:
+            assert headers["transfer-encoding"] == "chunked"
+            assert "content-length" not in headers
+        content_type = headers["content-type"]
+        assert content_type.startswith("multipart/form-data; boundary=")
+        message = BytesParser(policy=email_policy).parsebytes(
+            f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode()
+            + bodies[0]
+        )
+        parts = {
+            part.get_param("name", header="content-disposition"): part
+            for part in message.iter_parts()
+        }
+        assert set(parts) == {"metadata", "file"}
+        metadata_payload = parts["metadata"].get_payload(decode=True)
+        assert isinstance(metadata_payload, bytes)
+        assert json.loads(metadata_payload) == {
+            "path": "/tmp/report.bin",
+            "owner": "alice",
+            "group": "staff",
+            "mode": 640,
+        }
+        file_part = parts["file"]
+        assert file_part.get_filename() == (
+            "/tmp/report.bin" if use_server_proxy else "report.bin"
+        )
+        assert file_part.get_content_type() == "application/octet-stream"
+        uploaded = file_part.get_payload(decode=True)
+        assert isinstance(uploaded, bytes)
+        assert uploaded == payload
 
 
 class TestFileTransfer:
