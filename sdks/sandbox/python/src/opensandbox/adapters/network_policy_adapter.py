@@ -165,16 +165,21 @@ class NetworkPolicyAdapter(Egress):
             logger.warning("Failed to get network policy for sandbox %s: %s", self.sandbox_id, type(e).__name__)
             raise ExceptionConverter.to_sandbox_exception(e) from e
 
-    async def patch_rules(self, rules: list[NetworkRule]) -> None:
+    async def patch_rules(
+        self, rules: list[NetworkRule], *, drop_established: bool = False
+    ) -> None:
         try:
             from opensandbox.api.lifecycle.api.sandboxes import (
                 patch_sandbox_network_policy,
             )
+            from opensandbox.api.lifecycle.types import UNSET
 
             response_obj = await patch_sandbox_network_policy.asyncio_detailed(
                 client=self._client,
                 sandbox_id=self.sandbox_id,
                 body=SandboxModelConverter.to_api_network_rules(rules),
+                # UNSET leaves the parameter out of the request.
+                drop_established=drop_established or UNSET,
             )
             handle_api_error(
                 response_obj, f"Patch network policy for sandbox {self.sandbox_id}"
@@ -186,16 +191,20 @@ class NetworkPolicyAdapter(Egress):
             logger.warning("Failed to patch network policy for sandbox %s: %s", self.sandbox_id, type(e).__name__)
             raise ExceptionConverter.to_sandbox_exception(e) from e
 
-    async def delete_rules(self, targets: list[str]) -> None:
+    async def delete_rules(
+        self, targets: list[str], *, drop_established: bool = False
+    ) -> None:
         try:
             from opensandbox.api.lifecycle.api.sandboxes import (
                 delete_sandbox_network_policy_rules,
             )
+            from opensandbox.api.lifecycle.types import UNSET
 
             response_obj = await delete_sandbox_network_policy_rules.asyncio_detailed(
                 client=self._client,
                 sandbox_id=self.sandbox_id,
                 body=list(targets),
+                drop_established=drop_established or UNSET,
             )
             handle_api_error(
                 response_obj,

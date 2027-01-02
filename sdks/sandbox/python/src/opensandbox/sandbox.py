@@ -382,13 +382,31 @@ class Sandbox:
         """
         return await self._egress_service.get_policy()
 
-    async def patch_egress_rules(self, rules: list[NetworkRule]) -> None:
-        """Replace matching (case-insensitive target, sorted ports) scopes; first patch rule wins, defaultAction stays."""
-        await self._egress_service.patch_rules(rules)
+    async def patch_egress_rules(
+        self, rules: list[NetworkRule], *, drop_established: bool = False
+    ) -> None:
+        """
+        Replace matching (case-insensitive target, sorted ports) scopes; first patch rule wins, defaultAction stays.
 
-    async def delete_egress_rules(self, targets: list[str]) -> None:
-        """Delete by target (domain, wildcard, IP, CIDR, or empty for port-only rules); misses/defaultAction stay unchanged."""
-        await self._egress_service.delete_rules(targets)
+        ``drop_established`` also drops connections that are already open to
+        destinations the change no longer allows. It needs ``dns+nft``
+        enforcement; a sidecar that cannot do it answers 501 and leaves the
+        policy unchanged. Fast Sandbox ignores it.
+        """
+        await self._egress_service.patch_rules(rules, drop_established=drop_established)
+
+    async def delete_egress_rules(
+        self, targets: list[str], *, drop_established: bool = False
+    ) -> None:
+        """
+        Delete by target (domain, wildcard, IP, CIDR, or empty for port-only rules); misses/defaultAction stay unchanged.
+
+        ``drop_established`` also drops connections that are already open to
+        destinations the change no longer allows. It needs ``dns+nft``
+        enforcement; a sidecar that cannot do it answers 501 and leaves the
+        policy unchanged. Fast Sandbox ignores it.
+        """
+        await self._egress_service.delete_rules(targets, drop_established=drop_established)
 
     async def pause(self) -> None:
         """

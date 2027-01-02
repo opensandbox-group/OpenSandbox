@@ -86,10 +86,24 @@ class EgressSync(CredentialVaultSync, Protocol):
         """Retrieve the current egress policy from the sidecar."""
         ...
 
-    def patch_rules(self, rules: list[NetworkRule]) -> None:
-        """Replace matching (case-insensitive target, sorted ports) scopes; first patch rule wins, defaultAction stays."""
+    def patch_rules(
+        self, rules: list[NetworkRule], *, drop_established: bool = False
+    ) -> None:
+        """
+        Replace matching (case-insensitive target, sorted ports) scopes; first patch rule wins, defaultAction stays.
+
+        ``drop_established`` also drops open connections to destinations the
+        change no longer allows.
+        """
         ...
 
-    def delete_rules(self, targets: list[str]) -> None:
-        """Delete by target (domain, wildcard, IP, CIDR, or empty for port-only rules); misses/defaultAction stay unchanged."""
+    def delete_rules(
+        self, targets: list[str], *, drop_established: bool = False
+    ) -> None:
+        """
+        Delete by target (domain, wildcard, IP, CIDR, or empty for port-only rules); misses/defaultAction stay unchanged.
+
+        ``drop_established`` also drops open connections to destinations the
+        change no longer allows.
+        """
         ...

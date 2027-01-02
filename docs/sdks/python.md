@@ -353,6 +353,9 @@ await sandbox.credential_vault.create(
 
 # Mutate egress rules at runtime (merges by target; preserves defaultAction)
 await sandbox.patch_egress_rules([NetworkRule(action="allow", target="pypi.org")])
+
+# Remove a rule and drop connections that are already open to it (dns+nft only)
+await sandbox.delete_egress_rules(["api.example.com"], drop_established=True)
 ```
 
 ### Client Pool & Observability
