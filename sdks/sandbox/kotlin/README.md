@@ -477,6 +477,22 @@ Sandbox sandbox = Sandbox.fromTemplate()
     .create();
 ```
 
+Call `.secureAccess(true)` on the launcher to require inbound authentication on the sandbox's endpoints — every caller then presents a per-sandbox token or signed URL ([Secure Access](../../../docs/guides/secure-access.md) covers the request flow, backend support, and the Fast Sandbox `runtime-init` prerequisites):
+
+```java
+Sandbox sandbox = Sandbox.fromTemplate()
+    .templateId(template.getTemplateId())
+    .timeout(Duration.ofMinutes(30))
+    .secureAccess(true)
+    .create();
+try {
+    // your workload
+} finally {
+    sandbox.kill();
+    sandbox.close();
+}
+```
+
 > **Note for Java callers:** Kotlin `val` properties expose JavaBean-style getters (`getStatus()`, `getPhase()`, etc.) rather than direct field access. The examples above use getter syntax for Java compatibility; in pure Kotlin code you can use the dot-access shorthand.
 
 ## Configuration

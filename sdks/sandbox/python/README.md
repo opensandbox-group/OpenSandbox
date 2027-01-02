@@ -559,6 +559,21 @@ sandbox = await Sandbox.create_from_template(
 )
 ```
 
+Pass `secure_access=True` on the same call to require inbound authentication on the sandbox's endpoints — every caller then presents a per-sandbox token or signed URL ([Secure Access](../../../docs/guides/secure-access.md) covers the request flow, backend support, and the Fast Sandbox `runtime-init` prerequisites):
+
+```python
+sandbox = await Sandbox.create_from_template(
+    template.template_id,
+    connection_config=config,
+    timeout=timedelta(hours=1),
+    secure_access=True,
+)
+try:
+    ...  # your workload
+finally:
+    await sandbox.destroy()
+```
+
 `format` selects the snapshot storage encoding: `"native"` publishes to an S3-compatible target (`s3://bucket/publish`), `"overlaybd"` to an OCI repository (`oci://registry/repository`). It defaults to `"overlaybd"`.
 
 ## Configuration

@@ -404,6 +404,20 @@ var fromTemplate = await Sandbox.CreateFromTemplateAsync(new SandboxCreateFromTe
 Console.WriteLine(fromTemplate.Origin); // "template"
 ```
 
+Set `SecureAccess = true` on the options to require inbound authentication on the sandbox's endpoints — every caller then presents a per-sandbox token or signed URL ([Secure Access](../../../docs/guides/secure-access.md) covers the request flow, backend support, and the Fast Sandbox `runtime-init` prerequisites):
+
+```csharp
+await using var sandbox = await Sandbox.CreateFromTemplateAsync(new SandboxCreateFromTemplateOptions
+{
+    TemplateId = template.TemplateId,
+    TimeoutSeconds = 600,
+    SecureAccess = true
+});
+
+// Terminate the remote instance when you are done.
+await sandbox.KillAsync();
+```
+
 Template-backed sandboxes have no sandbox-side egress sidecar: egress policy and Credential Vault operations route through the lifecycle control plane automatically.
 
 ## Configuration

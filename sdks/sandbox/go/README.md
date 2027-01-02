@@ -460,9 +460,15 @@ for tpl.Status.Phase != opensandbox.TemplatePhaseSucceeded {
 }
 
 // Boot from the template: template-based creation requires an explicit
-// timeout — the server rejects creation without one.
+// timeout — the server rejects creation without one. SecureAccess requires
+// inbound authentication on the sandbox's endpoints (callers present a
+// per-sandbox token or signed URL; see docs/guides/secure-access.md for
+// backend support and the Fast Sandbox runtime-init prerequisites).
 sandbox, err := opensandbox.CreateSandboxFromTemplate(ctx, config, tpl.TemplateID,
-    opensandbox.SandboxFromTemplateOptions{TimeoutSeconds: 3600})
+    opensandbox.SandboxFromTemplateOptions{
+        TimeoutSeconds: 3600,
+        SecureAccess:   true,
+    })
 
 list, err := mgr.ListTemplates(ctx, opensandbox.ListTemplatesOptions{})
 err = mgr.DeleteTemplate(ctx, tpl.TemplateID)
