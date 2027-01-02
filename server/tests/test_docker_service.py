@@ -3579,16 +3579,39 @@ def test_restore_cleans_orphan_sidecar():
     mock_cleanup.assert_called_once_with("orphan-id")
 
 
-@pytest.mark.parametrize("lookup_error", [ReadTimeout, RequestsConnectionError])
-def test_expire_retries_container_lookup_error_then_removes_sandbox(lookup_error):
+@pytest.mark.parametrize("error_type", [ReadTimeout, RequestsConnectionError])
+def test_expire_forces_removal_after_kill_transport_error(error_type):
+    service = DockerSandboxService(config=_app_config())
+    container = _mock_container("sb")
+    container.kill.side_effect = error_type()
+
+    with (
+        patch.object(service.docker_client.containers, "get", return_value=container),
+        patch.object(service, "_cleanup_egress_sidecar") as cleanup,
+    ):
+        service._expire_sandbox("sb")
+
+    container.kill.assert_called_once_with()
+    container.remove.assert_called_once_with(force=True)
+    cleanup.assert_called_once_with("sb")
+
+
+@pytest.mark.parametrize("error_type", [ReadTimeout, RequestsConnectionError])
+@pytest.mark.parametrize("failure_at", ["lookup", "remove"])
+def test_expire_retries_transport_error_then_removes_sandbox(failure_at, error_type):
     service = DockerSandboxService(config=_app_config())
     deadline = datetime.now(timezone.utc) - timedelta(seconds=1)
     service._sandbox_expirations["sb"] = deadline
     container = _mock_container("sb")
+    if failure_at == "lookup":
+        first_lookup = error_type()
+    else:
+        first_lookup = _mock_container("sb")
+        first_lookup.remove.side_effect = error_type()
 
     with (
         patch.object(
-            service.docker_client.containers, "get", side_effect=[lookup_error(), container]
+            service.docker_client.containers, "get", side_effect=[first_lookup, container]
         ),
         patch.object(service, "_cleanup_egress_sidecar") as mock_cleanup,
         patch.object(service, "_cleanup_windows_oem_volume") as mock_cleanup_oem,

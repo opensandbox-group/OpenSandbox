@@ -502,12 +502,12 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
             state = container.attrs.get("State", {})
             if state.get("Running", False):
                 container.kill()
-        except DockerException as exc:
+        except (DockerException, RequestsTimeout, RequestsConnectionError) as exc:
             logger.warning(f"Failed to stop expired sandbox {sandbox_id}: {exc}")
 
         try:
             container.remove(force=True)
-        except DockerException as exc:
+        except (DockerException, RequestsTimeout, RequestsConnectionError) as exc:
             logger.warning(f"Failed to remove expired sandbox {sandbox_id}: {exc}")
             # Re-read ownership on retry: a concurrent DELETE may already
             # have released the mount references captured by this callback.
