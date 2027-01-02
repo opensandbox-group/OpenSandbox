@@ -60,7 +60,7 @@ def _cut_off() -> SandboxInternalException:
 # Failures that mean the stream broke off after it started: the connection
 # was lost, it went silent past the read timeout, or its last frame was cut
 # short.
-_BROKEN_STREAM = (httpx.TransportError, ValidationError)
+_BROKEN_STREAM = (httpx.TransportError, httpx.DecodingError, ValidationError)
 
 
 class _WatchDecoder:
