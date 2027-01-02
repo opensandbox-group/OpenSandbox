@@ -351,6 +351,105 @@ class TestEndpointCacheSync:
             if second_thread is not None:
                 second_thread.join(timeout=2)
 
+    def test_get_or_fetch_propagates_base_exception_to_waiters(self):
+        class _AbortSignal(BaseException):
+            pass
+
+        c = EndpointCache(maxsize=10, ttl=60.0)
+        key = ("sb-1", 8080, False)
+        owner_started = threading.Event()
+        release_owner = threading.Event()
+        fetch_calls = 0
+        fetch_calls_lock = threading.Lock()
+        owner_error: list[BaseException] = []
+        waiter1_started = threading.Event()
+        waiter1_done = threading.Event()
+        waiter1_error: list[BaseException] = []
+        waiter2_started = threading.Event()
+        waiter2_done = threading.Event()
+        waiter2_error: list[BaseException] = []
+
+        def fetch() -> SandboxEndpoint:
+            nonlocal fetch_calls
+            with fetch_calls_lock:
+                fetch_calls += 1
+            owner_started.set()
+            assert release_owner.wait(timeout=5)
+            raise _AbortSignal("owner aborted")
+
+        def fail_if_waiter_fetches() -> SandboxEndpoint:
+            raise AssertionError("coalesced waiter should not invoke fetch")
+
+        def run_owner() -> None:
+            try:
+                c.get_or_fetch(key, fetch)
+            except BaseException as exc:
+                owner_error.append(exc)
+
+        def run_waiter(
+            started: threading.Event,
+            done: threading.Event,
+            errors: list[BaseException],
+        ) -> None:
+            started.set()
+            try:
+                c.get_or_fetch(key, fail_if_waiter_fetches)
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                done.set()
+
+        owner_thread = threading.Thread(target=run_owner)
+        waiter1_thread = threading.Thread(
+            target=run_waiter,
+            args=(waiter1_started, waiter1_done, waiter1_error),
+        )
+        waiter2_thread = threading.Thread(
+            target=run_waiter,
+            args=(waiter2_started, waiter2_done, waiter2_error),
+        )
+        try:
+            owner_thread.start()
+            assert owner_started.wait(timeout=5)
+
+            waiter1_thread.start()
+            waiter2_thread.start()
+            assert waiter1_started.wait(timeout=5)
+            assert waiter2_started.wait(timeout=5)
+            assert not waiter1_done.wait(timeout=0.05)
+            assert not waiter2_done.wait(timeout=0.05)
+
+            release_owner.set()
+            for thread in (owner_thread, waiter1_thread, waiter2_thread):
+                thread.join(timeout=5)
+                assert not thread.is_alive()
+        finally:
+            release_owner.set()
+            for thread in (owner_thread, waiter1_thread, waiter2_thread):
+                if thread.is_alive():
+                    thread.join(timeout=5)
+
+        assert fetch_calls == 1
+        assert len(owner_error) == 1
+        assert isinstance(owner_error[0], _AbortSignal)
+        assert len(waiter1_error) == 1
+        assert waiter1_error[0] is owner_error[0]
+        assert len(waiter2_error) == 1
+        assert waiter2_error[0] is owner_error[0]
+        assert c.get(key) is None
+
+        # A caller entering after the failure sees no poisoned inflight entry.
+        recovery_calls = 0
+
+        def fetch_recovered() -> SandboxEndpoint:
+            nonlocal recovery_calls
+            recovery_calls += 1
+            return _ep("recovered")
+
+        assert c.get_or_fetch(key, fetch_recovered) == _ep("recovered")
+        assert recovery_calls == 1
+        assert c.get(key) == _ep("recovered")
+
 
 class TestAsyncEndpointCache:
     @pytest.mark.asyncio
