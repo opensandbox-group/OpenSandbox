@@ -368,6 +368,7 @@ func (c *FilesystemController) SearchFiles() {
 		return
 	}
 
+	nativePattern := toNativePattern(pattern)
 	files := make([]model.FileInfo, 0, 16)
 	err = filepath.WalkDir(path, func(filePath string, entry fs.DirEntry, err error) error {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -383,7 +384,7 @@ func (c *FilesystemController) SearchFiles() {
 			return nil
 		}
 
-		match, err := glob.PathMatch(pattern, entry.Name())
+		match, err := glob.PathMatch(nativePattern, entry.Name())
 		if err != nil {
 			return fmt.Errorf("invalid pattern %s: %w", pattern, err)
 		}
@@ -421,6 +422,24 @@ func (c *FilesystemController) SearchFiles() {
 	}
 
 	c.RespondSuccess(files)
+}
+
+// toNativePattern lets callers write "**/*.py", since the matcher only knows the
+// native separator. It keeps "/" in a character class, where "\" is an escape.
+func toNativePattern(pattern string) string {
+	native := []byte(pattern)
+	inClass := false
+	for i, char := range native {
+		switch {
+		case char == '[':
+			inClass = true
+		case char == ']':
+			inClass = false
+		case char == '/' && !inClass:
+			native[i] = filepath.Separator
+		}
+	}
+	return string(native)
 }
 
 func (c *FilesystemController) ReplaceContent() {
