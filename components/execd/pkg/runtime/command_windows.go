@@ -50,6 +50,12 @@ func (c *Controller) runCommand(ctx context.Context, request *ExecuteCodeRequest
 		_ = stderr.Close()
 		removeCommandOutputFilesWithID(session, stdoutPath, stderrPath)
 	}()
+	stdoutReader, stderrReader, err := c.openStdLogReaders(session)
+	if err != nil {
+		return fmt.Errorf("failed to open stdlog readers: %w", err)
+	}
+	defer stdoutReader.Close()
+	defer stderrReader.Close()
 
 	startAt := time.Now()
 	log.InfoWithCommandID(session, "command: received %v", log.SanitizeCommand(request.commandContent()))
@@ -77,11 +83,11 @@ func (c *Controller) runCommand(ctx context.Context, request *ExecuteCodeRequest
 	wg.Add(2)
 	safego.Go(func() {
 		defer wg.Done()
-		stdoutErr = c.tailStdPipe(stdoutPath, request.Hooks.OnExecuteStdout, done)
+		stdoutErr = c.tailStdPipe(stdoutReader, request.Hooks.OnExecuteStdout, done)
 	})
 	safego.Go(func() {
 		defer wg.Done()
-		stderrErr = c.tailStdPipe(stderrPath, request.Hooks.OnExecuteStderr, done)
+		stderrErr = c.tailStdPipe(stderrReader, request.Hooks.OnExecuteStderr, done)
 	})
 
 	err = cmd.Start()
