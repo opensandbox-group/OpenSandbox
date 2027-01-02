@@ -605,6 +605,78 @@ func TestHandlePause_NormalFlow(t *testing.T) {
 	assert.Equal(t, "test-bs", snap.OwnerReferences[0].Name)
 }
 
+func TestReconcile_PauseAcknowledgement(t *testing.T) {
+	resource := sandboxv1alpha1.GroupVersion.WithResource("batchsandboxes").GroupResource()
+	for _, tc := range []struct {
+		name     string
+		writeErr error
+	}{
+		{"first pause", nil},
+		{"retry after service unavailable", apierrors.NewServiceUnavailable("pause status unavailable")},
+		{"retry after conflicts", apierrors.NewConflict(resource, "test-bs", fmt.Errorf("pause status conflict"))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			bs := &sandboxv1alpha1.BatchSandbox{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-bs", Namespace: "default", Generation: 2, UID: "test-uid"},
+				Spec: sandboxv1alpha1.BatchSandboxSpec{
+					Pause:    ptr.To(true),
+					Replicas: ptr.To(int32(1)),
+					Template: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "img"}}}},
+				},
+				Status: sandboxv1alpha1.BatchSandboxStatus{Phase: sandboxv1alpha1.BatchSandboxPhaseSucceed, PauseObservedGeneration: 1},
+			}
+			if tc.writeErr != nil {
+				bs.Status.Conditions = []sandboxv1alpha1.BatchSandboxCondition{
+					{Type: sandboxv1alpha1.BatchSandboxConditionPauseFailed, Status: sandboxv1alpha1.ConditionTrue, Reason: "SnapshotFailed"},
+				}
+			}
+			r := newTestReconciler(bs)
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(bs)}
+			snapshotKey := client.ObjectKey{Namespace: bs.Namespace, Name: "test-bs-pause"}
+			statusUpdates := 0
+			writeErr := tc.writeErr
+			r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+				SubResourceUpdate: func(ctx context.Context, c client.Client, name string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+					if b, ok := obj.(*sandboxv1alpha1.BatchSandbox); ok && name == "status" {
+						statusUpdates++
+						if writeErr != nil && b.Status.Phase == sandboxv1alpha1.BatchSandboxPhasePausing {
+							return writeErr
+						}
+					}
+					return c.SubResource(name).Update(ctx, obj, opts...)
+				},
+			})
+
+			if writeErr != nil {
+				_, err := r.Reconcile(ctx, req)
+				require.ErrorIs(t, err, writeErr)
+				if apierrors.IsConflict(writeErr) {
+					assert.Greater(t, statusUpdates, 1, "retry conflicts before returning the error")
+				} else {
+					assert.Equal(t, 1, statusUpdates)
+				}
+				unchanged := &sandboxv1alpha1.BatchSandbox{}
+				require.NoError(t, r.Get(ctx, req.NamespacedName, unchanged))
+				require.Equal(t, bs.Status, unchanged.Status)
+				require.True(t, apierrors.IsNotFound(r.Get(ctx, snapshotKey, &sandboxv1alpha1.SandboxSnapshot{})))
+				writeErr = nil
+				statusUpdates = 0
+			}
+
+			_, err := r.Reconcile(ctx, req)
+			require.NoError(t, err)
+			assert.Equal(t, 1, statusUpdates)
+			updated := &sandboxv1alpha1.BatchSandbox{}
+			require.NoError(t, r.Get(ctx, req.NamespacedName, updated))
+			assert.Equal(t, sandboxv1alpha1.BatchSandboxPhasePausing, updated.Status.Phase)
+			assert.Equal(t, bs.Generation, updated.Status.PauseObservedGeneration)
+			assert.False(t, hasTrueBatchSandboxCondition(updated.Status.Conditions, sandboxv1alpha1.BatchSandboxConditionPauseFailed))
+			require.NoError(t, r.Get(ctx, snapshotKey, &sandboxv1alpha1.SandboxSnapshot{}))
+		})
+	}
+}
+
 func TestHandlePause_WaitsForTaskCleanupBeforeCreatingSnapshot(t *testing.T) {
 	bs := &sandboxv1alpha1.BatchSandbox{
 		ObjectMeta: metav1.ObjectMeta{
