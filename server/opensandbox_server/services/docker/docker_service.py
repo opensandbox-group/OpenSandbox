@@ -208,6 +208,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         self._expiration_timers: Dict[str, Timer] = {}
         # OSSFS references owned by a pending expiration retry whose lookup failed.
         self._expiration_fallback_mount_keys: Dict[str, list[str]] = {}
+        self._expiration_fallback_volumes: Dict[str, list[str]] = {}
         self._ossfs_mount_lock = Lock()
         self._ossfs_mount_ref_counts: Dict[str, int] = {}
         self._ossfs_mount_fingerprints: Dict[str, str] = {}
@@ -227,6 +228,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
             timers = list(self._expiration_timers.values())
             self._expiration_timers.clear()
             self._sandbox_expirations.clear()
+            self._expiration_fallback_volumes.clear()
         for timer in timers:
             timer.cancel()
         close_fn = getattr(self.docker_client, "close", None)
@@ -462,14 +464,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
             container = self._get_container_by_sandbox_id(sandbox_id)
         except HTTPException as exc:
             if exc.status_code == status.HTTP_404_NOT_FOUND:
-                self._cleanup_egress_sidecar(sandbox_id)
-                if self._jwks_invalidator is not None:
-                    self._jwks_invalidator(sandbox_id)
-                self._remove_expiration_tracking(sandbox_id)
-                self._cleanup_windows_oem_volume(sandbox_id, None)
-                if fallback_mount_keys:
-                    self._release_ossfs_mounts(fallback_mount_keys)
-                self._metadata_store.delete(sandbox_id)
+                self._cleanup_deleted_sandbox_resources(sandbox_id, mount_keys=fallback_mount_keys)
             else:
                 self._retry_expiration_lookup(sandbox_id, exc, fallback_mount_keys)
             return
@@ -505,32 +500,30 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         except (DockerException, RequestsTimeout, RequestsConnectionError) as exc:
             logger.warning(f"Failed to stop expired sandbox {sandbox_id}: {exc}")
 
-        try:
-            container.remove(force=True)
-        except (DockerException, RequestsTimeout, RequestsConnectionError) as exc:
-            logger.warning(f"Failed to remove expired sandbox {sandbox_id}: {exc}")
-            # Re-read ownership on retry: a concurrent DELETE may already
-            # have released the mount references captured by this callback.
-            self._schedule_expiration(
-                sandbox_id, datetime.now(timezone.utc) + timedelta(seconds=30),
-                update_expiration=False,
-            )
-            return
-
         managed_volumes_raw = labels.get(SANDBOX_MANAGED_VOLUMES_LABEL, "[]")
         try:
             managed_volumes: list[str] = json.loads(managed_volumes_raw)
         except (TypeError, json.JSONDecodeError):
             managed_volumes = []
 
-        self._remove_expiration_tracking(sandbox_id)
-        self._cleanup_egress_sidecar(sandbox_id)
-        if self._jwks_invalidator is not None:
-            self._jwks_invalidator(sandbox_id)
-        self._cleanup_windows_oem_volume(sandbox_id, labels)
-        self._release_ossfs_mounts(mount_keys)
-        self._cleanup_managed_volumes(sandbox_id, managed_volumes)
-        self._metadata_store.delete(sandbox_id)
+        try:
+            container.remove(force=True)
+        except (DockerException, RequestsTimeout, RequestsConnectionError) as exc:
+            logger.warning(f"Failed to remove expired sandbox {sandbox_id}: {exc}")
+            # A lost response can leave no container labels to read on retry.
+            # Volume ownership can be rechecked, unlike shared OSSFS references.
+            if managed_volumes:
+                with self._expiration_lock:
+                    self._expiration_fallback_volumes[sandbox_id] = managed_volumes
+            self._schedule_expiration(
+                sandbox_id, datetime.now(timezone.utc) + timedelta(seconds=30),
+                update_expiration=False,
+            )
+            return
+
+        self._cleanup_deleted_sandbox_resources(
+            sandbox_id, labels=labels, mount_keys=mount_keys, managed_volumes=managed_volumes
+        )
         record_lifecycle_history_expired(sandbox_id, final_sandbox)
 
     def _restore_existing_sandboxes(self) -> None:
@@ -1420,6 +1413,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         """
         with self._expiration_lock:
             fallback_mount_keys = self._expiration_fallback_mount_keys.pop(sandbox_id, None)
+            fallback_volumes = self._expiration_fallback_volumes.pop(sandbox_id, None)
         self._remove_expiration_tracking(sandbox_id)
         self._cleanup_egress_sidecar(sandbox_id)
         if self._jwks_invalidator is not None:
@@ -1429,6 +1423,8 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
             mount_keys = fallback_mount_keys or []
         if mount_keys:
             self._release_ossfs_mounts(mount_keys)
+        if managed_volumes is None:
+            managed_volumes = fallback_volumes
         if managed_volumes is not None:
             self._cleanup_managed_volumes(sandbox_id, managed_volumes)
         try:

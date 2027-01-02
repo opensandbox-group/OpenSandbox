@@ -3637,6 +3637,39 @@ def test_expire_retries_transport_error_then_removes_sandbox(failure_at, error_t
     assert "sb" not in service._sandbox_expirations
 
 
+@pytest.mark.parametrize("retry_by", ["ttl", "delete"])
+def test_expire_lost_remove_response_cleans_only_owned_volumes(retry_by):
+    service = DockerSandboxService(config=_app_config())
+    container = _mock_container(
+        "sb", extra_labels={SANDBOX_MANAGED_VOLUMES_LABEL: '["scratch","reused"]'}
+    )
+    container.remove.side_effect = ReadTimeout("lost response after removal")
+    missing = HTTPException(status_code=404)
+
+    def inspect_volume(name):
+        owner = "sb" if name == "scratch" else "other"
+        return {"Labels": {SANDBOX_MANAGED_VOLUMES_LABEL: "server", SANDBOX_ID_LABEL: owner}}
+
+    with (
+        patch.object(service, "_get_container_by_sandbox_id", side_effect=[container, missing]),
+        patch.object(service, "_cleanup_windows_oem_volume"),
+        patch.object(service.docker_client.api, "inspect_volume", side_effect=inspect_volume),
+        patch.object(service.docker_client.api, "remove_volume") as remove_volume,
+    ):
+        try:
+            service._expire_sandbox("sb")
+            remove_volume.assert_not_called()
+            if retry_by == "ttl":
+                service._expiration_timers["sb"].function()
+            else:
+                with pytest.raises(HTTPException) as exc:
+                    service.delete_sandbox("sb")
+                assert exc.value.status_code == 404
+            remove_volume.assert_called_once_with("scratch")
+        finally:
+            service.close()
+
+
 def test_expire_not_found_attempts_windows_oem_volume_cleanup():
     service = DockerSandboxService(config=_app_config())
 
