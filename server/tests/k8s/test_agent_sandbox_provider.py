@@ -930,6 +930,68 @@ spec:
         assert result["reason"] == "POD_PLATFORM_UNSCHEDULABLE"
         assert "nodes are available" in result["message"]
 
+    @pytest.mark.parametrize(
+        "message, expected_state",
+        [
+            (
+                "0/1 nodes are available: 1 node(s) didn't match Pod's node affinity/selector. "
+                "preemption: 0/1 nodes are available: 1 Preemption is not helpful for scheduling.",
+                "Failed",
+            ),
+            (
+                "0/1 nodes are available: 1 node(s) had untolerated taint "
+                "{kubernetes.io/arch: arm64}. "
+                "preemption: 0/1 nodes are available: 1 Preemption is not helpful for scheduling.",
+                "Pending",
+            ),
+            (
+                "pod had untolerated taint {kubernetes.io/arch: arm64}",
+                "Pending",
+            ),
+        ],
+        ids=[
+            "genuine-platform-mismatch-with-preemption",
+            "platform-keyed-taint-with-summary",
+            "platform-keyed-taint-no-summary",
+        ],
+    )
+    def test_get_status_ready_condition_platform_unschedulable_boundaries(
+        self, message, expected_state
+    ):
+        provider = AgentSandboxProvider(MagicMock())
+        workload = {
+            "spec": {
+                "podTemplate": {
+                    "spec": {
+                        "nodeSelector": {
+                            "kubernetes.io/os": "linux",
+                            "kubernetes.io/arch": "arm64",
+                        }
+                    }
+                }
+            },
+            "status": {
+                "conditions": [
+                    {
+                        "type": "Ready",
+                        "status": "False",
+                        "reason": "FailedScheduling",
+                        "message": message,
+                        "lastTransitionTime": "2025-12-31T10:00:00Z",
+                    }
+                ]
+            },
+            "metadata": {"creationTimestamp": "2025-12-31T09:00:00Z"},
+        }
+
+        result = provider.get_status(workload)
+
+        assert result["state"] == expected_state
+        if expected_state == "Failed":
+            assert result["reason"] == "POD_PLATFORM_UNSCHEDULABLE"
+        else:
+            assert result["reason"] != "POD_PLATFORM_UNSCHEDULABLE"
+
     def test_get_status_keeps_pending_for_generic_scheduler_backpressure(self, mock_k8s_client):
         provider = AgentSandboxProvider(mock_k8s_client)
         mock_k8s_client.list_pods.return_value = [

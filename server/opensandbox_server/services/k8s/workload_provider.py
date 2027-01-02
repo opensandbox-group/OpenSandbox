@@ -558,30 +558,46 @@ class WorkloadProvider(ABC):
             return False
         if not isinstance(message, str):
             return False
-        normalized = message.lower()
-        transient_capacity_indicators = (
-            "insufficient cpu",
-            "insufficient memory",
-            "insufficient ephemeral-storage",
-            "too many pods",
-            "insufficient pods",
-            "preemption is not helpful",
-            "preemption: 0/",
-        )
-        if any(indicator in normalized for indicator in transient_capacity_indicators):
-            return False
-        if "kubernetes.io/os" in normalized or "kubernetes.io/arch" in normalized:
-            return True
-        # kube-scheduler often emits generic affinity/selector mismatch text
-        # without explicit label keys when nodeSelector/nodeAffinity is unsatisfied.
-        # Only treat this as platform-related when there are no non-platform
-        # selector/affinity keys that could have caused the mismatch.
-        if workload_has_non_platform_constraints:
-            return False
-        standard_patterns = (
+        # kube-scheduler appends a preemption summary to every FailedScheduling
+        # message ("... preemption: 0/1 nodes are available: 1 Preemption is not
+        # helpful for scheduling."). It says whether evicting pods could help,
+        # not why the pod did not fit, so only the filter summary before it counts.
+        normalized = message.lower().split("preemption:", 1)[0]
+        platform_key_markers = ("kubernetes.io/os", "kubernetes.io/arch")
+        generic_selector_markers = (
             "didn't match pod's node affinity",
             "didn't match pod's node selector",
             "did not match pod's node affinity",
             "did not match pod's node selector",
         )
-        return any(pattern in normalized for pattern in standard_patterns)
+        non_selector_indicators = (
+            "taint",
+            "topology spread",
+            "insufficient ",
+            "too many pods",
+            "were unschedulable",
+        )
+
+        def is_platform_reason(clause: str) -> bool:
+            if any(indicator in clause for indicator in non_selector_indicators):
+                return False
+            if any(key in clause for key in platform_key_markers):
+                return True
+            # kube-scheduler often emits generic affinity/selector mismatch text
+            # without explicit label keys when nodeSelector/nodeAffinity is unsatisfied.
+            # Only treat this as platform-related when there are no non-platform
+            # selector/affinity keys that could have caused the mismatch.
+            if workload_has_non_platform_constraints:
+                return False
+            return any(marker in clause for marker in generic_selector_markers)
+
+        _, has_node_summary, node_reasons = normalized.partition("nodes are available:")
+        if has_node_summary:
+            # "0/N nodes are available: <n> <reason>, <n> <reason>." Fail fast only
+            # when every node was filtered out by its selector or affinity: capacity,
+            # taints (including platform-keyed taints like {kubernetes.io/arch: arm64})
+            # and cordoned nodes can change.
+            reasons = [r.strip(" .") for r in node_reasons.split(",") if r.strip(" .")]
+            return bool(reasons) and all(is_platform_reason(r) for r in reasons)
+
+        return is_platform_reason(normalized)
