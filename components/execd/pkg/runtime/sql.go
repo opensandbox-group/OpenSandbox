@@ -175,53 +175,153 @@ var rowReturningStatements = map[string]bool{
 	"DESCRIBE": true,
 	"DESC":     true,
 	"EXPLAIN":  true,
-	"WITH":     true,
+	"WITH":     true, // Parenthesized WITH queries.
 	"TABLE":    true,
 	"VALUES":   true,
 }
 
-// returnsRows reports whether query's first keyword starts a statement that
-// returns rows, so its result set is read instead of discarded.
+// returnsRows reports whether to read a result set instead of an affected-row count.
 func returnsRows(query string) bool {
-	// Preserve the routing of WITH statements whether or not they contain
-	// comments; distinguishing CTE queries from CTE updates is separate.
-	return rowReturningStatements[firstSQLKeyword(query)]
+	lex := sqlLexer{}
+	token, query := lex.nextToken(query)
+	if strings.EqualFold(token, "WITH") {
+		return withReturnsRows(query)
+	}
+	// Only a query can be wrapped in parentheses.
+	for token == "(" {
+		token, query = lex.nextToken(query)
+	}
+	return rowReturningStatements[strings.ToUpper(token)]
+}
+
+// MySQL permits WITH before SELECT, UPDATE and DELETE. Keep the query path
+// unless the token immediately after the CTE list identifies a write.
+func withReturnsRows(query string) bool {
+	// The session may use NO_BACKSLASH_ESCAPES. A query in either mode
+	// takes precedence, but an incomplete CTE in one mode does not rule
+	// out a clear UPDATE or DELETE in the other.
+	write := false
+	for _, lex := range [...]sqlLexer{{}, {noBackslashEscapes: true}} {
+		if lex.noBackslashEscapes && !strings.Contains(query, `\`) {
+			break
+		}
+		token := strings.ToUpper(lex.statementAfterWith(query))
+		if token == "(" || rowReturningStatements[token] {
+			return true
+		}
+		if token == "UPDATE" || token == "DELETE" {
+			write = true
+		}
+	}
+	return !write
+}
+
+type sqlLexer struct {
+	noBackslashEscapes bool
+}
+
+func (lex sqlLexer) statementAfterWith(query string) string {
+	name, query := lex.nextToken(query)
+	if strings.EqualFold(name, "RECURSIVE") {
+		name, query = lex.nextToken(query)
+	}
+	for {
+		if name == "" || !(isSQLIdentifierByte(name[0]) || name[0] == '`' || name[0] == '"') {
+			return ""
+		}
+		token, rest := lex.nextToken(query)
+		if token == "(" { // optional column list
+			token, rest = lex.tokenAfterGroup(rest)
+		}
+		if !strings.EqualFold(token, "AS") {
+			return ""
+		}
+		token, rest = lex.nextToken(rest)
+		if token != "(" {
+			return ""
+		}
+		token, rest = lex.tokenAfterGroup(rest)
+		if token != "," {
+			return token
+		}
+		name, query = lex.nextToken(rest)
+	}
+}
+
+// The opening parenthesis has already been consumed.
+func (lex sqlLexer) tokenAfterGroup(query string) (string, string) {
+	for depth := 1; depth > 0; {
+		token, rest := lex.nextToken(query)
+		query = rest
+		switch token {
+		case "":
+			return "", ""
+		case "(":
+			depth++
+		case ")":
+			depth--
+		}
+	}
+	return lex.nextToken(query)
 }
 
 const sqlWhitespace = " \t\n\r\v\f"
 
-func firstSQLKeyword(query string) string {
+// nextToken skips ordinary comments and keeps quoted text opaque so
+// parentheses and keywords inside it cannot affect statement routing.
+func (lex sqlLexer) nextToken(query string) (string, string) {
 	for {
 		query = strings.TrimLeft(query, sqlWhitespace)
 		switch {
+		case query == "":
+			return "", ""
 		case strings.HasPrefix(query, "#"), startsSQLDashComment(query):
 			end := strings.IndexByte(query, '\n')
 			if end < 0 {
-				return ""
+				return "", ""
 			}
 			query = query[end+1:]
 		case strings.HasPrefix(query, "/*"):
 			// Executable comments may depend on the server version. A leading
 			// optimizer hint, on the other hand, is an ordinary comment.
 			if strings.HasPrefix(query, "/*!") {
-				return ""
+				return "", ""
 			}
 			end := strings.Index(query[2:], "*/")
 			if end < 0 {
-				return ""
+				return "", ""
 			}
 			query = query[end+4:]
-		case strings.HasPrefix(query, "("):
-			// Only a query can be wrapped in parentheses.
-			query = query[1:]
-		default:
-			end := 0
+		case isSQLIdentifierByte(query[0]):
+			end := 1
 			for end < len(query) && isSQLIdentifierByte(query[end]) {
 				end++
 			}
-			return strings.ToUpper(query[:end])
+			return query[:end], query[end:]
+		case query[0] == '\'', query[0] == '"', query[0] == '`':
+			end := lex.quotedEnd(query)
+			return query[:end], query[end:]
+		default:
+			return query[:1], query[1:]
 		}
 	}
+}
+
+func (lex sqlLexer) quotedEnd(query string) int {
+	quote := query[0]
+	for i := 1; i < len(query); i++ {
+		switch {
+		case query[i] == '\\' && quote != '`' && !lex.noBackslashEscapes:
+			i++
+		case query[i] == quote:
+			if i+1 < len(query) && query[i+1] == quote {
+				i++
+				continue
+			}
+			return i + 1
+		}
+	}
+	return len(query)
 }
 
 // isSQLIdentifierByte reports whether b can be part of an unquoted MySQL

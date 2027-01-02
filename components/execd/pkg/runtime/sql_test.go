@@ -218,6 +218,7 @@ func TestRunSQLReturnsRowsForEveryRowReturningStatement(t *testing.T) {
 	tests := []struct {
 		code        string
 		wantColumns []string
+		affected    int64
 	}{
 		{code: "SELECT name FROM users", wantColumns: []string{"name"}},
 		{code: "-- report\nSELECT name FROM users", wantColumns: []string{"name"}},
@@ -231,11 +232,40 @@ func TestRunSQLReturnsRowsForEveryRowReturningStatement(t *testing.T) {
 		{code: "SHOW/* report */ TABLES", wantColumns: []string{"name"}},
 		{code: "\vSELECT\f name FROM users", wantColumns: []string{"name"}},
 		{code: "/* report */ WITH u AS (SELECT name FROM users) SELECT * FROM u", wantColumns: []string{"name"}},
-		{code: "/* report */ WITH u AS (SELECT 1) UPDATE users SET name = 'bob'", wantColumns: []string{"name"}},
-		{code: "WITH/* report */ u AS (SELECT 1) UPDATE users SET name = 'bob'", wantColumns: []string{"name"}},
-		{code: "WITH u AS (SELECT 1) UPDATE users SET name = 'bob'", wantColumns: []string{"name"}},
-		{code: "WITH /* report */ u AS (SELECT 1) UPDATE users SET name = 'bob'", wantColumns: []string{"name"}},
-		{code: "/* report */ UPDATE users SET name = 'bob'", wantColumns: []string{"affected_rows"}},
+		{code: "/* report */ WITH u AS (SELECT 1) UPDATE users SET name = 'bob'", wantColumns: []string{"affected_rows"}, affected: 1},
+		{code: "WITH/* report */ u AS (SELECT 1) UPDATE users SET name = 'bob'", wantColumns: []string{"affected_rows"}, affected: 1},
+		{code: "WITH u AS (SELECT 1) UPDATE users SET name = 'bob'", wantColumns: []string{"affected_rows"}, affected: 3},
+		{code: "WITH /* report */ u AS (SELECT 1) UPDATE users SET name = 'bob'", wantColumns: []string{"affected_rows"}, affected: 1},
+		{
+			code:        "WITH u AS (SELECT 1 AS id) DELETE FROM users WHERE id IN (SELECT id FROM u)",
+			wantColumns: []string{"affected_rows"},
+			affected:    0,
+		},
+		{
+			code: "with recursive ids(n) as (select 1 union all select n+1 from ids where n<3), " +
+				"u as (select n from ids where n in (select id from users)) /* SELECT */ " +
+				"delete from logs where id in (select n from u)",
+			wantColumns: []string{"affected_rows"},
+			affected:    3,
+		},
+		{
+			code: "WITH `a``)` AS (SELECT 'it''s (' AS a, \"(\" AS b, 'it\\'s (' AS c /* ) SELECT */) " +
+				"-- ( SELECT\n# ( SELECT\nUPDATE`users` SET name = 'bob'",
+			wantColumns: []string{"affected_rows"},
+			affected:    2,
+		},
+		{code: `WITH u AS (SELECT '\' AS s) SELECT ')UPDATE' AS s`, wantColumns: []string{"name"}},
+		{code: `WITH u AS (SELECT "\" AS s), v AS (SELECT s FROM u) (SELECT ")DELETE" AS name)`, wantColumns: []string{"name"}},
+		{code: `WITH u AS (SELECT 'it\'s )UPDATE' AS name) SELECT name FROM u`, wantColumns: []string{"name"}},
+		{code: `WITH u AS (SELECT '\' AS s) DELETE FROM logs`, wantColumns: []string{"affected_rows"}, affected: 2},
+		// With backslash escapes, the # is inside the string and SELECT is the outer statement.
+		{code: `WITH u AS (SELECT '\' AS s) UPDATE users SET id = 1 # ' AS s) SELECT s FROM u`, wantColumns: []string{"name"}},
+		{code: "WITH u AS (SELECT 1--2)DELETE FROM logs", wantColumns: []string{"affected_rows"}, affected: 2},
+		{code: "WITH u AS (SELECT ') DELETE' AS name) SELECT name FROM u FOR UPDATE", wantColumns: []string{"name"}},
+		{code: "(WITH u AS (SELECT name FROM users) SELECT * FROM u)", wantColumns: []string{"name"}},
+		{code: "WITH u AS (SELECT 1) /* DELETE */ (SELECT name FROM users)", wantColumns: []string{"name"}},
+		{code: "INSERT INTO logs WITH u AS (SELECT 1) SELECT * FROM u", wantColumns: []string{"affected_rows"}, affected: 1},
+		{code: "/* report */ UPDATE users SET name = 'bob'", wantColumns: []string{"affected_rows"}, affected: 1},
 		{code: "SELECT*FROM users", wantColumns: []string{"name"}},
 		{code: "SELECT(name)FROM users", wantColumns: []string{"name"}},
 		{code: "select`name` from users", wantColumns: []string{"name"}},
@@ -245,7 +275,7 @@ func TestRunSQLReturnsRowsForEveryRowReturningStatement(t *testing.T) {
 		{code: "/* report */SELECT*FROM users", wantColumns: []string{"name"}},
 		{code: "(SELECT name FROM users)", wantColumns: []string{"name"}},
 		{code: "( /* report */ (SELECT name FROM users) UNION (TABLE users))", wantColumns: []string{"name"}},
-		{code: "UPDATE`users` SET name = 'bob'", wantColumns: []string{"affected_rows"}},
+		{code: "UPDATE`users` SET name = 'bob'", wantColumns: []string{"affected_rows"}, affected: 1},
 		{code: "SHOW TABLES", wantColumns: []string{"name"}},
 		{code: "describe users", wantColumns: []string{"name"}},
 		{code: "DESC users", wantColumns: []string{"name"}},
@@ -253,7 +283,7 @@ func TestRunSQLReturnsRowsForEveryRowReturningStatement(t *testing.T) {
 		{code: "WITH u AS (SELECT name FROM users) SELECT * FROM u", wantColumns: []string{"name"}},
 		{code: "TABLE users", wantColumns: []string{"name"}},
 		{code: "VALUES ROW(1)", wantColumns: []string{"name"}},
-		{code: "UPDATE users SET name = 'bob'", wantColumns: []string{"affected_rows"}},
+		{code: "UPDATE users SET name = 'bob'", wantColumns: []string{"affected_rows"}, affected: 1},
 	}
 	for _, tt := range tests {
 		t.Run(tt.code, func(t *testing.T) {
@@ -261,7 +291,7 @@ func TestRunSQLReturnsRowsForEveryRowReturningStatement(t *testing.T) {
 			c.db = newStubDB(t, &stubDriver{
 				columns:          []string{"name"},
 				rows:             [][]driver.Value{{"alice"}},
-				execRowsAffected: 1,
+				execRowsAffected: tt.affected,
 			})
 
 			var gotResult map[string]any
@@ -287,9 +317,22 @@ func TestRunSQLReturnsRowsForEveryRowReturningStatement(t *testing.T) {
 			if tt.wantColumns[0] == "name" {
 				require.Equal(t, [][]any{{"alice"}}, qr.Rows)
 			} else {
-				require.Equal(t, [][]any{{float64(1)}}, qr.Rows)
+				require.Equal(t, [][]any{{float64(tt.affected)}}, qr.Rows)
 			}
 		})
+	}
+}
+
+func TestReturnsRowsPreservesUnrecognizedWithStatements(t *testing.T) {
+	for _, query := range []string{
+		"WITH u AS (SELECT 1) /*!80000 UPDATE users SET name = 'bob' */",
+		"WITH u AS (SELECT 1) UPDATE_log",
+		"WITH u AS (SELECT 1) /* unfinished DELETE",
+		"WITH u AS (SELECT ') UPDATE users",
+		"WITH u AS (SELECT (1) DELETE FROM users",
+		"WITH u UPDATE users SET name = 'bob'",
+	} {
+		require.True(t, returnsRows(query), query)
 	}
 }
 
