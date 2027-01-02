@@ -59,7 +59,7 @@ execd/
 │   │   └── hardening_*.go  # Pre-exec hardening floor (OSEP-0018)
 │   ├── jupyter/            # Jupyter HTTP/WebSocket client
 │   ├── isolation/          # bwrap isolator, capability probe, upper-dir GC
-│   ├── lifecycle/          # preStart and periodic hooks, and their status
+│   ├── lifecycle/          # preStart, periodic, and triggered hooks; their status and config
 │   ├── sessionresource/    # Session namespace pin management
 │   ├── vfs/                # Virtual FS interface for file handlers
 │   ├── ebpf/               # eBPF observation layer (execd-ebpf variant)

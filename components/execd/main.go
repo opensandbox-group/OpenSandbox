@@ -148,8 +148,11 @@ func run(startSampler func(context.Context) <-chan struct{}) int {
 		log.Error("lifecycle: config: %v", err)
 		return 1
 	}
-	_ = os.Unsetenv(lifecycle.ConfigEnv)
-	_ = os.Unsetenv(lifecycle.ConfigPathEnv)
+	// The environment is cleared below. What it delivered stays known for a
+	// sandbox that is initialized later while the loaded config is a
+	// replacement for another one.
+	transportLifecycle, _ := lifecycle.TransportConfig()
+	lifecycle.ClearConfigEnv()
 
 	// Start the eBPF observation layer ([ebpf] enabled, OSEP-0018 §5).
 	// The stub build reports disabled; the execd-ebpf variant attaches the
@@ -256,6 +259,7 @@ func run(startSampler func(context.Context) <-chan struct{}) int {
 		LaunchEntrypoint:        entryLauncher(startInitEntrypoint),
 		EntrypointArgs:          flag.Args(),
 		TemplateLifecycle:       lifecycleConfig,
+		TransportLifecycle:      transportLifecycle,
 		CABundleManager:         cabundle.NewManager(cabundle.DefaultConfig()),
 		InitialSandboxID:        os.Getenv("OPENSANDBOX_ID"),
 		TriggerResourceSnapshot: resources.TriggerSample,
@@ -326,6 +330,10 @@ func runHTTPServer(
 	// Watch streams never end on their own, so end them when shutdown starts.
 	stopWatchesOnShutdown := context.AfterFunc(serverCtx, controller.StopFileWatches)
 	defer stopWatchesOnShutdown()
+	// So that a triggered hook in flight ends with its request, instead of
+	// outliving the server's shutdown grace period.
+	stopHooksOnShutdown := context.AfterFunc(serverCtx, initManager.StopTriggeredHooks)
+	defer stopHooksOnShutdown()
 	startup := func() error {
 		if flag.RuntimeInit {
 			// Runtime-init mode: preStart and the entrypoint are applied by
