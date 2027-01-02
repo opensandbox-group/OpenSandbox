@@ -1997,6 +1997,54 @@ func TestReplaceInFilesDetailed(t *testing.T) {
 	}
 }
 
+func TestDownloadFileRejectsUnexpectedStatus(t *testing.T) {
+	for _, status := range []int{http.StatusAccepted, http.StatusNoContent, http.StatusFound, http.StatusTemporaryRedirect} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("X-Request-ID", "req-download")
+				if status == http.StatusFound || status == http.StatusTemporaryRedirect {
+					http.Redirect(w, r, "/target", status)
+					return
+				}
+				w.WriteHeader(status)
+				if status == http.StatusAccepted {
+					_, _ = io.WriteString(w, "processing")
+				}
+			}))
+			defer srv.Close()
+			client := NewExecdClient(srv.URL, "", WithHTTPClient(&http.Client{
+				CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+			}))
+
+			body, err := client.DownloadFile(context.Background(), "/data", "")
+			if body != nil {
+				_ = body.Close()
+				t.Fatal("unexpected response returned as file content")
+			}
+			var apiErr *APIError
+			require.ErrorAs(t, err, &apiErr)
+			require.Equal(t, status, apiErr.StatusCode)
+			require.Equal(t, "req-download", apiErr.RequestID)
+		})
+	}
+}
+
+func TestDownloadFileResponseNotModified(t *testing.T) {
+	const modified = "Wed, 21 Oct 2015 07:28:00 GMT"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("If-Modified-Since") == modified {
+			w.WriteHeader(http.StatusNotModified)
+		}
+	}))
+	defer srv.Close()
+	client := NewExecdClient(srv.URL, "", WithHeaders(map[string]string{"If-Modified-Since": modified}))
+
+	resp, err := client.DownloadFileResponse(context.Background(), "/data", "")
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusNotModified, resp.StatusCode)
+}
+
 func TestDownloadFile(t *testing.T) {
 	fileContent := "hello from sandbox file"
 
