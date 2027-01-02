@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+from ipaddress import IPv6Address
 from typing import List, Optional
 
 from fastapi import APIRouter, BackgroundTasks, Body, Header, HTTPException, Query, Request, status
@@ -578,7 +579,13 @@ async def get_sandbox_endpoint(
         # external base and may already carry a path prefix).
         eip = (get_config().server.eip or "").strip().rstrip("/")
         if eip:
-            base_url = eip
+            # A bare IPv6 literal needs brackets; an existing authority or prefix does not.
+            try:
+                IPv6Address(eip)
+            except ValueError:
+                base_url = eip
+            else:
+                base_url = f"[{eip}]"
         else:
             # Preserve the mount prefix so shared hosts route proxy traffic to this API.
             mount_prefix = request.url.path.split("/sandboxes/", 1)[0]

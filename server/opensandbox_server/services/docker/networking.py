@@ -897,34 +897,33 @@ class DockerNetworkingMixin:
     def _extract_bridge_ip(self, container) -> str:
         """Extract the IP address assigned to a container on a bridge or user-defined network.
 
-        For user-defined networks, the top-level ``NetworkSettings.IPAddress`` is empty;
-        the IP lives under ``NetworkSettings.Networks[<network-name>].IPAddress``.
-        This method prefers the configured ``network_mode`` entry when it is a user-defined
-        network, then falls back to any non-empty entry for robustness.
+        Prefer the configured user-defined network, then the top-level settings,
+        selecting IPv4 before IPv6 within each. If neither has an address, preserve the
+        original IPv4 preference across all remaining networks before trying IPv6.
         """
         network_settings = container.attrs.get("NetworkSettings", {}) or {}
         networks = network_settings.get("Networks", {}) or {}
-        ip_address: Optional[str] = None
 
+        preferred = [network_settings]
         if self._is_user_defined_network():
-            net_conf = networks.get(self.network_mode) or {}
-            ip_address = net_conf.get("IPAddress") or None
+            preferred.insert(0, networks.get(self.network_mode))
 
-        if not ip_address:
-            ip_address = network_settings.get("IPAddress") or None
+        for net_conf in preferred:
+            if net_conf:
+                ip_address = net_conf.get("IPAddress") or net_conf.get("GlobalIPv6Address")
+                if ip_address:
+                    return ip_address
 
-        if not ip_address:
+        for field in ("IPAddress", "GlobalIPv6Address"):
             for net_conf in networks.values():
-                if net_conf and net_conf.get("IPAddress"):
-                    ip_address = net_conf.get("IPAddress")
-                    break
+                ip_address = (net_conf or {}).get(field)
+                if ip_address:
+                    return ip_address
 
-        if not ip_address:
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail={
-                    "code": SandboxErrorCodes.NETWORK_MODE_ENDPOINT_UNAVAILABLE,
-                    "message": "Container is running but has no assigned IP address.",
-                },
-            )
-        return ip_address
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={
+                "code": SandboxErrorCodes.NETWORK_MODE_ENDPOINT_UNAVAILABLE,
+                "message": "Container is running but has no assigned IP address.",
+            },
+        )

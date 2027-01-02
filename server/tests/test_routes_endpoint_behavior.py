@@ -15,6 +15,7 @@
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 import yaml
 from fastapi.testclient import TestClient
 
@@ -202,10 +203,24 @@ def test_get_endpoint_use_server_proxy_without_mount_prefix(
     assert response.json()["endpoint"] == "testserver/sandboxes/sbx-001/proxy/44772"
 
 
+@pytest.mark.parametrize(
+    ("eip", "expected_base"),
+    [
+        ("sandbox.example.com/opensandbox/", "sandbox.example.com/opensandbox"),
+        ("10.0.0.1", "10.0.0.1"),
+        ("https://sandbox.example.com:8443/opensandbox/", "sandbox.example.com:8443/opensandbox"),
+        ("2001:db8::10", "[2001:db8::10]"),
+        ("2001:db8::10:8443", "[2001:db8::10:8443]"),
+        ("[2001:db8::10]", "[2001:db8::10]"),
+        ("https://[2001:db8::10]:8443/opensandbox/", "[2001:db8::10]:8443/opensandbox"),
+    ],
+)
 def test_get_endpoint_use_server_proxy_prefers_server_eip(
     client: TestClient,
     auth_headers: dict,
     monkeypatch,
+    eip: str,
+    expected_base: str,
 ) -> None:
     class StubService:
         @staticmethod
@@ -216,7 +231,7 @@ def test_get_endpoint_use_server_proxy_prefers_server_eip(
     monkeypatch.setattr(
         lifecycle,
         "get_config",
-        lambda: SimpleNamespace(server=SimpleNamespace(eip="sandbox.example.com/opensandbox/")),
+        lambda: SimpleNamespace(server=SimpleNamespace(eip=eip)),
     )
 
     response = client.get(
@@ -228,7 +243,7 @@ def test_get_endpoint_use_server_proxy_prefers_server_eip(
     assert response.status_code == 200
     assert (
         response.json()["endpoint"]
-        == "sandbox.example.com/opensandbox/sandboxes/sbx-001/proxy/44772"
+        == f"{expected_base}/sandboxes/sbx-001/proxy/44772"
     )
 
 

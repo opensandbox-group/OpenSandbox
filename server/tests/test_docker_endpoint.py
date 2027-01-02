@@ -184,6 +184,132 @@ def test_get_endpoint_bridge_internal_resolution(mock_docker_service):
     assert endpoint.endpoint == "10.0.0.5:8080"
 
 
+
+@pytest.mark.parametrize(
+    ("network_mode", "network_settings", "expected"),
+    [
+        pytest.param(
+            "bridge",
+            {"IPAddress": "", "GlobalIPv6Address": "2001:db8::10"},
+            "[2001:db8::10]:8080",
+            id="bridge-top-level-ipv6-only",
+        ),
+        pytest.param(
+            "bridge",
+            {
+                "IPAddress": "",
+                "GlobalIPv6Address": "",
+                "Networks": {"bridge": {"IPAddress": "", "GlobalIPv6Address": "2001:db8::11"}},
+            },
+            "[2001:db8::11]:8080",
+            id="bridge-per-network-ipv6-only",
+        ),
+        pytest.param(
+            "my-app-net",
+            {
+                "IPAddress": "172.17.0.3",
+                "Networks": {
+                    "bridge": {"IPAddress": "172.17.0.3"},
+                    "my-app-net": {"IPAddress": "", "GlobalIPv6Address": "2001:db8::12"},
+                },
+            },
+            "[2001:db8::12]:8080",
+            id="configured-network-preferred",
+        ),
+        pytest.param(
+            "my-app-net",
+            {
+                "IPAddress": "",
+                "Networks": {
+                    "my-app-net": {"IPAddress": "", "GlobalIPv6Address": ""},
+                    "bridge": {"IPAddress": "", "GlobalIPv6Address": "2001:db8::13"},
+                },
+            },
+            "[2001:db8::13]:8080",
+            id="fallback-per-network-ipv6",
+        ),
+        pytest.param(
+            "bridge",
+            {"IPAddress": "10.0.0.5", "GlobalIPv6Address": "2001:db8::14"},
+            "10.0.0.5:8080",
+            id="dual-stack-top-level-prefers-ipv4",
+        ),
+        pytest.param(
+            "my-app-net",
+            {
+                "IPAddress": "",
+                "Networks": {
+                    "bridge": {"IPAddress": "", "GlobalIPv6Address": "2001:db8::15"},
+                    "my-app-net": {"IPAddress": "192.168.100.5", "GlobalIPv6Address": "2001:db8::16"},
+                },
+            },
+            "192.168.100.5:8080",
+            id="dual-stack-configured-prefers-ipv4",
+        ),
+    ],
+)
+def test_get_endpoint_bridge_internal_ipv6_resolution(
+    mock_docker_service, network_mode, network_settings, expected
+):
+    service, mock_client = mock_docker_service
+    service.app_config.docker.network_mode = network_mode
+    service.network_mode = network_mode
+    mock_container = MagicMock()
+    mock_container.attrs = {
+        "State": {"Running": True},
+        "NetworkSettings": network_settings,
+    }
+    mock_client.containers.list.return_value = [mock_container]
+
+    endpoint = service.get_endpoint("sbx-123", 8080, resolve_internal=True)
+
+    assert endpoint.endpoint == expected
+
+
+
+def test_get_endpoint_unconfigured_bridge_fallback_preserves_available_ipv4(mock_docker_service):
+    service, mock_client = mock_docker_service
+    mock_container = MagicMock()
+    mock_container.attrs = {
+        "State": {"Running": True},
+        "NetworkSettings": {
+            "IPAddress": "",
+            "GlobalIPv6Address": "",
+            "Networks": {
+                "net-v6": {"IPAddress": "", "GlobalIPv6Address": "2001:db8::20"},
+                "net-v4": {"IPAddress": "192.168.100.20", "GlobalIPv6Address": ""},
+            },
+        },
+    }
+    mock_client.containers.list.return_value = [mock_container]
+
+    endpoint = service.get_endpoint("sbx-123", 8080, resolve_internal=True)
+
+    assert endpoint.endpoint == "192.168.100.20:8080"
+
+
+def test_get_endpoint_bridge_internal_still_requires_an_assigned_address(mock_docker_service):
+    from fastapi import HTTPException
+
+    service, mock_client = mock_docker_service
+    mock_container = MagicMock()
+    mock_container.attrs = {
+        "State": {"Running": True},
+        "NetworkSettings": {
+            "IPAddress": "",
+            "GlobalIPv6Address": "",
+            "Networks": {"bridge": None},
+        },
+    }
+    mock_client.containers.list.return_value = [mock_container]
+
+    with pytest.raises(HTTPException) as exc_info:
+        service.get_endpoint("sbx-123", 8080, resolve_internal=True)
+
+    assert exc_info.value.status_code == 500
+    assert exc_info.value.detail["message"] == "Container is running but has no assigned IP address."
+
+
 def test_get_endpoint_user_mode_network_falls_back_to_host_mapped_endpoint(
     mock_docker_service,
 ):
