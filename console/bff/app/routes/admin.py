@@ -238,10 +238,10 @@ async def admin_delete_sandbox(
     require_admin_session(payload)
     tenant = _require_tenant_query(request)
     ns = tenant_namespace_for_name(tenant)
-    final_sandbox = await admin_get_sandbox(tenant, sandbox_id)
     api_key = api_key_for_tenant_name(tenant)
     params = forwarded_query_params(request, exclude={"tenant"})
     client = LifecycleClient(get_settings())
+    final_sandbox = await history_tasks.fetch_final_sandbox(client, api_key, sandbox_id)
     resp = await client.request(
         api_key,
         "DELETE",
@@ -253,7 +253,7 @@ async def admin_delete_sandbox(
             sandbox_id,
             tenant=tenant,
             namespace=ns,
-            final_sandbox=final_sandbox if isinstance(final_sandbox, dict) else None,
+            final_sandbox=final_sandbox,
         )
     return await passthrough_json(resp)
 

@@ -18,8 +18,11 @@ import asyncio
 import logging
 from typing import Any
 
+from fastapi import HTTPException
+
 from app.config import Settings, get_settings
 from app.history import store
+from app.lifecycle import LifecycleClient
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +65,27 @@ def schedule_upsert(
             logger.exception("history upsert failed for sandbox %s", sandbox.get("id"))
 
     asyncio.create_task(_run())
+
+
+async def fetch_final_sandbox(
+    client: LifecycleClient, api_key: str, sandbox_id: str
+) -> dict[str, Any] | None:
+    """A failed history lookup must not prevent the subsequent DELETE."""
+    if not get_settings().bff_history_enabled:
+        return None
+    try:
+        resp = await client.request(api_key, "GET", f"/sandboxes/{sandbox_id}")
+    except HTTPException as exc:
+        if exc.status_code not in (502, 504):
+            raise
+        return None
+    if not resp.is_success:
+        return None
+    try:
+        data = resp.json()
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
 
 
 def schedule_mark_deleted(

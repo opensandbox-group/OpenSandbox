@@ -266,6 +266,64 @@ def _admin_cookie() -> str:
     return encode_session(get_settings(), admin_session(get_settings(), "test-admin-token"))
 
 
+class SandboxDeleteTests(unittest.TestCase):
+    def test_delete_uses_history_snapshot_only_when_available(self) -> None:
+        import httpx
+
+        from app import lifecycle
+
+        settings = get_settings()
+        sandbox = {"id": "s1", "status": {"state": "Running"}}
+        with TestClient(app) as client:
+            for path, cookie in (
+                ("/api/sandboxes/s1", _token()),
+                ("/api/admin/sandboxes/s1?tenant=acme", _admin_cookie()),
+            ):
+                client.cookies.set(settings.bff_session_cookie_name, cookie)
+                for enabled, lookup, expected in (
+                    (False, None, None),
+                    (True, httpx.ReadTimeout("slow history lookup"), None),
+                    (True, httpx.Response(200, json=sandbox), sandbox),
+                ):
+                    replies = [lookup, httpx.Response(204)] if enabled else [httpx.Response(204)]
+                    with (
+                        self.subTest(path=path, lookup=lookup),
+                        unittest.mock.patch.object(settings, "bff_history_enabled", enabled),
+                        unittest.mock.patch.object(lifecycle._shared_client, "request", side_effect=replies) as send,
+                        unittest.mock.patch("app.history.tasks.schedule_mark_deleted") as mark_deleted,
+                    ):
+                        response = client.delete(path)
+                        self.assertEqual(response.status_code, 204)
+                        methods = [call.args[0] for call in send.await_args_list]
+                        self.assertEqual(methods, ["GET", "DELETE"] if enabled else ["DELETE"])
+                        if enabled:
+                            mark_deleted.assert_called_once_with(
+                                "s1", tenant="acme", namespace="ns-acme", final_sandbox=expected
+                            )
+
+    def test_delete_error_is_returned_without_marking_history_deleted(self) -> None:
+        import httpx
+
+        from app import lifecycle
+
+        error = {"code": "CONFLICT", "message": "cannot delete sandbox"}
+        with (
+            TestClient(app) as client,
+            unittest.mock.patch.object(get_settings(), "bff_history_enabled", True),
+            unittest.mock.patch.object(
+                lifecycle._shared_client,
+                "request",
+                side_effect=[httpx.ConnectError("down"), httpx.Response(409, json=error)],
+            ),
+            unittest.mock.patch("app.history.tasks.schedule_mark_deleted") as mark_deleted,
+        ):
+            client.cookies.set(get_settings().bff_session_cookie_name, _admin_cookie())
+            response = client.delete("/api/admin/sandboxes/s1?tenant=acme")
+            self.assertEqual(response.status_code, 409)
+            self.assertEqual(response.json(), error)
+            mark_deleted.assert_not_called()
+
+
 class AdminReviewTests(unittest.TestCase):
     def test_tenants_route_returns_names_only(self) -> None:
         name = get_settings().bff_session_cookie_name
