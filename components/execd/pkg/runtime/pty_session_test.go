@@ -392,7 +392,7 @@ func TestPTYSession_LockWS(t *testing.T) {
 func TestPTYSession_CustomCommand(t *testing.T) {
 	requireBash(t)
 
-	s := newPTYSession(uuidString(), "", "echo hello_command")
+	s := newPTYSession(uuidString(), "", "read -r _ && echo hello_command")
 	require.NoError(t, s.StartPipe())
 	t.Cleanup(func() { s.close() })
 
@@ -408,6 +408,8 @@ func TestPTYSession_CustomCommand(t *testing.T) {
 		}
 	})
 
+	_, err := s.WriteStdin([]byte("\n"))
+	require.NoError(t, err)
 	require.True(t, waitForLine(stdoutCh, "hello_command", 5*time.Second),
 		"expected 'hello_command' from custom command on stdout")
 
