@@ -392,6 +392,9 @@ class TestRetryAfter:
         assert parse_retry_after(None) is None
         assert parse_retry_after("") is None
 
+    def test_ignore_http_date_with_overflowing_year(self) -> None:
+        assert parse_retry_after("Wed, 22 Jul 9999999999 12:00:30 GMT") is None
+
     def test_parse_huge_numeric_does_not_overflow(self) -> None:
         # A pathologically large numeric Retry-After must not raise
         # OverflowError from timedelta construction; it is clamped up
