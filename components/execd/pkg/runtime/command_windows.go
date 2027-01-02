@@ -143,6 +143,7 @@ func (c *Controller) runCommand(ctx context.Context, request *ExecuteCodeRequest
 		errorMessage = "client disconnected: " + errorMessage
 	}
 
+	c.markCommandFinished(session, eCode, errorMessage)
 	request.Hooks.OnExecuteError(&execute.ErrorOutput{
 		EName:     eName,
 		EValue:    eValue,
@@ -151,7 +152,6 @@ func (c *Controller) runCommand(ctx context.Context, request *ExecuteCodeRequest
 	})
 
 	log.ErrorWithCommandID(session, "command: run failed: %s", errorMessage)
-	c.markCommandFinished(session, eCode, errorMessage)
 	return nil
 }
 

@@ -86,12 +86,21 @@ func TestRunCommand_WindowsTimeoutKillsChildren(t *testing.T) {
 	defer cancel()
 
 	var gotErr *execute.ErrorOutput
+	var session string
 	req := &ExecuteCodeRequest{
 		Code:    `.\parent.cmd`,
 		Cwd:     dir,
 		Timeout: time.Second,
 		Hooks: ExecuteResultHook{
-			OnExecuteError: func(err *execute.ErrorOutput) { gotErr = err },
+			OnExecuteInit: func(id string) { session = id },
+			OnExecuteError: func(e *execute.ErrorOutput) {
+				gotErr = e
+				status, err := c.GetCommandStatus(session)
+				require.NoError(t, err)
+				require.False(t, status.Running, "status must be final when the error hook runs")
+				require.NotNil(t, status.FinishedAt)
+				require.Equal(t, e.ExitCode, status.ExitCode)
+			},
 		},
 	}
 	req.SetDefaultHooks()

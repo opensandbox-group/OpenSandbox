@@ -62,7 +62,16 @@ func TestRunCommandSuccessfulExitCode(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			codeRunner = runtime.NewController("", "")
 			ctx, w := newTestContext(http.MethodPost, "/command", []byte(tc.body))
-			NewCodeInterpretingController(ctx).RunCommand()
+			ctrl := NewCodeInterpretingController(ctx)
+			ctrl.RunCommand()
+			if tc.name == "nonzero" {
+				status, err := codeRunner.GetCommandStatus(ctrl.commandID)
+				require.NoError(t, err)
+				require.False(t, status.Running)
+				require.NotNil(t, status.ExitCode)
+				require.Equal(t, 7, *status.ExitCode)
+				require.NotNil(t, status.FinishedAt)
+			}
 			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 			found := false
 			for _, event := range commandWireEvents(t, w.Body.String()) {
