@@ -118,3 +118,49 @@ func TestDispatchExecutionResultHooks_TerminalEventFollowsOutput(t *testing.T) {
 		})
 	}
 }
+
+// deliverQueuedResults is what the loop runs once it has picked the grace
+// period or the timeout. A terminal result already queued behind output must
+// still be delivered and end the execution, whatever select picked first.
+func TestDeliverQueuedResults_QueuedTerminalEndsExecution(t *testing.T) {
+	var events []string
+	req := &ExecuteCodeRequest{Hooks: ExecuteResultHook{
+		OnExecuteStdout:   func(text string) { events = append(events, "stdout:"+text) },
+		OnExecuteError:    func(e *execute.ErrorOutput) { events = append(events, "error:"+e.EName) },
+		OnExecuteComplete: func(time.Duration) { events = append(events, "complete") },
+	}}
+	req.SetDefaultHooks()
+	stdout := &execute.ExecutionResult{Stream: []*execute.StreamOutput{{Name: execute.StreamStdout, Text: "out"}}}
+
+	results := make(chan *execute.ExecutionResult, 10)
+	results <- stdout
+	results <- &execute.ExecutionResult{Error: &execute.ErrorOutput{EName: "KernelDied"}}
+	close(results)
+	require.True(t, deliverQueuedResults(req, results))
+	require.Equal(t, []string{"stdout:out", "error:KernelDied"}, events)
+
+	events = nil
+	results = make(chan *execute.ExecutionResult, 10)
+	results <- stdout
+	require.False(t, deliverQueuedResults(req, results))
+	require.Equal(t, []string{"stdout:out"}, events)
+}
+
+// A kernel that keeps printing must not keep the loop from giving up: each
+// delivered output queues another one, and the drain still stops after
+// cap(results)+1 results.
+func TestDeliverQueuedResults_StopsWhileOutputKeepsComing(t *testing.T) {
+	results := make(chan *execute.ExecutionResult, 2)
+	output := &execute.ExecutionResult{Stream: []*execute.StreamOutput{{Name: execute.StreamStdout, Text: "x"}}}
+	delivered := 0
+	req := &ExecuteCodeRequest{}
+	req.SetDefaultHooks()
+	req.Hooks.OnExecuteStdout = func(string) {
+		delivered++
+		results <- output
+	}
+
+	results <- output
+	require.False(t, deliverQueuedResults(req, results))
+	require.Equal(t, cap(results)+1, delivered)
+}
