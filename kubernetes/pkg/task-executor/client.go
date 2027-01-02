@@ -100,13 +100,23 @@ func (c *Client) Set(ctx context.Context, task *Task) (*Task, error) {
 	return task, nil
 }
 
-// Get retrieves the current task list from the remote server.
+// Get retrieves the first task from the remote server, including its configuration.
 func (c *Client) Get(ctx context.Context) (*Task, error) {
+	return c.get(ctx, "/getTasks")
+}
+
+// GetStatus requests the first task without its configuration. Older servers
+// ignore the view parameter and may return the full task.
+func (c *Client) GetStatus(ctx context.Context) (*Task, error) {
+	return c.get(ctx, "/getTasks?view=status")
+}
+
+func (c *Client) get(ctx context.Context, path string) (*Task, error) {
 	if c == nil {
 		return nil, fmt.Errorf("client is nil")
 	}
 
-	req, err := http.NewRequestWithContext(ctx, "GET", c.baseURL+"/getTasks", nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", c.baseURL+path, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
