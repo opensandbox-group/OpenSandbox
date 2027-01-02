@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -28,6 +29,7 @@ import (
 	"github.com/alibaba/opensandbox/execd/pkg/flag"
 	"github.com/alibaba/opensandbox/execd/pkg/jupyter/execute"
 	"github.com/alibaba/opensandbox/execd/pkg/runtime"
+	"github.com/alibaba/opensandbox/execd/pkg/web/model"
 	"github.com/stretchr/testify/require"
 )
 
@@ -91,6 +93,27 @@ func TestRunCommandSuccessfulExitCode(t *testing.T) {
 			require.True(t, found, w.Body.String())
 		})
 	}
+}
+
+// The init event commits the 200 response, so a background command that fails
+// before launch must return its error without sending one.
+func TestRunCommandBackgroundLogSetupFailureReturnsJSONError(t *testing.T) {
+	previousRunner := codeRunner
+	codeRunner = runtime.NewController("", "")
+	t.Cleanup(func() { codeRunner = previousRunner })
+
+	notDir := filepath.Join(t.TempDir(), "file")
+	require.NoError(t, os.WriteFile(notDir, nil, 0o600))
+	t.Setenv("TMPDIR", notDir)
+
+	ctx, w := newTestContext(http.MethodPost, "/command", []byte(`{"command":"true","background":true}`))
+	NewCodeInterpretingController(ctx).RunCommand()
+
+	require.Equal(t, http.StatusInternalServerError, w.Code, w.Body.String())
+	var resp model.ErrorResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp), w.Body.String())
+	require.Equal(t, model.ErrorCodeRuntimeError, resp.Code)
+	require.Contains(t, resp.Message, "combined output descriptor")
 }
 
 func TestRunCommandFinalOutputFailure(t *testing.T) {

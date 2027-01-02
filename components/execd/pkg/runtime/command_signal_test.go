@@ -111,6 +111,43 @@ func TestRunCommand_CancelKillsChildren(t *testing.T) {
 	t.Fatalf("child pid %d still alive 2s after cancel — process leak", childPid)
 }
 
+// A client may use the command id as soon as the init event reports it.
+func TestRunBackgroundCommand_InitReportsRegisteredCommand(t *testing.T) {
+	cases := map[string]struct {
+		executable  string
+		wantRunning bool
+	}{
+		"started":      {executable: "sleep", wantRunning: true},
+		"start failed": {executable: filepath.Join(t.TempDir(), "missing")},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			c := NewController("", "")
+			var inits int
+			var status *CommandStatus
+			var statusErr error
+			req := &ExecuteCodeRequest{
+				Language: BackgroundCommand,
+				Argv:     []string{tc.executable, "5"},
+				Cwd:      t.TempDir(),
+			}
+			req.Hooks.OnExecuteInit = func(id string) {
+				inits++
+				status, statusErr = c.GetCommandStatus(id)
+				_ = c.Interrupt(id)
+			}
+			req.SetDefaultHooks()
+
+			err := c.Execute(req)
+
+			require.Equal(t, tc.wantRunning, err == nil)
+			require.Equal(t, 1, inits)
+			require.NoError(t, statusErr)
+			require.Equal(t, tc.wantRunning, status.Running)
+		})
+	}
+}
+
 // TestRunBackgroundCommand_ExitDoesNotKillProcessGroup verifies that a
 // background command exiting normally does not SIGKILL its process group,
 // matching the foreground path. A child started with `&` must keep running.
