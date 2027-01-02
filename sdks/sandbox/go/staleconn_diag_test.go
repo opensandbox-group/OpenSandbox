@@ -20,6 +20,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -159,7 +160,8 @@ func blackHoleAfterReuseServer(t *testing.T) (addr string, cleanup func()) {
 						_, _ = io.Copy(io.Discard, req.Body)
 						_ = req.Body.Close()
 						// First request on this connection: serve OK, keep alive.
-						_, _ = c.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\n{}"))
+						body := `{"endpoint":"localhost:8080"}`
+						_, _ = fmt.Fprintf(c, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: keep-alive\r\n\r\n%s", len(body), body)
 						continue
 					}
 					// Reused connection: black-hole. Read the request but never

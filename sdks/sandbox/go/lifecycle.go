@@ -16,6 +16,7 @@ package opensandbox
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -485,13 +486,7 @@ func (c *LifecycleClient) getEndpointFromServer(ctx context.Context, sandboxID s
 	if encoded := params.Encode(); encoded != "" {
 		path += "?" + encoded
 	}
-	var resp Endpoint
-	if err := c.doRequestCapture(ctx, "GET", path, nil, &resp, func(h http.Header) {
-		resp.Origin = SandboxOrigin(h.Get(SandboxOriginHeader))
-	}); err != nil {
-		return nil, err
-	}
-	return &resp, nil
+	return c.fetchEndpoint(ctx, path)
 }
 
 // GetSignedEndpoint retrieves a cryptographically signed endpoint URL for a
@@ -499,11 +494,18 @@ func (c *LifecycleClient) getEndpointFromServer(ctx context.Context, sandboxID s
 // that expires at the given Unix epoch timestamp (seconds).
 func (c *LifecycleClient) GetSignedEndpoint(ctx context.Context, sandboxID string, port int, expires int64) (*Endpoint, error) {
 	path := fmt.Sprintf("/sandboxes/%s/endpoints/%d?expires=%d", url.PathEscape(sandboxID), port, expires)
+	return c.fetchEndpoint(ctx, path)
+}
+
+func (c *LifecycleClient) fetchEndpoint(ctx context.Context, path string) (*Endpoint, error) {
 	var resp Endpoint
 	if err := c.doRequestCapture(ctx, "GET", path, nil, &resp, func(h http.Header) {
 		resp.Origin = SandboxOrigin(h.Get(SandboxOriginHeader))
 	}); err != nil {
 		return nil, err
+	}
+	if strings.TrimSpace(resp.Endpoint) == "" {
+		return nil, errors.New("opensandbox: missing or blank endpoint in response")
 	}
 	return &resp, nil
 }
