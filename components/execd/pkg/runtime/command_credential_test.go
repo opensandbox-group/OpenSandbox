@@ -107,6 +107,11 @@ func TestCredentialStartHint(t *testing.T) {
 	otherErr := &os.PathError{Op: "fork/exec", Path: "/usr/bin/bash", Err: syscall.ENOENT}
 	assert.Equal(t, otherErr, credentialStartHint(otherErr, cred))
 
+	// EACCES comes from a working directory or an executable that the user may
+	// not use. Pointing at the capabilities would mislead the caller.
+	accessErr := &os.PathError{Op: "fork/exec", Path: "/usr/bin/bash", Err: syscall.EACCES}
+	assert.Equal(t, accessErr, credentialStartHint(accessErr, cred))
+
 	assert.NoError(t, credentialStartHint(nil, cred))
 	assert.True(t, errors.Is(hinted, syscall.EPERM))
 }
