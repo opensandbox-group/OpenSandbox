@@ -74,17 +74,29 @@ class ResponseByteStream implements ReadBytesStream {
   private reader?: ReadableStreamDefaultReader<Uint8Array>;
   private started = false;
   private closed = false;
+  private closePromise?: Promise<void>;
 
   constructor(private readonly response: Response) {}
 
-  async close(): Promise<void> {
-    if (this.closed) return;
-    this.closed = true;
+  close(): Promise<void> {
+    this.closePromise ??= this.cancelAndRelease();
+    return this.closePromise;
+  }
 
-    if (this.reader) {
-      await this.reader.cancel().catch(() => undefined);
-      this.reader.releaseLock();
-      this.reader = undefined;
+  private async cancelAndRelease(): Promise<void> {
+    this.closed = true;
+    const reader = this.reader;
+    this.reader = undefined;
+    if (reader) {
+      try {
+        await reader.cancel().catch(() => undefined);
+      } finally {
+        try {
+          reader.releaseLock();
+        } catch {
+          // Ignore if pending read requests still prevent releasing the lock.
+        }
+      }
       return;
     }
     await this.response.body?.cancel().catch(() => undefined);
@@ -95,7 +107,10 @@ class ResponseByteStream implements ReadBytesStream {
       throw new Error("Download body can only be read once");
     }
     this.started = true;
-    if (this.closed) return;
+    if (this.closed) {
+      await this.close();
+      return;
+    }
 
     const body = this.response.body as ReadableStream<Uint8Array> | null;
     if (!body) {
