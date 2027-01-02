@@ -26,6 +26,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -93,13 +94,20 @@ func parseUploadForm(ctx *gin.Context) ([]*multipart.FileHeader, []*multipart.Fi
 	return metadataParts, fileParts, nil
 }
 
+type parsedUploadPermission struct {
+	permission model.Permission
+	ownership  fileOwnership
+	mode       os.FileMode
+	hasMode    bool
+}
+
 func (c *FilesystemController) processUploadPair(metadataHeader, fileHeader *multipart.FileHeader) *uploadError {
-	meta, uerr := parseUploadMetadata(metadataHeader)
+	meta, parsedPerm, uerr := parseUploadMetadataWithPermission(metadataHeader)
 	if uerr != nil {
 		return uerr
 	}
 
-	resolvedPath, uerr := resolveUploadTarget(meta.Path, meta.Permission)
+	resolvedPath, uerr := resolveUploadTarget(meta.Path, parsedPerm.ownership)
 	if uerr != nil {
 		return uerr
 	}
@@ -108,13 +116,39 @@ func (c *FilesystemController) processUploadPair(metadataHeader, fileHeader *mul
 		return uerr
 	}
 
-	return applyUploadPermission(resolvedPath, meta.Permission)
+	return applyUploadPermission(resolvedPath, *parsedPerm)
+}
+
+func parseOctalFileMode(mode int) (os.FileMode, error) {
+	if mode < 0 || mode > 7777 {
+		return 0, fmt.Errorf("invalid octal mode %d: must be between 0 and 7777", mode)
+	}
+	parsed, err := strconv.ParseUint(strconv.Itoa(mode), 8, 12)
+	if err != nil {
+		return 0, fmt.Errorf("invalid octal mode %d: %w", mode, err)
+	}
+	fm := os.FileMode(parsed & 0o777)
+	if parsed&0o4000 != 0 {
+		fm |= os.ModeSetuid
+	}
+	if parsed&0o2000 != 0 {
+		fm |= os.ModeSetgid
+	}
+	if parsed&0o1000 != 0 {
+		fm |= os.ModeSticky
+	}
+	return fm, nil
 }
 
 func parseUploadMetadata(header *multipart.FileHeader) (*model.FileMetadata, *uploadError) {
+	meta, _, uerr := parseUploadMetadataWithPermission(header)
+	return meta, uerr
+}
+
+func parseUploadMetadataWithPermission(header *multipart.FileHeader) (*model.FileMetadata, *parsedUploadPermission, *uploadError) {
 	metadataFile, err := header.Open()
 	if err != nil {
-		return nil, newUploadError(
+		return nil, nil, newUploadError(
 			http.StatusBadRequest,
 			model.ErrorCodeInvalidFileMetadata,
 			fmt.Sprintf("error opening metadata file. %v", err),
@@ -123,28 +157,104 @@ func parseUploadMetadata(header *multipart.FileHeader) (*model.FileMetadata, *up
 	metaBytes, err := io.ReadAll(metadataFile)
 	metadataFile.Close()
 	if err != nil {
-		return nil, newUploadError(
+		return nil, nil, newUploadError(
 			http.StatusBadRequest,
 			model.ErrorCodeInvalidFileMetadata,
 			fmt.Sprintf("error reading metadata content. %v", err),
 		)
 	}
 
-	var meta model.FileMetadata
-	if err := json.Unmarshal(metaBytes, &meta); err != nil {
-		return nil, newUploadError(
+	var raw struct {
+		model.FileMetadata
+		Mode *int `json:"mode"`
+	}
+	if err := json.Unmarshal(metaBytes, &raw); err != nil {
+		return nil, nil, newUploadError(
 			http.StatusBadRequest,
 			model.ErrorCodeInvalidFileMetadata,
 			fmt.Sprintf("invalid metadata format. %v", err),
 		)
 	}
-	if meta.Path == "" {
-		return nil, newUploadError(http.StatusBadRequest, model.ErrorCodeInvalidFileMetadata, "metadata path is empty")
+	meta := raw.FileMetadata
+	if raw.Mode != nil {
+		meta.Permission.Mode = *raw.Mode
 	}
-	return &meta, nil
+	if meta.Path == "" {
+		return nil, nil, newUploadError(http.StatusBadRequest, model.ErrorCodeInvalidFileMetadata, "metadata path is empty")
+	}
+
+	ownership, err := resolveFileOwnership(meta.Permission.Owner, meta.Permission.Group)
+	if err != nil {
+		return nil, nil, newUploadError(
+			http.StatusBadRequest,
+			model.ErrorCodeInvalidFileMetadata,
+			fmt.Sprintf("invalid file ownership metadata. %v", err),
+		)
+	}
+	parsedPerm := &parsedUploadPermission{
+		permission: meta.Permission,
+		ownership:  ownership,
+	}
+	if raw.Mode != nil {
+		fm, err := parseOctalFileMode(*raw.Mode)
+		if err != nil {
+			return nil, nil, newUploadError(
+				http.StatusBadRequest,
+				model.ErrorCodeInvalidFileMetadata,
+				fmt.Sprintf("invalid file mode metadata. %v", err),
+			)
+		}
+		parsedPerm.mode = fm
+		parsedPerm.hasMode = true
+	}
+	return &meta, parsedPerm, nil
 }
 
-func resolveUploadTarget(targetPath string, perm model.Permission) (string, *uploadError) {
+func mkdirAllWithResolvedOwnership(targetDir string, dirPerm os.FileMode, ownership fileOwnership) error {
+	firstNew := ""
+	cur := targetDir
+	for {
+		if _, err := os.Stat(cur); err == nil {
+			break
+		}
+		firstNew = cur
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+
+	if err := os.MkdirAll(targetDir, dirPerm); err != nil {
+		return err
+	}
+
+	if firstNew == "" {
+		return nil
+	}
+
+	rel, err := filepath.Rel(firstNew, targetDir)
+	if err != nil {
+		return err
+	}
+	parts := strings.Split(rel, string(filepath.Separator))
+	cur = firstNew
+	if err := ownership.apply(cur); err != nil {
+		return err
+	}
+	for _, p := range parts {
+		if p == "." {
+			continue
+		}
+		cur = filepath.Join(cur, p)
+		if err := ownership.apply(cur); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func resolveUploadTarget(targetPath string, ownership fileOwnership) (string, *uploadError) {
 	resolvedPath, err := pathutil.ExpandPath(targetPath)
 	if err != nil {
 		return "", newUploadError(
@@ -154,7 +264,7 @@ func resolveUploadTarget(targetPath string, perm model.Permission) (string, *upl
 		)
 	}
 	targetDir := filepath.Dir(resolvedPath)
-	if err := MkdirAllWithOwnership(targetDir, os.ModePerm, perm.Owner, perm.Group); err != nil {
+	if err := mkdirAllWithResolvedOwnership(targetDir, os.ModePerm, ownership); err != nil {
 		return "", newUploadError(
 			http.StatusInternalServerError,
 			model.ErrorCodeRuntimeError,
@@ -450,23 +560,34 @@ func resolveUploadTargetPath(path string) (string, *uploadError) {
 	)
 }
 
-// applyUploadPermission applies the metadata permission with one retry to
-// absorb metadata-propagation delay on weakly-coherent filesystems
-// (virtio-fs, 9pfs). ChmodFile always invokes chown under the hood, so a
-// freshly-created dirent that has not yet propagated will surface as ENOENT
-// here even though the file is fully written and synced.
-func applyUploadPermission(resolvedPath string, permission model.Permission) *uploadError {
-	chmodErr := ChmodFile(resolvedPath, permission)
-	if chmodErr != nil {
-		time.Sleep(20 * time.Millisecond)
-		chmodErr = ChmodFile(resolvedPath, permission)
+// applyUploadPermission applies the validated metadata permission with one
+// retry to absorb metadata-propagation delay on weakly-coherent filesystems
+// (virtio-fs, 9pfs). Ownership is applied before mode so Linux chown does not
+// clear requested setuid/setgid bits.
+func applyUploadPermission(resolvedPath string, perm parsedUploadPermission) *uploadError {
+	retry := func(op func() error) error {
+		err := op()
+		if err != nil {
+			time.Sleep(20 * time.Millisecond)
+			err = op()
+		}
+		return err
 	}
-	if chmodErr != nil {
+	if err := retry(func() error { return perm.ownership.apply(resolvedPath) }); err != nil {
 		return newUploadError(
 			http.StatusInternalServerError,
 			model.ErrorCodeRuntimeError,
-			fmt.Sprintf("error chmoding file %s. %v", resolvedPath, chmodErr),
+			fmt.Sprintf("error setting file ownership %s. %v", resolvedPath, err),
 		)
+	}
+	if perm.hasMode {
+		if err := retry(func() error { return os.Chmod(resolvedPath, perm.mode) }); err != nil {
+			return newUploadError(
+				http.StatusInternalServerError,
+				model.ErrorCodeRuntimeError,
+				fmt.Sprintf("error chmoding file %s. %v", resolvedPath, err),
+			)
+		}
 	}
 	return nil
 }

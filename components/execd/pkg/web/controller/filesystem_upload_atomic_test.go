@@ -16,11 +16,14 @@ package controller
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"mime/multipart"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -394,4 +397,185 @@ func TestWriteUploadStreamFallsBackWithoutDirectoryWrite(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "new", string(got))
 	requireNoUploadStaging(t, dir)
+}
+
+func uploadMultipartPair(t *testing.T, metadataJSON, fileName string, content []byte) (*FilesystemController, *httptest.ResponseRecorder) {
+	t.Helper()
+	body := &bytes.Buffer{}
+	writer := multipart.NewWriter(body)
+	metadata, err := writer.CreateFormFile("metadata", "metadata")
+	require.NoError(t, err)
+	_, err = metadata.Write([]byte(metadataJSON))
+	require.NoError(t, err)
+	filePart, err := writer.CreateFormFile("file", fileName)
+	require.NoError(t, err)
+	_, err = filePart.Write(content)
+	require.NoError(t, err)
+	require.NoError(t, writer.Close())
+
+	ctrl, rec := newFilesystemController(t, http.MethodPost, "/files/upload", body.Bytes())
+	ctrl.ctx.Request.Header.Set("Content-Type", writer.FormDataContentType())
+	ctrl.UploadFile()
+	return ctrl, rec
+}
+
+func TestUploadFileValidatesMetadataBeforeWriting(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows ignores POSIX owner/group metadata")
+	}
+
+	t.Run("unknown owner leaves new destination untouched", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "own.txt")
+		meta, err := json.Marshal(map[string]any{"path": filepath.ToSlash(target), "owner": "nobody_such_2444"})
+		require.NoError(t, err)
+
+		_, rec := uploadMultipartPair(t, string(meta), "own.txt", []byte("x"))
+		require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+		require.Contains(t, rec.Body.String(), model.ErrorCodeInvalidFileMetadata)
+		_, err = os.Stat(target)
+		require.ErrorIs(t, err, os.ErrNotExist)
+	})
+
+	t.Run("unknown group preserves existing destination content and mode", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "exist.txt")
+		require.NoError(t, os.WriteFile(target, []byte("OLD"), 0o640))
+		meta, err := json.Marshal(map[string]any{"path": filepath.ToSlash(target), "group": "nogroup_such_2444"})
+		require.NoError(t, err)
+
+		_, rec := uploadMultipartPair(t, string(meta), "exist.txt", []byte("NEW"))
+		require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+		require.Contains(t, rec.Body.String(), model.ErrorCodeInvalidFileMetadata)
+		got, err := os.ReadFile(target)
+		require.NoError(t, err)
+		require.Equal(t, "OLD", string(got))
+		info, err := os.Stat(target)
+		require.NoError(t, err)
+		require.Equal(t, os.FileMode(0o640), info.Mode().Perm())
+	})
+
+	t.Run("unknown owner leaves missing parent directories uncreated", func(t *testing.T) {
+		dir := t.TempDir()
+		parent := filepath.Join(dir, "sub")
+		target := filepath.Join(parent, "deeper", "own3.txt")
+		meta, err := json.Marshal(map[string]any{"path": filepath.ToSlash(target), "owner": "nobody_such_2444"})
+		require.NoError(t, err)
+
+		_, rec := uploadMultipartPair(t, string(meta), "own3.txt", []byte("x"))
+		require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+		require.Contains(t, rec.Body.String(), model.ErrorCodeInvalidFileMetadata)
+		_, err = os.Stat(parent)
+		require.ErrorIs(t, err, os.ErrNotExist)
+	})
+
+	for _, tc := range []struct {
+		name string
+		mode int
+	}{
+		{"non-octal digit 99", 99},
+		{"non-octal digit 789", 789},
+		{"negative mode", -755},
+		{"exceeds 7777 (10000)", 10000},
+		{"exceeds 7777 (100644)", 100644},
+	} {
+		t.Run("invalid mode "+tc.name+" leaves file and parents untouched", func(t *testing.T) {
+			dir := t.TempDir()
+			parent := filepath.Join(dir, "missing")
+			target := filepath.Join(parent, "badmode.txt")
+			meta, err := json.Marshal(map[string]any{"path": filepath.ToSlash(target), "mode": tc.mode})
+			require.NoError(t, err)
+
+			_, rec := uploadMultipartPair(t, string(meta), "badmode.txt", []byte("x"))
+			require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+			require.Contains(t, rec.Body.String(), model.ErrorCodeInvalidFileMetadata)
+			_, err = os.Stat(parent)
+			require.ErrorIs(t, err, os.ErrNotExist)
+		})
+	}
+}
+
+func TestUploadFileExplicitZeroAndSpecialModeBits(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows does not model Unix permission and special bits")
+	}
+
+	const specialMask = os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky
+
+	for _, tc := range []struct {
+		name string
+		mode int
+		want os.FileMode
+	}{
+		{"explicit zero", 0, 0o000},
+		{"644", 644, 0o644},
+		{"755", 755, 0o755},
+		{"sticky 1777", 1777, os.ModeSticky | 0o777},
+		{"setgid 2755", 2755, os.ModeSetgid | 0o755},
+		{"setuid 4755", 4755, os.ModeSetuid | 0o755},
+		{"all special 7777", 7777, os.ModeSetuid | os.ModeSetgid | os.ModeSticky | 0o777},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			target := filepath.Join(dir, "mode.txt")
+			t.Cleanup(func() { _ = os.Chmod(target, 0o600) })
+			meta, err := json.Marshal(map[string]any{"path": filepath.ToSlash(target), "mode": tc.mode})
+			require.NoError(t, err)
+
+			_, rec := uploadMultipartPair(t, string(meta), "mode.txt", []byte("payload"))
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			info, err := os.Stat(target)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, info.Mode()&specialMask, "got %04o, want %04o", info.Mode()&specialMask, tc.want)
+		})
+	}
+
+	t.Run("explicit special mode with current owner keeps special bits", func(t *testing.T) {
+		dir := t.TempDir()
+		seed := filepath.Join(dir, "seed.txt")
+		require.NoError(t, os.WriteFile(seed, []byte("seed"), 0o600))
+		fileInfo, err := GetFileInfo(seed)
+		require.NoError(t, err)
+
+		target := filepath.Join(dir, "suid-owned.txt")
+		t.Cleanup(func() { _ = os.Chmod(target, 0o600) })
+		meta, err := json.Marshal(map[string]any{
+			"path":  filepath.ToSlash(target),
+			"owner": fileInfo.Owner,
+			"group": fileInfo.Group,
+			"mode":  4755,
+		})
+		require.NoError(t, err)
+
+		_, rec := uploadMultipartPair(t, string(meta), "suid-owned.txt", []byte("payload"))
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		info, err := os.Stat(target)
+		require.NoError(t, err)
+		require.Equal(t, os.ModeSetuid|0o755, info.Mode()&specialMask)
+	})
+
+	for _, tc := range []struct {
+		name string
+		json string
+	}{
+		{"omitted mode", `{"path":"%s"}`},
+		{"null mode", `{"path":"%s","mode":null}`},
+	} {
+		t.Run(tc.name+" skips chmod and preserves existing mode", func(t *testing.T) {
+			dir := t.TempDir()
+			target := filepath.Join(dir, "keep.txt")
+			require.NoError(t, os.WriteFile(target, []byte("old"), 0o600))
+			require.NoError(t, os.Chmod(target, 0o640))
+			meta := fmt.Sprintf(tc.json, filepath.ToSlash(target))
+
+			_, rec := uploadMultipartPair(t, meta, "keep.txt", []byte("new"))
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			got, err := os.ReadFile(target)
+			require.NoError(t, err)
+			require.Equal(t, "new", string(got))
+			info, err := os.Stat(target)
+			require.NoError(t, err)
+			require.Equal(t, os.FileMode(0o640), info.Mode().Perm())
+		})
+	}
 }
