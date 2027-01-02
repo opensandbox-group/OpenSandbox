@@ -4,7 +4,7 @@ Documentation: [docs/architecture/data-plane/execd.md](../../docs/architecture/d
 
 ## Linux runtime requirement
 
-Execd checks for `waitid(WNOWAIT)` and `wait4` at startup in both init and non-init modes. In init mode, it also checks that `waitid(P_PID, WEXITED | WNOHANG)` is available to reap individual children. Go uses `wait4` to clean up failed child launches even when pidfds are available. If any check fails, execd exits with an error. Allow both system calls in any custom seccomp profile for execd before upgrading.
+Execd checks for `waitid(WNOWAIT)` and `wait4` at startup in both init and non-init modes. In init mode, it also checks that `waitid(P_PID, WEXITED | WNOHANG)` and `waitid(P_PID, WEXITED | WNOHANG | WNOWAIT)` are available to reap and observe individual children. Go uses `wait4` to clean up failed child launches even when pidfds are available. If any check fails, execd exits with an error. Allow both system calls in any custom seccomp profile for execd before upgrading.
 
 ## Known issue / TODO: execd-ebpf selection is not wired end to end
 
