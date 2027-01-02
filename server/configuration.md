@@ -66,7 +66,7 @@ Example files: [`example.config.toml`](opensandbox_server/examples/example.confi
 | `api_key` | string \| omitted | `null` | If set, requests must send header `OPEN-SANDBOX-API-KEY` (public routes like `/health`, `/docs` excluded). If unset, API key checks are skipped, and startup requires explicit risk acknowledgment: interactive TTY `YES` or `OPENSANDBOX_INSECURE_SERVER=YES`. |
 | `cors_allow_origins` | array of strings | `["*"]` | Allowed CORS origins for browser requests. |
 | `cors_allow_credentials` | boolean | `false` | Whether CORS responses emit `Access-Control-Allow-Credentials`. Cannot be `true` when `cors_allow_origins` includes `"*"`. |
-| `eip` | string \| omitted | `null` | Public IP/hostname used as the host part of returned sandbox endpoint URLs (mainly Docker runtime). |
+| `eip` | string \| omitted | `null` | Public IP/hostname used as the host part of returned sandbox endpoint URLs (mainly Docker runtime). For IPv6, use a bare or bracketed literal. When constructing a server-proxy URL with a port or path prefix, bracket the IPv6 address. |
 | `max_sandbox_timeout_seconds` | integer \| omitted | `null` | Cap on the `timeout` field of **create** requests (≥ 60). Does not apply to renew-expiration or total lifetime. Omit to disable. |
 | `timeout_keep_alive` | integer | `30` | Idle keep-alive timeout (s) passed to uvicorn. |
 | `timeout_graceful_shutdown` | integer | `5` | Seconds uvicorn waits for in-flight requests before forcing shutdown. |
