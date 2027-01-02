@@ -14,6 +14,7 @@
 
 import asyncio
 import gzip
+import threading
 import warnings
 from types import SimpleNamespace
 from typing import Any, cast
@@ -26,6 +27,7 @@ from starlette.requests import ClientDisconnect
 from starlette.types import Message
 from websockets.exceptions import ConnectionClosedError, ConnectionClosedOK
 from websockets.frames import Close, CloseCode
+from websockets.sync.server import serve
 from websockets.typing import Origin
 
 import opensandbox_server.api.proxy as proxy_api
@@ -1560,6 +1562,34 @@ def test_proxy_websocket_forwards_encoded_path_unchanged(
         assert websocket.receive_text() == "backend-ready"
 
     assert connector.calls[0]["uri"] == f"ws://10.57.1.91:40109/{suffix}"
+
+
+def test_proxy_websocket_ignores_environment_proxies(
+    client: TestClient,
+    auth_headers: dict,
+    monkeypatch,
+) -> None:
+    # Nothing listens on port 9, so a handshake sent through the proxy fails.
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+
+    with serve(lambda backend: backend.send("backend-ready"), "127.0.0.1", 0) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        backend_port = server.socket.getsockname()[1]
+
+        class StubService:
+            @staticmethod
+            def get_endpoint(sandbox_id: str, port: int, resolve_internal: bool = False, use_proxy_host: bool = False) -> Endpoint:
+                return Endpoint(endpoint=f"127.0.0.1:{backend_port}")
+
+        monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+
+        with client.websocket_connect(
+            "/v1/sandboxes/sbx-123/proxy/44772/ws", headers=auth_headers
+        ) as websocket:
+            assert websocket.receive_text() == "backend-ready"
 
 
 @pytest.mark.asyncio
