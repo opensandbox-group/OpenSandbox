@@ -452,6 +452,54 @@ func (s *OOMBlastRadiusSnapshot) ContainerDelta(base *OOMBlastRadiusSnapshot) (r
 	return restarts, newOOMKilled, runtimePodReplaced
 }
 
+// VolumeClaimMeta represents parsed fields from a volume claim's meta.json.
+type VolumeClaimMeta struct {
+	Missing       bool   `json:"missing,omitempty"`
+	NeedsRecovery bool   `json:"needs_recovery"`
+	RawJSON       string `json:"raw_json,omitempty"`
+}
+
+// VolumeE2fsckResult holds exit code and tail output from offline `e2fsck -fn`.
+type VolumeE2fsckResult struct {
+	ExitCode int    `json:"exit_code"`
+	Output   string `json:"output,omitempty"`
+}
+
+// VolumeStoreHealth summarizes claim directories, `.deleting-*` dirs, and `.seeds` images.
+type VolumeStoreHealth struct {
+	ClaimCount       int      `json:"claim_count"`
+	DeletingDirCount int      `json:"deleting_dir_count"`
+	Seeds            []string `json:"seeds,omitempty"`
+}
+
+// DeletedFastletInfo holds pre-delete identity and pool baseline for a force-deleted Fastlet Pod.
+type DeletedFastletInfo struct {
+	PodName         string
+	PoolName        string
+	NodeName        string
+	UID             string
+	ExistingPodUIDs map[string]struct{}
+}
+
+// VolumeOps provides driver-agnostic cluster and volume-store inspection/fault primitives
+// for opt-in virtio-blk volume suites.
+type VolumeOps interface {
+	VolumeReadyNodes(ctx context.Context) ([]string, error)
+	SandboxUID(ctx context.Context, sandboxID string) (string, error)
+	SandboxFastletPod(ctx context.Context, sandboxID string) (string, error)
+	RunE2fsck(ctx context.Context, storeRoot, claim string) (*VolumeE2fsckResult, error)
+	ReadClaimMeta(ctx context.Context, storeRoot, claim string) (*VolumeClaimMeta, error)
+	ListClaimLeases(ctx context.Context, storeRoot, claim string) ([]string, error)
+	ClaimExists(ctx context.Context, storeRoot, name string) (bool, error)
+	RemoveClaimDir(ctx context.Context, storeRoot, name string) error
+	StoreHealth(ctx context.Context, storeRoot string) (*VolumeStoreHealth, error)
+	InjectOrphanArtifacts(ctx context.Context, storeRoot, staleClaim, freshClaim, staleDeleting, freshDeleting, fakeNode string, staleAge, freshAge time.Duration) error
+	ForceDeleteFastletPod(ctx context.Context, podName string) (*DeletedFastletInfo, error)
+	WaitFastletReplacementReady(ctx context.Context, killed *DeletedFastletInfo, timeout time.Duration) error
+	RestartController(ctx context.Context, deploymentName string, timeout time.Duration) error
+	ScrapeNodeMetrics(ctx context.Context, port int) map[string]string
+}
+
 // BenchHooks carries optional cluster-level hooks injected by the worker/integrator.
 // All fields are optional; suites degrade gracefully or report when a hook is absent.
 type BenchHooks struct {
@@ -465,6 +513,7 @@ type BenchHooks struct {
 	StepTelemetrySampler    StepTelemetrySampler
 	EgressScaleTelemetry    EgressScaleTelemetry
 	SoftReclaimOps          SoftReclaimOps
+	VolumeOps               VolumeOps
 	OOMBlastRadiusInspector func(ctx context.Context, fastletNS, fastletPodName, nodeName string) (*OOMBlastRadiusSnapshot, error)
 	NodeLiveSampler         func(nodeName string) (NodeLiveSample, bool)
 	ActiveSandboxReporter   func(count int)
@@ -543,6 +592,9 @@ func resolveHooks(ctx context.Context, cfg suiteConfig) BenchHooks {
 	}
 	if cfg.hooks.SoftReclaimOps != nil {
 		merged.SoftReclaimOps = cfg.hooks.SoftReclaimOps
+	}
+	if cfg.hooks.VolumeOps != nil {
+		merged.VolumeOps = cfg.hooks.VolumeOps
 	}
 	if cfg.hooks.OOMBlastRadiusInspector != nil {
 		merged.OOMBlastRadiusInspector = cfg.hooks.OOMBlastRadiusInspector
@@ -652,6 +704,7 @@ type CreateOptions struct {
 	Extensions            map[string]string
 	NetworkPolicy         *opensandbox.NetworkPolicy
 	CredentialProxy       *opensandbox.CredentialProxyConfig
+	Volumes               []opensandbox.Volume
 	ReadinessPollInterval time.Duration
 	ReadyTimeout          time.Duration
 	FirstExecCommand      string
@@ -860,6 +913,7 @@ func (c *BenchClient) CreateSandbox(ctx context.Context, opts CreateOptions) (*C
 		Extensions:      opts.Extensions,
 		NetworkPolicy:   opts.NetworkPolicy,
 		CredentialProxy: opts.CredentialProxy,
+		Volumes:         opts.Volumes,
 	}
 	if opts.SnapshotID != "" {
 		req.SnapshotID = opts.SnapshotID
@@ -1315,6 +1369,68 @@ func (c *BenchClient) Delete(ctx context.Context, sandboxID string) error {
 		return nil
 	}
 	return c.lifecycle.DeleteSandbox(ctx, sandboxID)
+}
+
+// DeleteAndWaitGone deletes a sandbox and polls GetSandbox until 404 or Terminated,
+// returning elapsed milliseconds.
+func (c *BenchClient) DeleteAndWaitGone(ctx context.Context, sandboxID string, timeout time.Duration) (float64, error) {
+	if sandboxID == "" {
+		return 0, nil
+	}
+	if timeout <= 0 {
+		timeout = 90 * time.Second
+	}
+	tStart := time.Now()
+	if err := c.lifecycle.DeleteSandbox(ctx, sandboxID); err != nil {
+		var apiErr *opensandbox.APIError
+		if !(errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound) {
+			return msSince(tStart), err
+		}
+		return msSince(tStart), nil
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	for {
+		info, err := c.lifecycle.GetSandbox(waitCtx, sandboxID)
+		if err != nil {
+			var apiErr *opensandbox.APIError
+			if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound {
+				return msSince(tStart), nil
+			}
+		} else if info.Status.State == opensandbox.StateTerminated {
+			return msSince(tStart), nil
+		}
+		if err := sleepWithContext(waitCtx, 50*time.Millisecond); err != nil {
+			return msSince(tStart), fmt.Errorf("wait sandbox %s gone: %w", sandboxID, err)
+		}
+	}
+}
+
+// WaitRunning polls GetSandbox until status.state == Running (needed before taking
+// snapshots immediately after fast create while server state converges from Pending).
+func (c *BenchClient) WaitRunning(ctx context.Context, sandboxID string, pollInterval, timeout time.Duration) error {
+	if pollInterval <= 0 {
+		pollInterval = 50 * time.Millisecond
+	}
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	for {
+		info, err := c.lifecycle.GetSandbox(waitCtx, sandboxID)
+		if err == nil {
+			switch info.Status.State {
+			case opensandbox.StateRunning:
+				return nil
+			case opensandbox.StateFailed, opensandbox.StateTerminated:
+				return fmt.Errorf("sandbox %s entered terminal state %s", sandboxID, info.Status.State)
+			}
+		}
+		if err := sleepWithContext(waitCtx, pollInterval); err != nil {
+			return fmt.Errorf("wait sandbox %s running: %w", sandboxID, err)
+		}
+	}
 }
 
 // BestEffortDelete terminates a sandbox with an independent bounded timeout so

@@ -22,6 +22,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"path"
 	"slices"
 	"strings"
 
@@ -194,7 +195,75 @@ type SuitesSpec struct {
 	MixedWorkload       *MixedWorkloadSuiteSpec       `yaml:"mixedWorkload,omitempty" json:"mixedWorkload,omitempty"`
 	MixedOOMIsolation   *MixedWorkloadSuiteSpec       `yaml:"mixedOomIsolation,omitempty" json:"mixedOomIsolation,omitempty"`
 	RuntimeInitOverhead *RuntimeInitOverheadSuiteSpec `yaml:"runtimeInitOverhead,omitempty" json:"runtimeInitOverhead,omitempty"`
+	VolumeBenchmark     *VolumeBenchmarkSuiteSpec     `yaml:"volumeBenchmark,omitempty" json:"volumeBenchmark,omitempty"`
+	VolumeFault         *VolumeFaultSuiteSpec         `yaml:"volumeFault,omitempty" json:"volumeFault,omitempty"`
 	Custom              map[string]map[string]any     `yaml:"custom,omitempty" json:"custom,omitempty"`
+}
+
+// AllowedVolumeBenchmarkScenarios lists scenario names accepted by volume-benchmark.
+var AllowedVolumeBenchmarkScenarios = []string{
+	"lifecycle",
+	"dataplane-io",
+	"burst-rwo",
+	"rox-fanout",
+	"density-ramp",
+	"mixed-soak",
+}
+
+// AllowedVolumeFaultScenarios lists scenario names accepted by volume-fault.
+var AllowedVolumeFaultScenarios = []string{
+	"busy-rwo-isolation",
+	"fastlet-kill-recovery",
+	"janitor-orphan-sweep",
+}
+
+// VolumeBenchmarkSuiteSpec configures the opt-in volume-benchmark suite covering
+// shared-filesystem virtio-blk lifecycle latency, guest data-plane I/O, RWO burst,
+// single-volume ROX fanout, high-density ramp, and multi-stream mixed soak.
+type VolumeBenchmarkSuiteSpec struct {
+	Scenarios               []string `yaml:"scenarios,omitempty" json:"scenarios,omitempty"`
+	StorageClass            string   `yaml:"storageClass,omitempty" json:"storageClass,omitempty"`
+	SyncStorageClass        string   `yaml:"syncStorageClass,omitempty" json:"syncStorageClass,omitempty"`
+	SkipSyncStorageClass    bool     `yaml:"skipSyncStorageClass,omitempty" json:"skipSyncStorageClass,omitempty"`
+	MountPath               string   `yaml:"mountPath,omitempty" json:"mountPath,omitempty"`
+	VolumeStoreRoot         string   `yaml:"volumeStoreRoot,omitempty" json:"volumeStoreRoot,omitempty"`
+	LifecycleSamples        int      `yaml:"lifecycleSamples,omitempty" json:"lifecycleSamples,omitempty"`
+	CrossNodeSamples        int      `yaml:"crossNodeSamples,omitempty" json:"crossNodeSamples,omitempty"`
+	CrossNodePayloadMiB     int      `yaml:"crossNodePayloadMiB,omitempty" json:"crossNodePayloadMiB,omitempty"`
+	BurstConcurrencies      []int    `yaml:"burstConcurrencies,omitempty" json:"burstConcurrencies,omitempty"`
+	ROXConcurrencies        []int    `yaml:"roxConcurrencies,omitempty" json:"roxConcurrencies,omitempty"`
+	ROXVolumeSize           string   `yaml:"roxVolumeSize,omitempty" json:"roxVolumeSize,omitempty"`
+	ROXSeedMiB              int      `yaml:"roxSeedMiB,omitempty" json:"roxSeedMiB,omitempty"`
+	ROXReadMiB              int      `yaml:"roxReadMiB,omitempty" json:"roxReadMiB,omitempty"`
+	DensitySteps            []int    `yaml:"densitySteps,omitempty" json:"densitySteps,omitempty"`
+	DensityHoldSeconds      int      `yaml:"densityHoldSeconds,omitempty" json:"densityHoldSeconds,omitempty"`
+	DensityBatchConcurrency int      `yaml:"densityBatchConcurrency,omitempty" json:"densityBatchConcurrency,omitempty"`
+	SoakDurationSeconds     int      `yaml:"soakDurationSeconds,omitempty" json:"soakDurationSeconds,omitempty"`
+	SoakStream1Workers      int      `yaml:"soakStream1Workers,omitempty" json:"soakStream1Workers,omitempty"`
+	SoakStream2Workspaces   int      `yaml:"soakStream2Workspaces,omitempty" json:"soakStream2Workspaces,omitempty"`
+	SoakStream3Readers      int      `yaml:"soakStream3Readers,omitempty" json:"soakStream3Readers,omitempty"`
+	SoakStream4ClaimsPerSC  int      `yaml:"soakStream4ClaimsPerClass,omitempty" json:"soakStream4ClaimsPerClass,omitempty"`
+	ReadinessPollMs         int      `yaml:"readinessPollMs,omitempty" json:"readinessPollMs,omitempty"`
+	SandboxTimeoutSeconds   int      `yaml:"sandboxTimeoutSeconds,omitempty" json:"sandboxTimeoutSeconds,omitempty"`
+	MetricsPort             int      `yaml:"metricsPort,omitempty" json:"metricsPort,omitempty"`
+	TraceSamplerArg         *float64 `yaml:"traceSamplerArg,omitempty" json:"traceSamplerArg,omitempty"`
+}
+
+// VolumeFaultSuiteSpec configures the opt-in volume-fault suite covering Kubernetes-level
+// virtio-blk volume fault recovery and self-healing (busy-detached RWO isolation,
+// Fastlet force-kill + controller restart recovery, and NodeJanitor periodic orphan sweep).
+type VolumeFaultSuiteSpec struct {
+	Scenarios                  []string `yaml:"scenarios,omitempty" json:"scenarios,omitempty"`
+	StorageClass               string   `yaml:"storageClass,omitempty" json:"storageClass,omitempty"`
+	MountPath                  string   `yaml:"mountPath,omitempty" json:"mountPath,omitempty"`
+	VolumeStoreRoot            string   `yaml:"volumeStoreRoot,omitempty" json:"volumeStoreRoot,omitempty"`
+	ControllerDeploymentName   string   `yaml:"controllerDeploymentName,omitempty" json:"controllerDeploymentName,omitempty"`
+	JanitorSweepTimeoutSeconds int      `yaml:"janitorSweepTimeoutSeconds,omitempty" json:"janitorSweepTimeoutSeconds,omitempty"`
+	StaleAgeMinutes            int      `yaml:"staleAgeMinutes,omitempty" json:"staleAgeMinutes,omitempty"`
+	FreshAgeMinutes            int      `yaml:"freshAgeMinutes,omitempty" json:"freshAgeMinutes,omitempty"`
+	ReadinessPollMs            int      `yaml:"readinessPollMs,omitempty" json:"readinessPollMs,omitempty"`
+	SandboxTimeoutSeconds      int      `yaml:"sandboxTimeoutSeconds,omitempty" json:"sandboxTimeoutSeconds,omitempty"`
+	TraceSamplerArg            *float64 `yaml:"traceSamplerArg,omitempty" json:"traceSamplerArg,omitempty"`
 }
 
 // AllowedRuntimeInitChildSuites lists the child suite names supported by runtime-init-overhead.
@@ -1281,7 +1350,157 @@ func (p *BenchmarkProfile) Validate() error {
 		}
 	}
 
+	if vb := p.Suites.VolumeBenchmark; vb != nil {
+		validateSampler("volumeBenchmark", vb.TraceSamplerArg)
+		seen := make(map[string]struct{}, len(vb.Scenarios))
+		for i, sc := range vb.Scenarios {
+			if !slices.Contains(AllowedVolumeBenchmarkScenarios, sc) {
+				errs = append(errs, fmt.Errorf("suites.volumeBenchmark.scenarios[%d] %q is unsupported (allowed: %s)", i, sc, strings.Join(AllowedVolumeBenchmarkScenarios, ", ")))
+				continue
+			}
+			if _, dup := seen[sc]; dup {
+				errs = append(errs, fmt.Errorf("suites.volumeBenchmark.scenarios[%d] %q is duplicated", i, sc))
+				continue
+			}
+			seen[sc] = struct{}{}
+		}
+		if vb.LifecycleSamples < 0 {
+			errs = append(errs, fmt.Errorf("suites.volumeBenchmark.lifecycleSamples must be >= 0, got %d", vb.LifecycleSamples))
+		}
+		if vb.CrossNodeSamples < 0 {
+			errs = append(errs, fmt.Errorf("suites.volumeBenchmark.crossNodeSamples must be >= 0, got %d", vb.CrossNodeSamples))
+		}
+		if vb.CrossNodePayloadMiB < 0 {
+			errs = append(errs, fmt.Errorf("suites.volumeBenchmark.crossNodePayloadMiB must be >= 0, got %d", vb.CrossNodePayloadMiB))
+		}
+		for i, c := range vb.BurstConcurrencies {
+			if c <= 0 {
+				errs = append(errs, fmt.Errorf("suites.volumeBenchmark.burstConcurrencies[%d] must be > 0, got %d", i, c))
+			}
+		}
+		for i, c := range vb.ROXConcurrencies {
+			if c <= 0 {
+				errs = append(errs, fmt.Errorf("suites.volumeBenchmark.roxConcurrencies[%d] must be > 0, got %d", i, c))
+			}
+		}
+		if vb.ROXSeedMiB < 0 {
+			errs = append(errs, fmt.Errorf("suites.volumeBenchmark.roxSeedMiB must be >= 0, got %d", vb.ROXSeedMiB))
+		}
+		if vb.ROXReadMiB < 0 {
+			errs = append(errs, fmt.Errorf("suites.volumeBenchmark.roxReadMiB must be >= 0, got %d", vb.ROXReadMiB))
+		}
+		for i, st := range vb.DensitySteps {
+			if st <= 0 {
+				errs = append(errs, fmt.Errorf("suites.volumeBenchmark.densitySteps[%d] must be > 0, got %d", i, st))
+			}
+		}
+		if vb.DensityHoldSeconds < 0 {
+			errs = append(errs, fmt.Errorf("suites.volumeBenchmark.densityHoldSeconds must be >= 0, got %d", vb.DensityHoldSeconds))
+		}
+		if vb.DensityBatchConcurrency < 0 {
+			errs = append(errs, fmt.Errorf("suites.volumeBenchmark.densityBatchConcurrency must be >= 0, got %d", vb.DensityBatchConcurrency))
+		}
+		if vb.SoakDurationSeconds < 0 {
+			errs = append(errs, fmt.Errorf("suites.volumeBenchmark.soakDurationSeconds must be >= 0, got %d", vb.SoakDurationSeconds))
+		}
+		if vb.SoakStream1Workers < 0 || vb.SoakStream2Workspaces < 0 || vb.SoakStream3Readers < 0 || vb.SoakStream4ClaimsPerSC < 0 {
+			errs = append(errs, fmt.Errorf("suites.volumeBenchmark soak worker/claim counts must be >= 0"))
+		}
+		if vb.ReadinessPollMs < 0 {
+			errs = append(errs, fmt.Errorf("suites.volumeBenchmark.readinessPollMs must be >= 0, got %d", vb.ReadinessPollMs))
+		}
+		if vb.SandboxTimeoutSeconds < 0 {
+			errs = append(errs, fmt.Errorf("suites.volumeBenchmark.sandboxTimeoutSeconds must be >= 0, got %d", vb.SandboxTimeoutSeconds))
+		}
+		if vb.MetricsPort < 0 || vb.MetricsPort > 65535 {
+			errs = append(errs, fmt.Errorf("suites.volumeBenchmark.metricsPort must be in 0..65535, got %d", vb.MetricsPort))
+		}
+		if err := validateVolumeAbsPath("suites.volumeBenchmark.mountPath", vb.MountPath); err != nil {
+			errs = append(errs, err)
+		}
+		if err := validateVolumeAbsPath("suites.volumeBenchmark.volumeStoreRoot", vb.VolumeStoreRoot); err != nil {
+			errs = append(errs, err)
+		}
+		if strings.TrimSpace(vb.ROXVolumeSize) != "" {
+			q, err := resource.ParseQuantity(strings.TrimSpace(vb.ROXVolumeSize))
+			if err != nil {
+				errs = append(errs, fmt.Errorf("suites.volumeBenchmark.roxVolumeSize %q is invalid: %w", vb.ROXVolumeSize, err))
+			} else if q.Sign() <= 0 {
+				errs = append(errs, fmt.Errorf("suites.volumeBenchmark.roxVolumeSize must be > 0, got %q", vb.ROXVolumeSize))
+			}
+		}
+	}
+
+	if vf := p.Suites.VolumeFault; vf != nil {
+		validateSampler("volumeFault", vf.TraceSamplerArg)
+		seen := make(map[string]struct{}, len(vf.Scenarios))
+		for i, sc := range vf.Scenarios {
+			if !slices.Contains(AllowedVolumeFaultScenarios, sc) {
+				errs = append(errs, fmt.Errorf("suites.volumeFault.scenarios[%d] %q is unsupported (allowed: %s)", i, sc, strings.Join(AllowedVolumeFaultScenarios, ", ")))
+				continue
+			}
+			if _, dup := seen[sc]; dup {
+				errs = append(errs, fmt.Errorf("suites.volumeFault.scenarios[%d] %q is duplicated", i, sc))
+				continue
+			}
+			seen[sc] = struct{}{}
+		}
+		if vf.JanitorSweepTimeoutSeconds < 0 {
+			errs = append(errs, fmt.Errorf("suites.volumeFault.janitorSweepTimeoutSeconds must be >= 0, got %d", vf.JanitorSweepTimeoutSeconds))
+		}
+		if vf.StaleAgeMinutes < 0 {
+			errs = append(errs, fmt.Errorf("suites.volumeFault.staleAgeMinutes must be >= 0, got %d", vf.StaleAgeMinutes))
+		}
+		if vf.FreshAgeMinutes < 0 {
+			errs = append(errs, fmt.Errorf("suites.volumeFault.freshAgeMinutes must be >= 0, got %d", vf.FreshAgeMinutes))
+		}
+		if vf.StaleAgeMinutes >= 0 && vf.FreshAgeMinutes >= 0 {
+			effStale := vf.StaleAgeMinutes
+			if effStale == 0 {
+				effStale = 25
+			}
+			effFresh := vf.FreshAgeMinutes
+			if effFresh == 0 {
+				effFresh = 2
+			}
+			if effFresh >= effStale {
+				errs = append(errs, fmt.Errorf("suites.volumeFault.freshAgeMinutes (%d) must be < staleAgeMinutes (%d)", effFresh, effStale))
+			}
+		}
+		if vf.ReadinessPollMs < 0 {
+			errs = append(errs, fmt.Errorf("suites.volumeFault.readinessPollMs must be >= 0, got %d", vf.ReadinessPollMs))
+		}
+		if vf.SandboxTimeoutSeconds < 0 {
+			errs = append(errs, fmt.Errorf("suites.volumeFault.sandboxTimeoutSeconds must be >= 0, got %d", vf.SandboxTimeoutSeconds))
+		}
+		if err := validateVolumeAbsPath("suites.volumeFault.mountPath", vf.MountPath); err != nil {
+			errs = append(errs, err)
+		}
+		if err := validateVolumeAbsPath("suites.volumeFault.volumeStoreRoot", vf.VolumeStoreRoot); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
 	return errors.Join(errs...)
+}
+
+func validateVolumeAbsPath(field, raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	if !strings.HasPrefix(trimmed, "/") {
+		return fmt.Errorf("%s must be an absolute path starting with '/', got %q", field, raw)
+	}
+	for _, seg := range strings.Split(trimmed, "/") {
+		if seg == ".." {
+			return fmt.Errorf("%s must not contain '..' path traversal, got %q", field, raw)
+		}
+	}
+	if path.Clean(trimmed) == "/" {
+		return fmt.Errorf("%s must not be root '/'", field)
+	}
+	return nil
 }
 
 // EffectiveSamplerArg returns the trace head-sampling ratio for a given suite.
@@ -1350,6 +1569,14 @@ func (p *BenchmarkProfile) EffectiveSamplerArg(suiteName string) float64 {
 	case "runtime-init-overhead":
 		if p.Suites.RuntimeInitOverhead != nil && p.Suites.RuntimeInitOverhead.TraceSamplerArg != nil {
 			return *p.Suites.RuntimeInitOverhead.TraceSamplerArg
+		}
+	case "volume-benchmark":
+		if p.Suites.VolumeBenchmark != nil && p.Suites.VolumeBenchmark.TraceSamplerArg != nil {
+			return *p.Suites.VolumeBenchmark.TraceSamplerArg
+		}
+	case "volume-fault":
+		if p.Suites.VolumeFault != nil && p.Suites.VolumeFault.TraceSamplerArg != nil {
+			return *p.Suites.VolumeFault.TraceSamplerArg
 		}
 	}
 	return p.Environment.Tracing.DefaultSamplerArg
