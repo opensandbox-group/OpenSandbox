@@ -326,9 +326,13 @@ func (c *IsolatedSessionController) Run() {
 		c.writeSingleEvent("IsolatedStdout", event.ToJSON(), false, event.Summary())
 	}
 
-	startTime := time.Now()
+	execution := telemetry.StartExecution(ctx, "run_isolated")
 	err := isolatedRunner.RunInIsolatedSession(ctx, sessionID, req.Code, req.Envs, onStdout)
-	durationMs := float64(time.Since(startTime)) / float64(time.Millisecond)
+	if err != nil {
+		execution.End("failure")
+	} else {
+		execution.End("success")
+	}
 
 	// Stop pinging before the final event and handler return.
 	pingCancel()
@@ -339,11 +343,9 @@ func (c *IsolatedSessionController) Run() {
 			// The session vanished after the probe (e.g. concurrent delete).
 			// SSE headers are already committed, so the failure must go out
 			// as a terminal stream event, not a JSON body.
-			telemetry.RecordExecutionDuration(ctx, "run_isolated", "failure", durationMs)
 			c.writeIsolatedRunError("SessionNotFound", "session not found")
 			return
 		}
-		telemetry.RecordExecutionDuration(ctx, "run_isolated", "failure", durationMs)
 		var exitErr *runtime.ExitCodeError
 		if errors.As(err, &exitErr) {
 			c.writeIsolatedRunError("ExitError", strconv.Itoa(exitErr.Code))
@@ -352,7 +354,6 @@ func (c *IsolatedSessionController) Run() {
 		c.writeIsolatedRunError("RuntimeError", err.Error())
 		return
 	}
-	telemetry.RecordExecutionDuration(ctx, "run_isolated", "success", durationMs)
 	event := model.ServerStreamEvent{
 		Type:      model.StreamEventTypeComplete,
 		Timestamp: time.Now().UnixMilli(),

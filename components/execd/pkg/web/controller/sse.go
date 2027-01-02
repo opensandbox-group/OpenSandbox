@@ -194,27 +194,23 @@ func (c *CodeInterpretingController) setServerEventsHandler(ctx context.Context)
 }
 
 // executionTracker follows one streamed execution: it records the execution
-// duration metric once and closes done when the terminal SSE event (complete
-// or error) has been written. Handlers wait on done only as a safety check
-// and return as soon as it closes, to avoid fixed tail latency.
+// duration metric and span once and closes done when the terminal SSE event
+// (complete or error) has been written. Handlers wait on done only as a safety
+// check and return as soon as it closes, to avoid fixed tail latency.
 type executionTracker struct {
-	ctx        context.Context
-	operation  string
-	start      time.Time
+	execution  *telemetry.Execution
 	recordOnce sync.Once
 	doneOnce   sync.Once
 	done       chan struct{}
 }
 
 func newExecutionTracker(ctx context.Context, operation string) *executionTracker {
-	return &executionTracker{ctx: ctx, operation: operation, start: time.Now(), done: make(chan struct{})}
+	return &executionTracker{execution: telemetry.StartExecution(ctx, operation), done: make(chan struct{})}
 }
 
-// record reports the execution duration with result; only the first call counts.
+// record reports the execution with result; only the first call counts.
 func (t *executionTracker) record(result string) {
-	t.recordOnce.Do(func() {
-		telemetry.RecordExecutionDuration(t.ctx, t.operation, result, float64(time.Since(t.start))/float64(time.Millisecond))
-	})
+	t.recordOnce.Do(func() { t.execution.End(result) })
 }
 
 // wrap makes the terminal hooks record the result and close done after they

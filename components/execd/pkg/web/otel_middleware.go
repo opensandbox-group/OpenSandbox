@@ -19,9 +19,31 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/alibaba/opensandbox/execd/pkg/telemetry"
 )
+
+// otelTracingMiddleware runs each request in a server span that continues the
+// caller's W3C trace. Until telemetry.Init enables tracing, no trace context
+// is read and the spans are no-ops.
+func otelTracingMiddleware() gin.HandlerFunc {
+	return func(ctx *gin.Context) {
+		parent := otel.GetTextMapPropagator().Extract(ctx.Request.Context(), propagation.HeaderCarrier(ctx.Request.Header))
+		// Readiness polls would otherwise each start a trace of their own.
+		if ctx.FullPath() == "/ping" && !trace.SpanContextFromContext(parent).IsValid() {
+			ctx.Next()
+			return
+		}
+
+		spanCtx, span := telemetry.StartServerSpan(parent, ctx.Request.Method, ctx.FullPath())
+		ctx.Request = ctx.Request.WithContext(spanCtx)
+		defer func() { telemetry.EndServerSpan(span, ctx.Writer.Status()) }()
+		ctx.Next()
+	}
+}
 
 func otelHTTPMetricsMiddleware() gin.HandlerFunc {
 	return httpMetricsMiddleware(telemetry.RecordHTTPRequest)

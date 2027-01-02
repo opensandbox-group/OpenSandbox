@@ -58,6 +58,22 @@ func clearTraceEnv(t *testing.T) {
 	}
 }
 
+func TestOTLPTracesEndpointEnvSet(t *testing.T) {
+	clearTraceEnv(t)
+	t.Setenv(envOTLPEndpoint, "http://127.0.0.1:4318")
+	if OTLPTracesEndpointEnvSet() {
+		t.Fatal("the shared endpoint must not count as a traces endpoint")
+	}
+	t.Setenv(envOTLPTracesEndpoint, " ")
+	if OTLPTracesEndpointEnvSet() {
+		t.Fatal("a blank traces endpoint must not count")
+	}
+	t.Setenv(envOTLPTracesEndpoint, "http://127.0.0.1:4318/v1/traces")
+	if !OTLPTracesEndpointEnvSet() {
+		t.Fatal("want the traces endpoint to be reported")
+	}
+}
+
 func TestInitTracingDisabledCases(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

@@ -61,6 +61,10 @@ func Init(ctx context.Context) (func(context.Context) error, error) {
 		RegisterMetrics: func() error {
 			return registerExecdMetrics(resources.Latest)
 		},
+		// Metrics reach a collector through OTEL_EXPORTER_OTLP_ENDPOINT or the
+		// node fallback in most sandboxes. Traces need their own endpoint so
+		// that those sandboxes do not start exporting them unasked.
+		EnableTracing: inttelemetry.OTLPTracesEndpointEnvSet(),
 	}
 	return initMetrics(ctx, func(ctx context.Context) (func(context.Context) error, error) {
 		return inttelemetry.Init(ctx, cfg)
