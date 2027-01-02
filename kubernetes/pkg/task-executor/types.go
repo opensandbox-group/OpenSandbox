@@ -70,7 +70,8 @@ type LifecycleHandler struct {
 	// TimeoutSeconds is the maximum number of seconds the hook may run.
 	// If the hook does not complete within this time, it is killed and the
 	// enclosing operation (Start or Stop) is treated as failed.
-	// If not set or zero, there is no timeout.
+	// If not set or zero, a preStart hook is killed after 30 minutes and a
+	// postStop hook has no timeout.
 	// +optional
 	TimeoutSeconds *int64 `json:"timeoutSeconds,omitempty"`
 }
