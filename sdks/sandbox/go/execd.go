@@ -396,6 +396,26 @@ func (e *ExecdClient) UploadFile(ctx context.Context, file io.Reader, opts Uploa
 	return e.UploadFiles(ctx, []UploadFileEntry{{File: file, Options: opts}})
 }
 
+// uploadHTTPClient returns a shallow copy of the transfer client whose
+// CheckRedirect policy refuses redirects for streaming multipart uploads.
+// A caller's redirect policy runs first so its rejections (including
+// method-downgrade refusals) are preserved; otherwise the redirect is stopped
+// via http.ErrUseLastResponse so UploadFiles reports the original 3xx status
+// instead of silently succeeding when net/http cannot replay an io.Pipe body.
+func (e *ExecdClient) uploadHTTPClient() *http.Client {
+	client := *e.client.transferHTTPClient()
+	basePolicy := client.CheckRedirect
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if basePolicy != nil {
+			if err := basePolicy(req, via); err != nil {
+				return err
+			}
+		}
+		return http.ErrUseLastResponse
+	}
+	return &client
+}
+
 // UploadFiles uploads one or more files to the sandbox in a single multipart request.
 func (e *ExecdClient) UploadFiles(ctx context.Context, entries []UploadFileEntry) error {
 	req, bodyCloser, err := e.newUploadFilesRequest(ctx, entries)
@@ -418,12 +438,12 @@ func (e *ExecdClient) UploadFiles(ctx context.Context, entries []UploadFileEntry
 		req.Header.Set(e.client.authHeader, e.client.apiKey)
 	}
 
-	resp, err := e.client.transferHTTPClient().Do(req)
+	resp, err := e.uploadHTTPClient().Do(req)
 	if err != nil {
 		return fmt.Errorf("opensandbox: do request: %w", err)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		return handleError(resp)
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
