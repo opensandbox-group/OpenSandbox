@@ -287,6 +287,30 @@ class TestSandboxList:
 
 
 class TestSandboxCreate:
+    def test_create_separates_resource_requests_from_limits(self, runner: CliRunner) -> None:
+        with patch("opensandbox.sync.sandbox.SandboxSync.create") as create:
+            create.return_value.id = "sb-requests"
+            result = _invoke(runner, [
+                "sandbox", "create", "--image", "python:3.12", "-o", "json",
+                "--resource", "cpu=1", "--resource", "memory=2Gi",
+                "--resource-request", "cpu=100m", "--resource-request", "memory=512Mi",
+                "--resource-request", "cpu=250m",
+            ])
+
+        assert result.exit_code == 0, result.output
+        assert create.call_args.kwargs["resource"] == {"cpu": "1", "memory": "2Gi"}
+        assert create.call_args.kwargs["resource_requests"] == {"cpu": "250m", "memory": "512Mi"}
+        assert json.loads(result.output)["id"] == "sb-requests"
+
+    def test_create_rejects_empty_resource_request_key(self, runner: CliRunner) -> None:
+        with patch("opensandbox.sync.sandbox.SandboxSync.create") as create:
+            result = _invoke(runner, [
+                "sandbox", "create", "--image", "python:3.12", "--resource-request", "=250m",
+            ])
+        assert result.exit_code == 2
+        assert "Expected non-empty KEY" in result.output
+        create.assert_not_called()
+
     def test_request_timeout_overflow_names_field_and_file(
         self, runner: CliRunner, tmp_path: Path
     ) -> None:
@@ -751,6 +775,7 @@ class TestSandboxCreate:
         ("--image-auth-username", "alice"),
         ("--image-auth-password", "secret"),
         ("--resource", "cpu=1"),
+        ("--resource-request", "cpu=250m"),
         ("--entrypoint", "sh"),
         ("--credential-proxy", None),
         ("--snapshot-id", "snap-1"),
@@ -846,7 +871,12 @@ class TestSandboxCreate:
         [
             ([], {}),
             (["--resource", "cpu=2"], {"resource": {"cpu": "2"}}),
+            (["--resource-request", "cpu=250m"], {"resource_requests": {"cpu": "250m"}}),
             (["--inherit-snapshot-resources"], {"inherit_snapshot_resources": True}),
+            (
+                ["--inherit-snapshot-resources", "--resource-request", "cpu=250m"],
+                {"inherit_snapshot_resources": True, "resource_requests": {"cpu": "250m"}},
+            ),
         ],
     )
     def test_create_from_snapshot_calls_sdk(
@@ -900,6 +930,7 @@ class TestSandboxCreate:
             "image": "python:3.12",
             "timeout": 1800,
             "resourceLimits": {"cpu": "1", "memory": "2Gi"},
+            "resourceRequests": {"cpu": "250m"},
             "env": {"FOO": "bar"},
             "metadata": {"team": "infra"},
             "extensions": {"storage.id": "abc123"},
@@ -923,6 +954,7 @@ class TestSandboxCreate:
         kwargs = mock_create.call_args.kwargs
         assert kwargs["timeout"].total_seconds() == 1800
         assert kwargs["resource"] == {"cpu": "1", "memory": "2Gi"}
+        assert kwargs["resource_requests"] == {"cpu": "250m"}
         assert kwargs["env"] == {"FOO": "bar"}
         assert kwargs["metadata"] == {"team": "infra"}
         assert kwargs["extensions"] == {"storage.id": "abc123"}
@@ -1144,6 +1176,7 @@ class TestSandboxCreate:
             ["--env", "K=V"],
             ["--inherit-snapshot-resources"],
             ["--secure-access"],
+            ["--resource-request", "cpu=250m"],
         ],
     )
     def test_create_from_file_rejects_payload_flags(

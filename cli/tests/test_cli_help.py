@@ -74,6 +74,13 @@ class TestSandboxHelp:
         assert result.exit_code == 0
         assert "--inherit-snapshot-resources" in result.output
 
+    def test_create_help_distinguishes_resource_requests(self, runner: CliRunner) -> None:
+        result = runner.invoke(cli, ["sandbox", "create", "--help"])
+        assert result.exit_code == 0
+        assert "--resource-request KEY=VALUE" in result.output
+        assert "Kubernetes" in result.output
+        assert "the last value wins" in " ".join(result.output.split())
+
     def test_sandbox_help(self, runner: CliRunner) -> None:
         result = runner.invoke(cli, ["sandbox", "--help"])
         assert result.exit_code == 0

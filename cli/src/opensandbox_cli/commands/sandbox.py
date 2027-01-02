@@ -149,6 +149,13 @@ def _parse_default_timeout(raw: str) -> timedelta | None:
 @click.option("--extension", "extensions_kv", multiple=True, type=KEY_VALUE, help="Extension parameter (KEY=VALUE). Repeatable.")
 @click.option("--resource", "resources_kv", multiple=True, type=KEY_VALUE, help="Resource limit (e.g. cpu=1 memory=2Gi). Repeatable.")
 @click.option(
+    "--resource-request",
+    "resource_requests_kv",
+    multiple=True,
+    type=KEY_VALUE,
+    help="Kubernetes scheduling request (e.g. cpu=250m). Repeatable. For duplicate keys, the last value wins. Ignored by Docker.",
+)
+@click.option(
     "--entrypoint",
     "entrypoint",
     multiple=True,
@@ -190,6 +197,7 @@ def sandbox_create(
     metadata_kv: tuple[tuple[str, str], ...],
     extensions_kv: tuple[tuple[str, str], ...],
     resources_kv: tuple[tuple[str, str], ...],
+    resource_requests_kv: tuple[tuple[str, str], ...],
     entrypoint: tuple[str, ...],
     network_policy_file: str | None,
     credential_proxy: bool,
@@ -226,6 +234,8 @@ def sandbox_create(
             file_conflicts.append("--extension")
         if resources_kv:
             file_conflicts.append("--resource")
+        if resource_requests_kv:
+            file_conflicts.append("--resource-request")
         if entrypoint:
             file_conflicts.append("--entrypoint")
         if network_policy_file:
@@ -294,6 +304,8 @@ def sandbox_create(
                 conflicts.append("--image-auth-username/--image-auth-password")
             if resources_kv:
                 conflicts.append("--resource")
+            if resource_requests_kv:
+                conflicts.append("--resource-request")
             if entrypoint:
                 conflicts.append("--entrypoint")
             if credential_proxy:
@@ -356,7 +368,7 @@ def sandbox_create(
         metadata = dict(metadata_kv) if metadata_kv else None
         extensions = dict(extensions_kv) if extensions_kv else None
         resource = dict(resources_kv) if resources_kv else None
-        resource_requests = None
+        resource_requests = dict(resource_requests_kv) if resource_requests_kv else None
         entrypoint_argv = list(entrypoint) if entrypoint else None
         platform = None
         network_policy = (

@@ -112,6 +112,7 @@ osb sandbox create --image my-registry.example.com/team/app:latest --image-auth-
 osb sandbox create --image python:3.12 --timeout none -o json
 osb sandbox create --image python:3.12 --entrypoint python --entrypoint -m --entrypoint http.server -o json
 osb sandbox create --image python:3.12 --extension storage.id=abc123 -o json
+osb sandbox create --image python:3.12 --resource-request cpu=250m --resource cpu=1 -o json
 osb sandbox create --image python:3.12 --ready-timeout 90s -o json
 osb sandbox create --image python:3.12 --network-policy-file network-policy.json -o json
 osb sandbox create --image python:3.12 --network-policy-file network-policy.json --credential-proxy -o json
@@ -129,6 +130,7 @@ Use these options deliberately:
 - omit `--timeout`: use `defaults.timeout` when configured; otherwise the request falls back to the SDK/server default TTL
 - `--entrypoint`: repeat the flag once per argv item; do not use JSON or shell-wrapped command strings
 - `--extension`: repeat for opaque extension key-value pairs that should be passed through as-is
+- `--resource-request`: repeat per Kubernetes scheduling request. Use `--resource` for limits. Docker ignores scheduling requests.
 - `--ready-timeout`: increase this when the image or workload needs more startup time
 - `--skip-health-check`: use only when the user explicitly wants object creation without waiting for readiness; do not use it to mask startup problems
 - `--credential-proxy`: enable Credential Vault transparent proxy support; requires `--network-policy-file`
@@ -163,7 +165,7 @@ Create a sandbox from a succeeded template:
 osb sandbox create --template <template-id> --timeout 30m -o json
 ```
 
-Template mode fixes the workload shape on the server: `--image`, `--resource`, `--entrypoint`, and `--credential-proxy` cannot be combined with `--template`. Only `--timeout` (required), `--env`, `--metadata`, `--extension`, `--network-policy-file`, `--secure-access`, and `--volumes-file` (experimental `Volume.pvc` on volume-enabled Firecracker pools) may accompany it. `--env KEY=VALUE` sets runtime environment overrides for new commands and sessions; it does not restart the template entrypoint.
+Template mode fixes the workload shape on the server: `--image`, `--resource`, `--resource-request`, `--entrypoint`, and `--credential-proxy` cannot be combined with `--template`. Only `--timeout` (required), `--env`, `--metadata`, `--extension`, `--network-policy-file`, `--secure-access`, and `--volumes-file` (experimental `Volume.pvc` on volume-enabled Firecracker pools) may accompany it. `--env KEY=VALUE` sets runtime environment overrides for new commands and sessions; it does not restart the template entrypoint.
 
 Snapshots capture a sandbox so new sandboxes can be restored from it. What is captured depends on the runtime and `--mode`:
 

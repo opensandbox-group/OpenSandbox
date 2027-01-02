@@ -81,6 +81,11 @@ osb sandbox create --image python:3.12 --timeout 30m
 osb sandbox create --image registry.example.com/team/app:v1 \
   --image-auth-username alice --image-auth-password <token>
 
+# Set Kubernetes scheduling requests independently of limits. Docker ignores requests.
+osb sandbox create --image python:3.12 \
+  --resource-request cpu=250m --resource-request memory=512Mi \
+  --resource cpu=1 --resource memory=2Gi -o json
+
 # Disable automatic TTL expiration, or override entrypoint / policies / volumes
 osb sandbox create --image python:3.12 --timeout none \
   --entrypoint python --entrypoint -m --entrypoint http.server \
@@ -107,13 +112,17 @@ osb sandbox resume <sandbox-id> --timeout 1h -o json
 osb sandbox renew <sandbox-id> --timeout 30m -o json
 ```
 
-Template mode fixes the workload shape on the server: `--image`, `--resource`, `--entrypoint`, `--volumes-file`, and `--credential-proxy` cannot be combined with `--template`. Only `--timeout` (required), `--env`, `--metadata`, `--extension`, `--network-policy-file`, and `--secure-access` may accompany it. `--env KEY=VALUE` sets runtime environment overrides for new commands and sessions; it does not restart the template entrypoint. Only templates in the `Succeeded` phase can be used. See [Manage templates](#manage-templates).
+For `--resource-request` and `--resource`, the CLI checks the `KEY=VALUE` format. Kubernetes validates CPU and memory quantities and rejects requests that exceed the corresponding limits.
+
+Template mode fixes the workload shape on the server: `--image`, `--resource`, `--resource-request`, `--entrypoint`, and `--credential-proxy` cannot be combined with `--template`. Set a finite lifetime with `--timeout`. Template mode accepts `--env`, `--metadata`, `--extension`, `--network-policy-file`, and `--secure-access`. Experimental `--volumes-file` support is limited to `Volume.pvc` mounts on volume-enabled Firecracker pools with a VirtIO-PCI template. Keep mount paths clear of active process working directories in the golden image. `--env KEY=VALUE` sets runtime environment overrides for new commands and sessions; it does not restart the template entrypoint. Only templates in the `Succeeded` phase can be used. See [Manage templates](#manage-templates).
 
 Create from a snapshot:
 
 ```bash
 osb sandbox create --snapshot-id <snapshot-id> --timeout 30m -o json
 ```
+
+The CLI accepts `--resource-request` alongside `--inherit-snapshot-resources`. It forwards the requests and omits explicit limits so a supporting backend can inherit them from the snapshot. Fast Sandbox rejects `resourceRequests` on restore.
 
 `--image`, `--template`, and `--snapshot-id` are mutually exclusive.
 

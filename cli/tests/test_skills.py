@@ -741,6 +741,7 @@ class TestSkillContentQuality:
 
         assert "`kill` returns `deletion_requested` when accepted" in content
         assert "Pool `Noop` preserves processes" in content
+        assert "--resource-request cpu=250m" in content
         assert "## JSON Shapes" in content
         assert '"defaultAction": "deny"' in content
         assert '"mountPath": "/workspace/data"' in content
@@ -792,6 +793,7 @@ class TestSkillCliAlignment:
             "-i", "--image", "-t", "--timeout", "--entrypoint", "--network-policy-file",
             "--credential-proxy", "--secure-access", "--volumes-file", "--skip-health-check",
             "--ready-timeout", "--template", "--snapshot-id", "--inherit-snapshot-resources", "-o", "--output",
+            "--resource", "--resource-request",
         } <= _option_names(create_cmd)
         assert {"--skip-health-check", "--resume-timeout", "-o", "--output"} <= _option_names(resume_cmd)
         assert {"-p", "--port", "-o", "--output"} <= _option_names(endpoint_cmd)
