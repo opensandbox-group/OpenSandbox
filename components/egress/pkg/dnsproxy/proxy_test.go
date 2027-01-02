@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -799,4 +800,120 @@ func TestServeDNSEnforcesUnicodePolicyAndInfraDomainsOnPunycodeWire(t *testing.T
 	// Infra domain and log-skip registered in Unicode match wire Punycode A-label.
 	require.NotNil(t, p.infraCallback("gateway.xn--fsqu00a.xn--0zwm56d"))
 	require.True(t, p.shouldSkipOutboundLog("gateway.xn--fsqu00a.xn--0zwm56d"))
+}
+
+func TestStartLoopbackV6PartialBindFailureDoesNotLeakSocket(t *testing.T) {
+	probe, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("IPv6 loopback unavailable: %v", err)
+	}
+	_ = probe.Close()
+
+	prevProcs := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(prevProcs)
+
+	handler := dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
+		resp := new(dns.Msg)
+		resp.SetRcode(r, dns.RcodeRefused)
+		_ = w.WriteMsg(resp)
+	})
+
+	t.Run("udp6 busy does not leak tcp6", func(t *testing.T) {
+		for range 16 {
+			udpBlocker, addr := reserveUDP6OnFreePair(t)
+
+			p := &Proxy{}
+			p.startLoopbackV6(addr, handler)
+			require.NoError(t, p.Shutdown())
+			require.NoError(t, udpBlocker.Close())
+
+			runtime.Gosched()
+			time.Sleep(5 * time.Millisecond)
+
+			ln, err := net.Listen("tcp6", addr)
+			if ln != nil {
+				_ = ln.Close()
+			}
+			require.NoError(t, err, "startLoopbackV6 leaked TCP6 listener on %s after UDP6 bind failure", addr)
+		}
+	})
+
+	t.Run("tcp6 busy does not leak udp6", func(t *testing.T) {
+		for range 16 {
+			tcpBlocker, addr := reserveTCP6OnFreePair(t)
+
+			p := &Proxy{}
+			p.startLoopbackV6(addr, handler)
+			require.NoError(t, p.Shutdown())
+			require.NoError(t, tcpBlocker.Close())
+
+			runtime.Gosched()
+			time.Sleep(5 * time.Millisecond)
+
+			pc, err := net.ListenPacket("udp6", addr)
+			if pc != nil {
+				_ = pc.Close()
+			}
+			require.NoError(t, err, "startLoopbackV6 leaked UDP6 socket on %s after TCP6 bind failure", addr)
+		}
+	})
+
+	t.Run("both free binds and shuts down cleanly", func(t *testing.T) {
+		pc, addr := reserveUDP6OnFreePair(t)
+		require.NoError(t, pc.Close())
+
+		p := &Proxy{}
+		p.startLoopbackV6(addr, handler)
+		require.Len(t, p.servers, 2)
+
+		query := new(dns.Msg)
+		query.SetQuestion("example.com.", dns.TypeA)
+		client := &dns.Client{Net: "udp6", Timeout: time.Second}
+		reply, _, err := client.Exchange(query, addr)
+		require.NoError(t, err)
+		require.Equal(t, dns.RcodeRefused, reply.Rcode)
+
+		require.NoError(t, p.Shutdown())
+		pc2, err := net.ListenPacket("udp6", addr)
+		require.NoError(t, err)
+		require.NoError(t, pc2.Close())
+		ln2, err := net.Listen("tcp6", addr)
+		require.NoError(t, err)
+		require.NoError(t, ln2.Close())
+	})
+}
+
+func reserveUDP6OnFreePair(t *testing.T) (net.PacketConn, string) {
+	t.Helper()
+	for range 32 {
+		pc, err := net.ListenPacket("udp6", "[::1]:0")
+		require.NoError(t, err)
+		ln, err := net.Listen("tcp6", pc.LocalAddr().String())
+		if err != nil {
+			_ = pc.Close()
+			continue
+		}
+		_ = ln.Close()
+		return pc, pc.LocalAddr().String()
+	}
+	t.Fatal("no IPv6 loopback port free for both UDP6 and TCP6")
+	return nil, ""
+}
+
+func reserveTCP6OnFreePair(t *testing.T) (net.Listener, string) {
+	t.Helper()
+	for range 32 {
+		pc, err := net.ListenPacket("udp6", "[::1]:0")
+		require.NoError(t, err)
+		ln, err := net.Listen("tcp6", pc.LocalAddr().String())
+		if err != nil {
+			_ = pc.Close()
+			continue
+		}
+		addr := pc.LocalAddr().String()
+		_ = pc.Close()
+		return ln, addr
+	}
+	t.Fatal("no IPv6 loopback port free for both UDP6 and TCP6")
+	return nil, ""
 }
