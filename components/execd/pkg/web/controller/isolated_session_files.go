@@ -330,7 +330,7 @@ func (c *IsolatedSessionController) UploadFile() {
 			}
 		}
 
-		if _, err := mv.WriteFileReader(filePath, file, perm); err != nil {
+		if _, err := vfs.WriteFileReaderWithTime(mv, filePath, file, perm, meta.ModifiedAt); err != nil {
 			file.Close()
 			// A directory or FIFO at the path is the caller's mistake, as on
 			// the non-isolated upload route.
@@ -693,7 +693,7 @@ func buildIsolatedFileInfo(path string, info os.FileInfo) model.FileInfo {
 		Path:       path,
 		Type:       fileType(info),
 		Size:       info.Size(),
-		ModifiedAt: info.ModTime(),
+		ModifiedAt: model.FileModificationTime(info.ModTime()),
 		Permission: model.Permission{
 			Mode: modeInt,
 		},

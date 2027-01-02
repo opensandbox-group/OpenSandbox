@@ -24,6 +24,7 @@ import (
 	"sort"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/alibaba/opensandbox/execd/pkg/util/glob"
 	"github.com/alibaba/opensandbox/execd/pkg/vfs"
@@ -399,6 +400,10 @@ func (m *MergedView) WriteFile(path string, data []byte, perm os.FileMode) error
 
 // WriteFileReader writes from a reader to upper directory.
 func (m *MergedView) WriteFileReader(path string, r io.Reader, perm os.FileMode) (int64, error) {
+	return m.WriteFileReaderWithTime(path, r, perm, nil)
+}
+
+func (m *MergedView) WriteFileReaderWithTime(path string, r io.Reader, perm os.FileMode, modifiedAt *time.Time) (int64, error) {
 	if m.Mode == WorkspaceRO {
 		return 0, fmt.Errorf("write denied: workspace is read-only")
 	}
@@ -422,7 +427,7 @@ func (m *MergedView) WriteFileReader(path string, r io.Reader, perm os.FileMode)
 		return 0, err
 	}
 
-	return writeReaderStaged(upperPath, r, perm, false, newFileOwner(m.Uid, m.Gid))
+	return writeReaderStaged(upperPath, r, perm, false, newFileOwner(m.Uid, m.Gid).withModifiedTime(modifiedAt))
 }
 
 // rejectLowerNonRegular refuses a write whose path shows a lower directory or

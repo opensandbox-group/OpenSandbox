@@ -16,6 +16,7 @@
 
 from collections.abc import AsyncGenerator, Iterator
 from contextlib import aclosing
+from datetime import datetime
 from io import IOBase
 from typing import Protocol
 
@@ -103,6 +104,7 @@ class _LegacyAsyncFilesystem(Protocol):
         mode: int = 755,
         owner: str | None = None,
         group: str | None = None,
+        modified_at: datetime | None = None,
     ) -> None: ...
 
     async def create_directories(self, entries: list[WriteEntry]) -> None: ...
@@ -169,6 +171,7 @@ class _LegacySyncFilesystem(Protocol):
         mode: int = 755,
         owner: str | None = None,
         group: str | None = None,
+        modified_at: datetime | None = None,
     ) -> None: ...
 
     def create_directories(self, entries: list[WriteEntry]) -> None: ...

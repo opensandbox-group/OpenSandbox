@@ -161,6 +161,8 @@ For mount- and user-namespace isolation inside a sandbox, see [Isolation Session
 
 ### File Operations & Volumes
 
+To preserve a file's modification time on upload, set `modifiedAt` on its `writeFiles` entry to a `Date`, such as the `mtime` returned by Node.js `fs.stat`. Omit it to use the upload time.
+
 ```ts
 // Create directories, write, read, list, search, and delete
 await sandbox.files.createDirectories([{ path: "/tmp/demo", mode: 755 }]);

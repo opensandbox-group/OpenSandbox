@@ -152,6 +152,12 @@ public class FileMetadata
     /// </summary>
     [JsonPropertyName("group")]
     public string? Group { get; set; }
+
+    /// <summary>
+    /// Gets or sets the optional modification time to restore after writing.
+    /// </summary>
+    [JsonPropertyName("modified_at")]
+    public DateTimeOffset? ModifiedAt { get; set; }
 }
 
 /// <summary>
@@ -184,6 +190,11 @@ public class WriteEntry
     /// Gets or sets the file group.
     /// </summary>
     public string? Group { get; set; }
+
+    /// <summary>
+    /// Gets or sets the optional modification time to restore after content, ownership and mode.
+    /// </summary>
+    public DateTimeOffset? ModifiedAt { get; set; }
 }
 
 /// <summary>

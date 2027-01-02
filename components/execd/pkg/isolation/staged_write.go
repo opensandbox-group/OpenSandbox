@@ -24,6 +24,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
+
+	"github.com/alibaba/opensandbox/execd/pkg/util/filetime"
 )
 
 // stagingPrefix names the private temp file a staged write creates next to its
@@ -51,6 +54,7 @@ var ErrNotRegularFile = errors.New("not a regular file")
 // fileOwner is the ownership a session view applies to a written file. set is
 // false for a caller that must leave ownership alone.
 type fileOwner struct {
+	mtime    *time.Time
 	uid, gid int
 	set      bool
 }
@@ -58,6 +62,11 @@ type fileOwner struct {
 // newFileOwner returns the ownership a session view assigns to a written file.
 func newFileOwner(uid, gid uint32) fileOwner {
 	return fileOwner{uid: int(uid), gid: int(gid), set: true}
+}
+
+func (o fileOwner) withModifiedTime(mtime *time.Time) fileOwner {
+	o.mtime = mtime
+	return o
 }
 
 // stagingFS is the subset of os and *os.Root a staged write needs, so one
@@ -68,6 +77,7 @@ type stagingFS interface {
 	Readlink(name string) (string, error)
 	Open(name string) (*os.File, error)
 	OpenFile(name string, flag int, perm os.FileMode) (*os.File, error)
+	Chtimes(name string, atime, mtime time.Time) error
 	Rename(oldName, newName string) error
 	Remove(name string) error
 }
@@ -81,6 +91,9 @@ func (osStagingFS) Readlink(name string) (string, error)   { return os.Readlink(
 func (osStagingFS) Open(name string) (*os.File, error)     { return os.Open(name) }
 func (osStagingFS) OpenFile(name string, flag int, perm os.FileMode) (*os.File, error) {
 	return os.OpenFile(name, flag, perm)
+}
+func (osStagingFS) Chtimes(name string, atime, mtime time.Time) error {
+	return os.Chtimes(name, atime, mtime)
 }
 func (osStagingFS) Rename(oldName, newName string) error { return os.Rename(oldName, newName) }
 func (osStagingFS) Remove(name string) error             { return os.Remove(name) }
@@ -210,6 +223,9 @@ func stagedWrite(fsys stagingFS, target string, perm os.FileMode, followLink boo
 	if err := verifyStagingEntry(fsys, staging, target); err != nil {
 		return n, err
 	}
+	if err := setWriteModifiedTime(fsys, staging.file, staging.name, owner.mtime); err != nil {
+		return n, writeError(target, err)
+	}
 	if err := staging.file.Sync(); err != nil {
 		return n, writeError(target, err)
 	}
@@ -315,6 +331,9 @@ func writeInPlace(fsys stagingFS, target string, perm os.FileMode, owner fileOwn
 			return n, err
 		}
 	}
+	if err := setWriteModifiedTime(fsys, file, target, owner.mtime); err != nil {
+		return n, writeError(target, err)
+	}
 	if err := file.Sync(); err != nil {
 		return n, err
 	}
@@ -323,6 +342,15 @@ func writeInPlace(fsys stagingFS, target string, perm os.FileMode, owner fileOwn
 	}
 	closed = true
 	return n, nil
+}
+
+func setWriteModifiedTime(fsys stagingFS, file *os.File, name string, modifiedAt *time.Time) error {
+	if modifiedAt == nil {
+		return nil
+	}
+	return filetime.SetModifiedTime(file, *modifiedAt, func(atime, mtime time.Time) error {
+		return fsys.Chtimes(name, atime, mtime)
+	})
 }
 
 // verifyStagingEntry narrows the swap window: it checks the staging name still

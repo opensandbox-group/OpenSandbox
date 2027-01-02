@@ -16,8 +16,10 @@
 package vfs
 
 import (
+	"errors"
 	"io"
 	"os"
+	"time"
 )
 
 // FS abstracts filesystem operations so that both the host OS and
@@ -36,4 +38,21 @@ type FS interface {
 	Open(path string) (*os.File, error)
 	Search(root, pattern string) ([]string, error)
 	ReplaceContent(path, old, newStr string) error
+}
+
+type timedWriter interface {
+	WriteFileReaderWithTime(path string, r io.Reader, perm os.FileMode, modifiedAt *time.Time) (int64, error)
+}
+
+// WriteFileReaderWithTime keeps ordinary writes compatible with any FS. A
+// requested timestamp must be applied by the writer before it publishes the file.
+func WriteFileReaderWithTime(fs FS, path string, r io.Reader, perm os.FileMode, modifiedAt *time.Time) (int64, error) {
+	if modifiedAt == nil {
+		return fs.WriteFileReader(path, r, perm)
+	}
+	writer, ok := fs.(timedWriter)
+	if !ok {
+		return 0, errors.ErrUnsupported
+	}
+	return writer.WriteFileReaderWithTime(path, r, perm, modifiedAt)
 }

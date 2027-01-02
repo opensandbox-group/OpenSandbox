@@ -22,6 +22,7 @@ Uses auto-generated isolated_execution API modules with explicit session_id.
 import json
 import logging
 from collections.abc import AsyncGenerator
+from datetime import datetime
 from io import IOBase, TextIOBase
 from uuid import UUID
 
@@ -275,6 +276,9 @@ class IsolatedFilesystemAdapter(Filesystem):
                     "group": entry.group,
                     "mode": entry.mode,
                 }
+                if timestamp := FilesystemModelConverter.upload_timestamp(entry):
+                    metadata["modified_at"] = timestamp
+
                 multipart_parts.append(
                     ("metadata", ("metadata", json.dumps(metadata), "application/json"))
                 )
@@ -321,10 +325,13 @@ class IsolatedFilesystemAdapter(Filesystem):
         mode: int = 755,
         owner: str | None = None,
         group: str | None = None,
+        modified_at: datetime | None = None,
     ) -> None:
         entry = WriteEntry(
             path=path, data=data, mode=mode, owner=owner, group=group, encoding=encoding
         )
+        if modified_at is not None:
+            entry.modified_at = WriteEntry.modified_at_must_have_timezone(modified_at)
         await self.write_files([entry])
 
     async def create_directories(self, entries: list[WriteEntry]) -> None:

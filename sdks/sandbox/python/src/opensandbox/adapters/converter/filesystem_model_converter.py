@@ -46,6 +46,22 @@ class FilesystemModelConverter:
     """
 
     @staticmethod
+    def upload_timestamp(entry: WriteEntry) -> str | None:
+        """Return the optional RFC 3339 timestamp for multipart metadata."""
+        from datetime import timedelta, timezone
+
+        value = entry.modified_at
+        if value is None:
+            return None
+        offset = value.utcoffset()
+        if offset is None:
+            raise ValueError("modified_at must include a timezone")
+        # RFC 3339 can only express whole minutes in the UTC offset.
+        if offset % timedelta(minutes=1):
+            value = value.astimezone(timezone.utc)
+        return value.isoformat()
+
+    @staticmethod
     def to_entry_info(api_file_info: FileInfo) -> EntryInfo:
         """Convert API FileInfo to domain EntryInfo."""
         entry_type = None

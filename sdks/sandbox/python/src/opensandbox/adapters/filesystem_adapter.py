@@ -27,6 +27,7 @@ import os
 import time
 import weakref
 from collections.abc import AsyncGenerator, AsyncIterator
+from datetime import datetime
 from io import BytesIO, IOBase, TextIOBase
 from typing import TypedDict
 
@@ -414,6 +415,9 @@ class FilesystemAdapter(Filesystem):
                 "group": entry.group,
                 "mode": entry.mode,
             }
+            if timestamp := FilesystemModelConverter.upload_timestamp(entry):
+                metadata["modified_at"] = timestamp
+
             metadata_json = json.dumps(metadata)
             multipart_parts.append(
                 ("metadata", ("metadata", metadata_json, "application/json"))
@@ -475,6 +479,9 @@ class FilesystemAdapter(Filesystem):
                     "group": entry.group,
                     "mode": entry.mode,
                 }
+                if timestamp := FilesystemModelConverter.upload_timestamp(entry):
+                    metadata["modified_at"] = timestamp
+
                 metadata_json = json.dumps(metadata)
 
                 content: bytes | str | IOBase
@@ -549,6 +556,7 @@ class FilesystemAdapter(Filesystem):
         mode: int = 755,
         owner: str | None = None,
         group: str | None = None,
+        modified_at: datetime | None = None,
     ) -> None:
         """Write single file (convenience method)."""
         entry = WriteEntry(
@@ -559,6 +567,8 @@ class FilesystemAdapter(Filesystem):
             group=group,
             encoding=encoding,
         )
+        if modified_at is not None:
+            entry.modified_at = WriteEntry.modified_at_must_have_timezone(modified_at)
         await self.write_files([entry])
 
     async def create_directories(self, entries: list[WriteEntry]) -> None:

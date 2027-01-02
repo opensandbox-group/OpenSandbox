@@ -198,6 +198,7 @@ internal class IsolatedFilesystemAdapter(
                 val metadataJson =
                     buildJsonObject {
                         put("path", path)
+                        entry.modifiedAt?.let { put("modified_at", it.toInstant().toString()) }
                         put("owner", entry.owner)
                         put("group", entry.group)
                         put("mode", entry.mode)

@@ -215,6 +215,8 @@ async with aclosing(await sandbox.files.read_bytes_stream("/tmp/archive.tar.gz")
 user_files = sandbox.files_with_identity(1001, 1001)
 ```
 
+To preserve a file's modification time on upload, pass a timezone-aware `datetime` as `modified_at` to `write_file` or `WriteEntry`. Omit it to use the upload time.
+
 *(For HTTP status and `Content-Range` metadata on partial downloads, check `isinstance(sandbox.files, DownloadFilesystem)` and call `read_bytes_detailed(..., range_header="bytes=0-1023")`.)*
 
 To follow changes under a directory, check `isinstance(sandbox.files, WatchFilesystem)` (`WatchFilesystemSync` for `SandboxSync`) and call `watch`. The first event is `init`, once the watch is live; after an `overflow`, some events were lost, so rescan. The watch is not resumed once it ends: an `error` event raises `SandboxException` with code `FILESYSTEM_WATCH_FAILED`, and a cut-off stream (a lost connection, for example) raises one with code `FILESYSTEM_WATCH_INTERRUPTED`. Close the watch from the task that reads it; to stop it from elsewhere, cancel that task.

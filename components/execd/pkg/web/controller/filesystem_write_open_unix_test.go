@@ -73,7 +73,7 @@ func TestWriteUploadInPlaceRejectsFIFO(t *testing.T) {
 
 	done := make(chan *uploadError, 1)
 	go func() {
-		done <- writeUploadInPlace(fifo, strings.NewReader("new"))
+		done <- writeUploadInPlace(fifo, strings.NewReader("new"), nil)
 	}()
 	select {
 	case uerr := <-done:
@@ -93,7 +93,7 @@ func TestWriteUploadStreamRejectsFIFO(t *testing.T) {
 
 	done := make(chan *uploadError, 1)
 	go func() {
-		done <- writeUploadStream(fifo, strings.NewReader("new"))
+		done <- writeUploadStream(fifo, strings.NewReader("new"), nil)
 	}()
 	select {
 	case uerr := <-done:

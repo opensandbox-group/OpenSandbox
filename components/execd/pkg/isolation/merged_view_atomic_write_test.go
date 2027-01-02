@@ -23,6 +23,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -265,6 +266,51 @@ func TestStagedWriteRenameFailureKeepsTheInodePinned(t *testing.T) {
 		"the ownership check must run while the descriptor still pins the inode")
 }
 
+func TestStagedWriteSetsModifiedTimeBeforeRename(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "dest.txt")
+	require.NoError(t, os.WriteFile(target, []byte("old"), 0o644))
+	want := time.Unix(1_600_000_000, 123_456_700)
+	fsys := &recordingStagingFS{beforeRename: func(staged string) {
+		info, err := os.Stat(staged)
+		require.NoError(t, err)
+		require.True(t, info.ModTime().Equal(want), "staging mtime = %v, want %v", info.ModTime(), want)
+		old, err := os.ReadFile(target)
+		require.NoError(t, err)
+		require.Equal(t, "old", string(old))
+	}}
+	_, err := stagedWrite(fsys, target, 0o644, false, fileOwner{mtime: &want}, func(w io.Writer) (int64, error) {
+		return io.Copy(w, strings.NewReader("new"))
+	})
+	require.NoError(t, err)
+	info, err := os.Stat(target)
+	require.NoError(t, err)
+	require.True(t, info.ModTime().Equal(want))
+}
+
+func TestSessionViewsRestoreUploadModifiedTime(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("session file ownership requires POSIX")
+	}
+	mv := newTestMergedView(t, WorkspaceRW)
+	bind := NewBindView(t.TempDir(), false, mv.Uid, mv.Gid)
+	confined := NewConfinedView(t.TempDir(), mv.Uid, mv.Gid)
+	router := NewMultiMergedView([]OverlayView{
+		{Path: "/workspace", Root: mv.LowerDir, FS: mv},
+		{Path: "/bind", Root: bind.Source, FS: bind},
+		{Path: "/tmp", Root: confined.Root, FS: confined},
+	})
+	want := time.Unix(1_600_000_000, 123_456_789)
+	for _, path := range []string{"/workspace/notes", "/bind/notes", "/tmp/notes"} {
+		t.Run(path, func(t *testing.T) {
+			_, err := router.WriteFileReaderWithTime(path, strings.NewReader("new"), 0o644, &want)
+			require.NoError(t, err)
+			info, err := router.Stat(path)
+			require.NoError(t, err)
+			require.True(t, info.ModTime().Equal(want), "mtime = %v, want %v", info.ModTime(), want)
+		})
+	}
+}
+
 func TestStagedWriteCleanupDoesNotTrustARecycledInode(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX inode semantics")
@@ -286,6 +332,7 @@ func TestStagedWriteCleanupDoesNotTrustARecycledInode(t *testing.T) {
 // the cleanup unlinked the name, and can fail the rename.
 type recordingStagingFS struct {
 	osStagingFS
+	beforeRename           func(string)
 	renameErr              error
 	removeSeen             bool
 	descriptorOpenAtRemove bool
@@ -293,6 +340,9 @@ type recordingStagingFS struct {
 }
 
 func (r *recordingStagingFS) Rename(oldName, newName string) error {
+	if r.beforeRename != nil {
+		r.beforeRename(oldName)
+	}
 	if r.renameErr != nil {
 		return &os.LinkError{Op: "rename", Old: oldName, New: newName, Err: r.renameErr}
 	}

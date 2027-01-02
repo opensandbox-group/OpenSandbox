@@ -139,6 +139,13 @@ func (o fileOwnership) apply(path string) error {
 	return nil
 }
 
+func (o fileOwnership) applyToFile(file *os.File) error {
+	if o.uid == -1 && o.gid == -1 {
+		return nil
+	}
+	return file.Chown(o.uid, o.gid)
+}
+
 func parseOwnershipID(value string) (int, bool) {
 	id, err := strconv.ParseUint(value, 10, 32)
 	// chown reserves (uid_t)-1 and (gid_t)-1 to leave ownership unchanged.
@@ -266,7 +273,7 @@ func buildFileInfo(absPath string, fileInfo os.FileInfo) (model.FileInfo, error)
 		Path:       absPath,
 		Type:       fileType(fileInfo),
 		Size:       fileInfo.Size(),
-		ModifiedAt: fileInfo.ModTime(),
+		ModifiedAt: model.FileModificationTime(fileInfo.ModTime()),
 		CreatedAt:  getFileCreateTime(absPath, fileInfo),
 		Permission: model.Permission{
 			Owner: owner,

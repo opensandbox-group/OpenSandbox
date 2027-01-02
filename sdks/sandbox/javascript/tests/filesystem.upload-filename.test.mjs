@@ -15,11 +15,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { FilesystemAdapter, createExecdClient } from "../dist/internal.js";
+import { FilesystemAdapter, IsolatedFilesystemAdapter, createExecdClient } from "../dist/internal.js";
 
 const BASE_URL = "http://127.0.0.1:8080";
 
-function createAdapter(capture) {
+function createAdapter(capture, isolated = false) {
   const fetchImpl = async (input, init) => {
     const request = input instanceof Request ? input : new Request(input, init);
     capture.contentType = request.headers.get("content-type");
@@ -30,6 +30,9 @@ function createAdapter(capture) {
     });
   };
   const client = createExecdClient({ baseUrl: BASE_URL, fetch: fetchImpl });
+  if (isolated) {
+    return new IsolatedFilesystemAdapter(client, { baseUrl: BASE_URL, fetch: fetchImpl, sessionId: "s1" });
+  }
   return new FilesystemAdapter(client, { baseUrl: BASE_URL, fetch: fetchImpl });
 }
 
@@ -103,3 +106,23 @@ test("streamed and in-memory uploads agree on the file part header", async () =>
 
   assert.equal(fileDisposition(streamed), fileDisposition(buffered));
 });
+
+for (const isolated of [false, true]) {
+  test(`${isolated ? "isolated" : "ordinary"} uploads only send a requested modifiedAt`, async () => {
+    const capture = {};
+    const adapter = createAdapter(capture, isolated);
+    const modifiedAt = new Date("2020-09-13T20:26:40.123456+08:00");
+
+    await adapter.writeFiles([{ path: "/tmp/restored.txt", data: streamOf("hello"), modifiedAt }]);
+    const restored = await parseUpload(capture);
+    const metadata = JSON.parse(await restored.get("metadata").text());
+    assert.equal(metadata.modified_at, "2020-09-13T12:26:40.123Z");
+    assert.equal("mode" in metadata, false);
+
+    await adapter.writeFiles([{ path: "/tmp/new.txt", data: "hello", mode: 755 }]);
+    const fresh = await parseUpload(capture);
+    const plain = JSON.parse(await fresh.get("metadata").text());
+    assert.equal("modified_at" in plain, false);
+    assert.equal(plain.mode, 755);
+  });
+}

@@ -14,7 +14,12 @@
 
 package model
 
-import "time"
+import (
+	"encoding/json"
+	"errors"
+	"regexp"
+	"time"
+)
 
 type FileInfo struct {
 	Path       string    `json:"path,omitempty"`
@@ -25,9 +30,43 @@ type FileInfo struct {
 	Permission `json:",inline"`
 }
 
+// FileModificationTime preserves the instant when FileInfo is encoded as JSON.
+// Go's RFC 3339 encoder truncates historical UTC offsets to whole minutes.
+func FileModificationTime(t time.Time) time.Time {
+	if _, offset := t.Zone(); offset%60 != 0 {
+		return t.UTC()
+	}
+	return t
+}
+
 type FileMetadata struct {
-	Path       string `json:"path,omitempty"`
+	Path       string     `json:"path,omitempty"`
+	ModifiedAt *time.Time `json:"modified_at,omitempty"`
 	Permission `json:",inline"`
+}
+
+// time.Parse accepts single-digit hours, comma fractions and out-of-range
+// offsets, and silently drops fractional digits beyond nanoseconds.
+var uploadTimestamp = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]([01]\d|2[0-3]):[0-5]\d)$`)
+
+func (m *FileMetadata) UnmarshalJSON(data []byte) error {
+	type metadata FileMetadata
+	var raw struct {
+		metadata
+		ModifiedAt *string `json:"modified_at"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	if raw.ModifiedAt != nil {
+		stamp, err := time.Parse(time.RFC3339Nano, *raw.ModifiedAt)
+		if err != nil || !uploadTimestamp.MatchString(*raw.ModifiedAt) {
+			return errors.New("modified_at must be an RFC 3339 timestamp with at most 9 fractional digits")
+		}
+		raw.metadata.ModifiedAt = &stamp
+	}
+	*m = FileMetadata(raw.metadata)
+	return nil
 }
 
 type Permission struct {

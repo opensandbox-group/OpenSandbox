@@ -215,6 +215,8 @@ if watcher, ok := userFiles.(opensandbox.WatchFilesystem); ok {
 }
 ```
 
+To preserve a file's modification time on upload, set `FileMetadata.ModifiedAt` to a `*time.Time` for that file. Leave it `nil` to use the upload time.
+
 *(Use `sandbox.DownloadFileResponse(ctx, path, rangeHeader)` when you need HTTP status, `IsPartial()`, and `ContentRange` metadata alongside `Body`.)*
 
 ### Administration & Metrics (`SandboxManager`)

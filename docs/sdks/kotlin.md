@@ -211,6 +211,8 @@ sandbox.files().deleteFiles(List.of("/tmp/hello.txt"));
 var userFiles = sandbox.filesWithIdentity(1001, 1001);
 ```
 
+To preserve a file's modification time on upload, call `.modifiedAt(timestamp)` on the `WriteEntry` builder with a `java.time.OffsetDateTime`. Omit it to use the upload time.
+
 *(For HTTP status and `Content-Range` metadata on partial downloads, use `readByteArrayDetailed` or `readStreamDetailed` inside `try-with-resources`.)*
 
 To follow changes under a directory, `watch` returns once the watch is live and calls the handler for each event on a background thread. `await()` returns when the directory itself is removed or moved away, and throws when execd reports an error or the stream breaks. A watch is never resumed, so after it ends, rescan and watch again.

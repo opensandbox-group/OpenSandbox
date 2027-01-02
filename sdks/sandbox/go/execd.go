@@ -449,7 +449,15 @@ func (e *ExecdClient) newUploadFilesRequest(ctx context.Context, entries []Uploa
 
 	go func() {
 		for i, entry := range entries {
-			metaJSON, err := json.Marshal(entry.Options.Metadata)
+			metadata := entry.Options.Metadata
+			if stamp := metadata.ModifiedAt; stamp != nil {
+				// Go's RFC 3339 encoder drops offset seconds without adjusting the wall time.
+				if _, offset := stamp.Zone(); offset%60 != 0 {
+					utc := stamp.UTC()
+					metadata.ModifiedAt = &utc
+				}
+			}
+			metaJSON, err := json.Marshal(metadata)
 			if err != nil {
 				_ = pw.CloseWithError(fmt.Errorf("opensandbox: marshal metadata for entry %d: %w", i, err))
 				return

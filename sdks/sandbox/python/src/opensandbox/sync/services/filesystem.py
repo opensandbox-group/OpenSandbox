@@ -21,6 +21,7 @@ This is the sync counterpart of :mod:`opensandbox.services.filesystem`.
 """
 
 from collections.abc import Iterator
+from datetime import datetime
 from io import IOBase
 from typing import Protocol, runtime_checkable
 
@@ -155,6 +156,7 @@ class FilesystemSync(Protocol):
         mode: int = 755,
         owner: str | None = None,
         group: str | None = None,
+        modified_at: datetime | None = None,
     ) -> None:
         """
         Write content to a single file (convenience method).
@@ -168,6 +170,7 @@ class FilesystemSync(Protocol):
             mode: Unix file permissions (implementation-defined).
             owner: Owner name or decimal UID string on ordinary Unix routes.
             group: Group name or decimal GID string on ordinary Unix routes.
+            modified_at: Optional timezone-aware modification time to restore after writing.
 
         Raises:
             SandboxException: If the operation fails.

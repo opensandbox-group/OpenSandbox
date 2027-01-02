@@ -1082,6 +1082,8 @@ type FileMetadata struct {
 	Owner string `json:"owner,omitempty"`
 	Group string `json:"group,omitempty"`
 	Mode  int    `json:"mode,omitempty"`
+	// ModifiedAt restores the file's modification time. Nil keeps the upload's write time.
+	ModifiedAt *time.Time `json:"modified_at,omitempty"`
 }
 
 // Metrics contains system resource usage metrics.

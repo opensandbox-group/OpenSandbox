@@ -26,6 +26,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -33,6 +34,7 @@ import (
 
 	"github.com/alibaba/opensandbox/execd/pkg/isolation"
 	"github.com/alibaba/opensandbox/execd/pkg/log"
+	"github.com/alibaba/opensandbox/execd/pkg/util/filetime"
 	"github.com/alibaba/opensandbox/execd/pkg/util/pathutil"
 	"github.com/alibaba/opensandbox/execd/pkg/web/model"
 )
@@ -104,11 +106,13 @@ func (c *FilesystemController) processUploadPair(metadataHeader, fileHeader *mul
 		return uerr
 	}
 
-	if uerr := writeUploadFile(resolvedPath, fileHeader); uerr != nil {
+	if uerr := writeUploadFile(resolvedPath, fileHeader, meta); uerr != nil {
 		return uerr
 	}
-
-	return applyUploadPermission(resolvedPath, meta.Permission)
+	if meta.ModifiedAt == nil {
+		return applyUploadPermission(resolvedPath, meta.Permission)
+	}
+	return nil
 }
 
 func parseUploadMetadata(header *multipart.FileHeader) (*model.FileMetadata, *uploadError) {
@@ -164,7 +168,7 @@ func resolveUploadTarget(targetPath string, perm model.Permission) (string, *upl
 	return resolvedPath, nil
 }
 
-func writeUploadFile(resolvedPath string, fileHeader *multipart.FileHeader) *uploadError {
+func writeUploadFile(resolvedPath string, fileHeader *multipart.FileHeader, meta *model.FileMetadata) *uploadError {
 	file, err := fileHeader.Open()
 	if err != nil {
 		return newUploadError(
@@ -175,7 +179,7 @@ func writeUploadFile(resolvedPath string, fileHeader *multipart.FileHeader) *upl
 	}
 	defer file.Close()
 
-	return writeUploadStream(resolvedPath, file)
+	return writeUploadStream(resolvedPath, file, meta)
 }
 
 // uploadTempPattern prefixes the staging file an upload writes next to its
@@ -187,14 +191,25 @@ const uploadTempPattern = ".osb-upload-"
 // kernel's ELOOP threshold closely enough to reject a link cycle.
 const maxUploadSymlinkDepth = 40
 
-// writeUploadStream replaces target with the bytes read from r.
+// uploadSetModifiedTime stamps a file's modification time. The staged upload
+// path replaces it in tests to observe the stamp ordering or inject failures.
+var uploadSetModifiedTime = func(file *os.File, mtime time.Time) error {
+	return filetime.SetModifiedTime(file, mtime, func(atime, mtime time.Time) error {
+		return os.Chtimes(file.Name(), atime, mtime)
+	})
+}
+
+// writeUploadStream replaces target with the bytes read from r. When
+// modified_at is set, the timestamp is applied to the staging inode before the
+// rename publishes it, so a concurrent upload that replaces target afterwards
+// keeps its own timestamp instead of inheriting this upload's.
 //
 // The bytes are staged in this directory and renamed into place only once they
 // are fully written and synced, so a write that fails partway - ENOSPC, an I/O
 // error, the daemon being killed mid-copy - leaves the file it was replacing
 // intact. An in-place O_TRUNC write destroyed it, and a sandbox usually holds
 // the only copy of the file an upload overwrites.
-func writeUploadStream(target string, r io.Reader) *uploadError {
+func writeUploadStream(target string, r io.Reader, meta *model.FileMetadata) *uploadError {
 	resolvedTarget, uerr := resolveUploadTargetPath(target)
 	if uerr != nil {
 		return uerr
@@ -246,7 +261,7 @@ func writeUploadStream(target string, r io.Reader) *uploadError {
 		// writable in place before staging existed. Keep that upload working
 		// through the legacy path; its tradeoff is documented on the route.
 		if statErr == nil && errors.Is(err, fs.ErrPermission) {
-			return writeUploadInPlace(resolvedTarget, r)
+			return writeUploadInPlace(resolvedTarget, r, meta)
 		}
 		return newUploadError(
 			http.StatusInternalServerError,
@@ -279,6 +294,10 @@ func writeUploadStream(target string, r io.Reader) *uploadError {
 		}
 	}
 
+	if uerr := restoreUploadMetadata(tmp, resolvedTarget, meta); uerr != nil {
+		return uerr
+	}
+
 	if err := tmp.Sync(); err != nil {
 		return uploadWriteError(resolvedTarget, err)
 	}
@@ -303,17 +322,38 @@ func writeUploadStream(target string, r io.Reader) *uploadError {
 	return nil
 }
 
-// uploadDestinationMode keeps the permission bits an in-place write preserved,
-// including setuid/setgid/sticky: a rename replaces the inode, so the staged
-// file has to carry them explicitly.
+// uploadDestinationMode includes the special permission bits that a write
+// or replacement can otherwise clear.
 func uploadDestinationMode(mode os.FileMode) os.FileMode {
 	return mode & (os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky)
+}
+
+func copyUploadInPlace(file *os.File, r io.Reader, meta *model.FileMetadata) error {
+	// Truncation and writes can clear set-ID bits. Read the mode from the
+	// same open file before truncating so a path replacement cannot supply it.
+	before, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	if err := file.Truncate(0); err != nil {
+		return err
+	}
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	if _, err := io.Copy(file, r); err != nil {
+		return err
+	}
+	if (meta == nil || meta.Mode == 0) && before.Mode()&(os.ModeSetuid|os.ModeSetgid) != 0 {
+		return file.Chmod(uploadDestinationMode(before.Mode()))
+	}
+	return nil
 }
 
 // writeUploadInPlace is the legacy path for a destination whose directory is
 // not writable but whose file is. Unlike the staged path it truncates first, so
 // a copy that fails partway loses the previous content.
-func writeUploadInPlace(target string, r io.Reader) *uploadError {
+func writeUploadInPlace(target string, r io.Reader, meta *model.FileMetadata) *uploadError {
 	file, _, err := openRegularFileNonBlocking(target, os.O_WRONLY, 0)
 	if err != nil {
 		if errors.Is(err, errNotRegularFile) {
@@ -326,14 +366,11 @@ func writeUploadInPlace(target string, r io.Reader) *uploadError {
 		)
 	}
 	defer file.Close()
-	if err := file.Truncate(0); err != nil {
+	if err := copyUploadInPlace(file, r, meta); err != nil {
 		return uploadWriteError(target, err)
 	}
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		return uploadWriteError(target, err)
-	}
-	if _, err := io.Copy(file, r); err != nil {
-		return uploadWriteError(target, err)
+	if uerr := restoreUploadMetadata(file, target, meta); uerr != nil {
+		return uerr
 	}
 	if err := file.Sync(); err != nil {
 		return uploadWriteError(target, err)
@@ -355,6 +392,38 @@ func uploadWriteError(path string, err error) *uploadError {
 		model.ErrorCodeRuntimeError,
 		fmt.Sprintf("error writing file %s. %v", path, err),
 	)
+}
+
+// Restores use the open descriptor for every metadata change. A path lookup
+// after publishing could apply this upload's permissions to a later upload.
+func restoreUploadMetadata(file *os.File, target string, meta *model.FileMetadata) *uploadError {
+	if meta == nil || meta.ModifiedAt == nil {
+		return nil
+	}
+	ownership, err := resolveFileOwnership(meta.Owner, meta.Group)
+	if err != nil {
+		return uploadWriteError(target, err)
+	}
+	if err := ownership.applyToFile(file); err != nil {
+		return uploadWriteError(target, err)
+	}
+	if meta.Mode != 0 {
+		mode, err := strconv.ParseUint(strconv.Itoa(meta.Mode), 8, 32)
+		if err != nil {
+			return uploadWriteError(target, err)
+		}
+		if err := file.Chmod(os.FileMode(mode)); err != nil {
+			return uploadWriteError(target, err)
+		}
+	}
+	if err := uploadSetModifiedTime(file, *meta.ModifiedAt); err != nil {
+		return newUploadError(
+			http.StatusInternalServerError,
+			model.ErrorCodeRuntimeError,
+			fmt.Sprintf("error setting modification time for file %s. %v", target, err),
+		)
+	}
+	return nil
 }
 
 // isUploadStagingName reports whether name is one of execd's upload staging

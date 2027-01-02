@@ -3455,3 +3455,44 @@ func TestDownloadFileResponse_LineReads(t *testing.T) {
 		})
 	}
 }
+
+func TestUploadFiles_OptionalModifiedAt(t *testing.T) {
+	client := NewExecdClient("http://localhost", "")
+	modifiedAt := time.Date(2020, 9, 13, 12, 26, 40, 123456789, time.UTC)
+	sourceZone := time.FixedZone("source", 5*3600+30*60+13)
+	localTime := modifiedAt.In(sourceZone)
+	req, closer, err := client.newUploadFilesRequest(context.Background(), []UploadFileEntry{
+		{
+			File:    strings.NewReader("restored"),
+			Options: UploadFileOptions{Metadata: FileMetadata{Path: "/restored.txt", ModifiedAt: &modifiedAt}},
+		},
+		{
+			File:    strings.NewReader("fresh"),
+			Options: UploadFileOptions{Metadata: FileMetadata{Path: "/fresh.txt"}},
+		},
+		{
+			File:    strings.NewReader("local"),
+			Options: UploadFileOptions{Metadata: FileMetadata{Path: "/local.txt", ModifiedAt: &localTime}},
+		},
+	})
+	require.NoError(t, err)
+	defer closer.Close()
+	require.NoError(t, req.ParseMultipartForm(1<<20))
+	defer req.MultipartForm.RemoveAll()
+	parts := req.MultipartForm.File["metadata"]
+	require.Len(t, parts, 3)
+	require.Equal(t, modifiedAt.In(sourceZone), localTime)
+	for i, want := range []map[string]string{
+		{"path": "/restored.txt", "modified_at": "2020-09-13T12:26:40.123456789Z"},
+		{"path": "/fresh.txt"},
+		{"path": "/local.txt", "modified_at": "2020-09-13T12:26:40.123456789Z"},
+	} {
+		part, err := parts[i].Open()
+		require.NoError(t, err)
+		var got map[string]string
+		err = json.NewDecoder(part).Decode(&got)
+		require.NoError(t, part.Close())
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+	}
+}

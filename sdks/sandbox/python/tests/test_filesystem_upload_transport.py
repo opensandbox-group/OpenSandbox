@@ -15,6 +15,7 @@
 #
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from io import BytesIO, IOBase, UnsupportedOperation
 from tempfile import TemporaryFile
 
@@ -494,3 +495,68 @@ def test_sync_isolated_upload_does_not_follow_redirects(status_code: int) -> Non
     assert LARGE_PAYLOAD in transport.bodies[0]
 
     adapter._httpx_client.close()
+
+
+@pytest.mark.parametrize("route", ["direct", "proxy", "isolated"])
+async def test_async_upload_optional_modified_at(route: str) -> None:
+    transport = _CaptureAsyncTransport()
+    config = ConnectionConfig(
+        protocol="http", transport=transport, use_server_proxy=route == "proxy"
+    )
+    endpoint = SandboxEndpoint(endpoint="localhost:44772")
+    adapter = (
+        IsolatedFilesystemAdapter(config, endpoint, SESSION_ID)
+        if route == "isolated"
+        else FilesystemAdapter(config, endpoint)
+    )
+    stamp = datetime(2020, 9, 13, 12, 26, 40, 123456, tzinfo=timezone(timedelta(hours=8)))
+    try:
+        with pytest.raises(ValueError, match="modified_at must include a timezone"):
+            await adapter.write_file("/tmp/bad", "text", modified_at=datetime(2020, 9, 13))
+        assert transport.request is None
+        await adapter.write_file("/tmp/restored", "text", modified_at=stamp)
+        assert b'"modified_at": "2020-09-13T12:26:40.123456+08:00"' in transport.body
+        local = stamp.astimezone(timezone(timedelta(hours=5, minutes=30, seconds=13)))
+        await adapter.write_files([
+            WriteEntry(path="/tmp/fresh", data="text"),
+            WriteEntry(path="/tmp/restored", data="text", modified_at=local),
+        ])
+        assert transport.body.count(b'"modified_at"') == 1
+        assert b'"modified_at": "2020-09-13T04:26:40.123456+00:00"' in transport.body
+    finally:
+        await adapter._httpx_client.aclose()
+
+
+@pytest.mark.parametrize("route", ["direct", "proxy", "isolated"])
+def test_sync_upload_optional_modified_at(route: str) -> None:
+    transport = _CaptureSyncTransport()
+    config = ConnectionConfigSync(
+        protocol="http", transport=transport, use_server_proxy=route == "proxy"
+    )
+    endpoint = SandboxEndpoint(endpoint="localhost:44772")
+    adapter = (
+        IsolatedFilesystemAdapterSync(config, endpoint, SESSION_ID)
+        if route == "isolated"
+        else FilesystemAdapterSync(config, endpoint)
+    )
+    stamp = datetime(2020, 9, 13, 12, 26, 40, 123456, tzinfo=timezone.utc)
+    try:
+        with pytest.raises(ValueError, match="modified_at must include a timezone"):
+            adapter.write_file("/tmp/bad", "text", modified_at=datetime(2020, 9, 13))
+        assert transport.request is None
+        adapter.write_file("/tmp/restored", "text", modified_at=stamp)
+        assert b'"modified_at": "2020-09-13T12:26:40.123456+00:00"' in transport.body
+        local = stamp.astimezone(timezone(timedelta(seconds=-13)))
+        adapter.write_files([
+            WriteEntry(path="/tmp/fresh", data="text"),
+            WriteEntry(path="/tmp/restored", data="text", modified_at=local),
+        ])
+        assert transport.body.count(b'"modified_at"') == 1
+        assert b'"modified_at": "2020-09-13T12:26:40.123456+00:00"' in transport.body
+    finally:
+        adapter._httpx_client.close()
+
+
+def test_write_entry_rejects_naive_modified_at() -> None:
+    with pytest.raises(ValueError, match="modified_at must include a timezone"):
+        WriteEntry(path="/tmp/naive.txt", data="payload", modified_at=datetime(2020, 9, 13))

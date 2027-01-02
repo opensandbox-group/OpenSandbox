@@ -33,7 +33,8 @@ T = TypeVar("T", bound="IsolatedUploadFileBody")
 class IsolatedUploadFileBody:
     """
     Attributes:
-        metadata (str | Unset): JSON-encoded file metadata
+        metadata (str | Unset): JSON-encoded FileMetadata object. The session determines file ownership. Example:
+            {"path":"/workspace/file.txt","mode":644,"modified_at":"2020-09-13T12:26:40.123456789Z"}.
         file (File | Unset): File to upload
     """
 

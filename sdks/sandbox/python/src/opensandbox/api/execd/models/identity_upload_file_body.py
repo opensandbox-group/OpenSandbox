@@ -33,8 +33,8 @@ T = TypeVar("T", bound="IdentityUploadFileBody")
 class IdentityUploadFileBody:
     """
     Attributes:
-        metadata (str | Unset): JSON-encoded file metadata (FileMetadata object) Example:
-            {"path":"/workspace/file.txt","owner":"admin","group":"admin","mode":755}.
+        metadata (str | Unset): JSON-encoded file metadata (FileMetadata object) Example: {"path":"/workspace/file.txt",
+            "owner":"admin","group":"admin","mode":755,"modified_at":"2020-09-13T12:26:40.123456789Z"}.
         file (File | Unset): File to upload
     """
 

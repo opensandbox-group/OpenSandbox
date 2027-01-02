@@ -119,15 +119,40 @@ public class FilesystemAdapterTests
         handler.Paths.Should().Equal("/v1/filesystem/1001/2000/files");
     }
 
+    [Fact]
+    public async Task WriteFilesAsync_OnlySendsModifiedAtForTheRequestedEntry()
+    {
+        var handler = new IdentityCaptureHandler();
+        using var client = new HttpClient(handler);
+        var files = CreateAdapter(client);
+        var timestamp = new DateTimeOffset(2020, 9, 13, 20, 26, 0, TimeSpan.FromHours(8)).AddTicks(1234567);
+
+        await files.WriteFilesAsync(new[]
+        {
+            new WriteEntry { Path = "/restore", Data = "saved", ModifiedAt = timestamp },
+            new WriteEntry { Path = "/new", Data = "fresh" }
+        });
+
+        handler.UploadMetadata.Should().HaveCount(2);
+        handler.UploadMetadata[0].GetProperty("modified_at").GetDateTimeOffset().Should().Be(timestamp);
+        handler.UploadMetadata[1].TryGetProperty("modified_at", out _).Should().BeFalse();
+    }
+
     private sealed class IdentityCaptureHandler(HttpStatusCode status = HttpStatusCode.OK) : HttpMessageHandler
     {
         public List<string> Paths { get; } = new();
         public List<string> Tokens { get; } = new();
+        public List<JsonElement> UploadMetadata { get; } = new();
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             Paths.Add(request.RequestUri!.AbsolutePath);
             Tokens.Add(request.Headers.TryGetValues("X-EXECD-ACCESS-TOKEN", out var values) ? values.Single() : "");
+            if (request.Content is MultipartFormDataContent form)
+            {
+                foreach (var part in form.Where(p => p.Headers.ContentDisposition?.Name?.Trim('"') == "metadata"))
+                    UploadMetadata.Add(JsonSerializer.Deserialize<JsonElement>(await part.ReadAsStringAsync(cancellationToken)));
+            }
             if (request.Content != null)
                 await request.Content.ReadAsByteArrayAsync(cancellationToken);
             return new HttpResponseMessage(status)
