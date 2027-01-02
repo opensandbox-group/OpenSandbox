@@ -906,6 +906,114 @@ func TestFastSandboxProviderInvalidateStartsFreshFlightWhileStaleFlightRetires(t
 	}
 }
 
+func TestFastSandboxProviderInvalidateIfCurrentDuringFlight(t *testing.T) {
+	now := time.Unix(2_000_000_000, 0)
+	target := EndpointTarget{RouteKind: RouteKindFastSandbox, Namespace: "tenant-a", SandboxID: "sb-inv-cur", Port: 8080}
+	stale := EndpointInfo{
+		UpstreamURL:     "http://fastlet-proxy:5780/v1/route",
+		UpstreamHeaders: http.Header{FastSandboxCredential: {"cred-stale"}},
+	}
+
+	t.Run("skips_cache_write_for_matching_stale_route", func(t *testing.T) {
+		var rpcCalls atomic.Int32
+		rpcEntered := make(chan struct{})
+		releaseRPC := make(chan struct{})
+
+		resolver := fastPathResolverFunc(func(_ context.Context, _ *fastpathv2.ResolveEndpointRequest, _ ...grpc.CallOption) (*fastpathv2.ResolveEndpointResponse, error) {
+			switch rpcCalls.Add(1) {
+			case 1:
+				close(rpcEntered)
+				<-releaseRPC
+				return &fastpathv2.ResolveEndpointResponse{
+					ProxyEndpoint:        stale.UpstreamURL,
+					RequiredHeaders:      map[string]string{FastSandboxCredential: "cred-stale"},
+					ExpiresAtUnixSeconds: now.Add(time.Minute).Unix(),
+				}, nil
+			default:
+				return &fastpathv2.ResolveEndpointResponse{
+					ProxyEndpoint:        "http://fastlet-proxy:5780/v1/route",
+					RequiredHeaders:      map[string]string{FastSandboxCredential: "cred-fresh"},
+					ExpiresAtUnixSeconds: now.Add(time.Minute).Unix(),
+				}, nil
+			}
+		})
+
+		provider := NewFastSandboxProviderWithResolver(resolver, 5*time.Second, fastpathv2.EndpointAccessMode_DIRECT_FASTLET_PROXY)
+		provider.now = func() time.Time { return now }
+
+		type resolveResult struct {
+			info *EndpointInfo
+			err  error
+		}
+		firstDone := make(chan resolveResult, 1)
+		go func() {
+			info, err := provider.ResolveEndpoint(context.Background(), target)
+			firstDone <- resolveResult{info: info, err: err}
+		}()
+		<-rpcEntered
+
+		provider.InvalidateIfCurrent(target, stale)
+		close(releaseRPC)
+		first := <-firstDone
+		require.NoError(t, first.err)
+		require.Equal(t, "cred-stale", first.info.UpstreamHeaders.Get(FastSandboxCredential))
+
+		provider.mu.RLock()
+		_, cached := provider.cache[target]
+		provider.mu.RUnlock()
+		require.False(t, cached)
+
+		next, err := provider.ResolveEndpoint(context.Background(), target)
+		require.NoError(t, err)
+		require.False(t, next.FromCache)
+		require.Equal(t, "cred-fresh", next.UpstreamHeaders.Get(FastSandboxCredential))
+		require.Equal(t, int32(2), rpcCalls.Load())
+	})
+
+	t.Run("caches_replacement_route_resolved_by_inflight_flight", func(t *testing.T) {
+		var rpcCalls atomic.Int32
+		rpcEntered := make(chan struct{})
+		releaseRPC := make(chan struct{})
+
+		resolver := fastPathResolverFunc(func(_ context.Context, _ *fastpathv2.ResolveEndpointRequest, _ ...grpc.CallOption) (*fastpathv2.ResolveEndpointResponse, error) {
+			rpcCalls.Add(1)
+			close(rpcEntered)
+			<-releaseRPC
+			return &fastpathv2.ResolveEndpointResponse{
+				ProxyEndpoint:        stale.UpstreamURL,
+				RequiredHeaders:      map[string]string{FastSandboxCredential: "cred-fresh"},
+				ExpiresAtUnixSeconds: now.Add(time.Minute).Unix(),
+			}, nil
+		})
+
+		provider := NewFastSandboxProviderWithResolver(resolver, 5*time.Second, fastpathv2.EndpointAccessMode_DIRECT_FASTLET_PROXY)
+		provider.now = func() time.Time { return now }
+
+		type resolveResult struct {
+			info *EndpointInfo
+			err  error
+		}
+		firstDone := make(chan resolveResult, 1)
+		go func() {
+			info, err := provider.ResolveEndpoint(context.Background(), target)
+			firstDone <- resolveResult{info: info, err: err}
+		}()
+		<-rpcEntered
+
+		provider.InvalidateIfCurrent(target, stale)
+		close(releaseRPC)
+		first := <-firstDone
+		require.NoError(t, first.err)
+		require.Equal(t, "cred-fresh", first.info.UpstreamHeaders.Get(FastSandboxCredential))
+
+		next, err := provider.ResolveEndpoint(context.Background(), target)
+		require.NoError(t, err)
+		require.True(t, next.FromCache)
+		require.Equal(t, "cred-fresh", next.UpstreamHeaders.Get(FastSandboxCredential))
+		require.Equal(t, int32(1), rpcCalls.Load())
+	})
+}
+
 func TestFastPathProxyErrorClassificationAndTransientResolveRetry(t *testing.T) {
 	for _, code := range []string{"stale_route", "credential_rejected", "route_unavailable"} {
 		h := http.Header{FastSandboxProxyError: []string{code}}
