@@ -312,9 +312,10 @@ class IsolatedSessionsAdapterSync(IsolationServiceSyncMixin, IsolationServiceSyn
                         response, "run in isolated session"
                     )
                 for event in iter_sse_events(response):
-                    event_node = decode_sse_event_data(event.data)
-                    if event_node is None:
+                    decoded = decode_sse_event_data(event.data, "session")
+                    if decoded is None:
                         continue
+                    event_node, _ = decoded
                     dispatcher.dispatch(event_node)
 
             require_command_terminal(execution)

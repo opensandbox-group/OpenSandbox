@@ -835,12 +835,15 @@ class SandboxPoolSync:
                 if not may_commit:
                     warmup_trace.end_dropped(stage, "leadership_lost")
                     return
-                await self._run_stage(
-                    lambda: self._state_store.put_idle(
+                accepted = await self._run_stage(
+                    lambda: self._state_store.try_put_idle_for_warmup(
                         self._config.pool_name, sandbox.id
                     ),
                     executor=warmup_executor,
                 )
+                if not accepted:
+                    warmup_trace.end_dropped(stage, "max_idle_reached")
+                    return
                 if not self._can_commit_locally(generation, leader_epoch):
                     await self._run_stage(
                         lambda: self._state_store.remove_idle(
