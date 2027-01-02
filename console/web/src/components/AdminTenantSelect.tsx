@@ -16,6 +16,7 @@ import { Select, message } from 'antd';
 import { useEffect, useMemo, useState } from 'react';
 
 import { adminApi } from '../api/client';
+import type { ConsoleTenant } from '../api/types';
 
 /** Select value meaning no tenant filter (all tenants). */
 export const ALL_TENANTS = '__all__';
@@ -26,7 +27,7 @@ export function tenantFilterToQuery(value: string): string | undefined {
 
 type Props = {
   value?: string;
-  onChange: (value: string) => void;
+  onChange: (value: string, tenant?: ConsoleTenant) => void;
   width?: number;
   placeholder?: string;
   /** When false, the list has no "All tenants" option and a tenant must be chosen. */
@@ -40,36 +41,34 @@ export function AdminTenantSelect({
   placeholder,
   includeAll = true,
 }: Props) {
-  const [tenantOptions, setTenantOptions] = useState<{ label: string; value: string }[]>([]);
+  const [tenants, setTenants] = useState<ConsoleTenant[]>([]);
 
   useEffect(() => {
     void (async () => {
       try {
         const data = await adminApi.listTenants();
-        setTenantOptions(
-          (data.items ?? []).map((t) => ({
-            label: t.namespace ? `${t.name} (${t.namespace})` : t.name,
-            value: t.name,
-          })),
-        );
+        setTenants(data.items ?? []);
       } catch (error) {
-        setTenantOptions([]);
+        setTenants([]);
         message.error(error instanceof Error ? error.message : 'Failed to load tenants');
       }
     })();
   }, []);
 
-  const options = useMemo(
-    () => (includeAll ? [{ label: 'All tenants', value: ALL_TENANTS }, ...tenantOptions] : tenantOptions),
-    [includeAll, tenantOptions],
-  );
+  const options = useMemo(() => {
+    const choices = tenants.map((t) => ({
+      label: t.namespace ? `${t.name} (${t.namespace})` : t.name,
+      value: t.name,
+    }));
+    return includeAll ? [{ label: 'All tenants', value: ALL_TENANTS }, ...choices] : choices;
+  }, [tenants, includeAll]);
 
   return (
     <Select
       showSearch
       style={{ width }}
       value={value}
-      onChange={onChange}
+      onChange={(name) => onChange(name, tenants.find((t) => t.name === name))}
       options={options}
       optionFilterProp="label"
       placeholder={placeholder ?? 'All tenants'}

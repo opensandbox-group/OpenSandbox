@@ -46,6 +46,15 @@ export interface Sandbox {
   namespace?: string;
 }
 
+export interface ConsoleTenant {
+  name: string;
+  namespace: string;
+}
+
+export interface TenantListResponse {
+  items: ConsoleTenant[];
+}
+
 export interface PaginatedSandboxes {
   items: Sandbox[];
   pagination?: {

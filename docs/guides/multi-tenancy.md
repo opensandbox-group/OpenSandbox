@@ -11,7 +11,7 @@ Multi-tenancy lets a single Kubernetes-backed OpenSandbox Server serve multiple 
 
 - **Zero namespace parameters in client code**: Callers pass their tenant API key in `ConnectionConfig(api_key=...)` (`OPEN-SANDBOX-API-KEY` header). All sandboxes created or listed with that key are automatically isolated to that tenant.
 - **Required on Server proxy routes**: When multi-tenancy is enabled, requests through the Lifecycle Server's built-in reverse proxy (`/sandboxes/{id}/proxy/{port}/...`) must also include `OPEN-SANDBOX-API-KEY`.
-- **Kubernetes only**: Enabling `[tenants]` with `runtime.type = "docker"` or alongside `[server].api_key` fails server startup immediately. Pool management routes (`/pools`) remain platform-scoped rather than tenant-scoped.
+- **Kubernetes only**: Enabling `[tenants]` with `runtime.type = "docker"` or alongside `[server].api_key` fails server startup immediately. Pool management routes (`/v1/pools`) use the authenticated tenant's namespace for all operations, including listing pools. A sandbox resolves `extensions.poolRef` in that same namespace.
 
 ## Choose a Tenant Provider
 
@@ -106,6 +106,10 @@ limits = { cpu = "250m", memory = "256Mi" }
 
 - **Rotate a tenant API key**: Add the new key (or SHA-256 digest) alongside the old one, wait for reload (~2s for `file`, watch delivery for `configmap`, or `ttl` for `http`), roll clients over to the new key, then remove the old key.
 - **Migrate from single-tenant**: Put your existing `[server].api_key` into `tenants.toml` mapped to your current `[kubernetes].namespace`, enable `[tenants] provider = "file"`, and remove `api_key` from `[server]`.
+
+::: info Pool migration
+When upgrading from a version that created pools in `[kubernetes].namespace`, recreate any pool a tenant needs in a different namespace using that tenant's API key. Existing pools stay in their original namespace.
+:::
 
 ## Troubleshooting
 

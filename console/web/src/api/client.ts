@@ -13,6 +13,7 @@
 // limitations under the License.
 
 import type {
+  ConsoleTenant,
   DiagnosticContentResponse,
   PaginatedSandboxes,
   K8sEventRow,
@@ -23,8 +24,10 @@ import type {
   PreheatHistoryResponse,
   PreheatNodesResponse,
   PreheatStatusResponse,
-  PoolListResponse,
   PoolItem,
+  PoolListResponse,
+  PoolUpsertRequest,
+  TenantListResponse,
   RuntimeStats,
   Sandbox,
   SandboxImageCatalogInput,
@@ -208,8 +211,7 @@ export const adminApi = {
       `/api/admin/sandboxes/${encodeURIComponent(sandboxId)}/logs/archive?${params}`,
     );
   },
-  listTenants: () =>
-    apiRequest<{ items: { name: string; namespace?: string }[] }>('/api/admin/tenants'),
+  listTenants: () => apiRequest<TenantListResponse>('/api/admin/tenants'),
   sandboxes: (query: Record<string, string | number | undefined>) => {
     const params = new URLSearchParams();
     Object.entries(query).forEach(([k, v]) => {
@@ -321,18 +323,21 @@ export const snapshotApi = {
     }),
 };
 
+function poolPath(tenant: ConsoleTenant, name?: string) {
+  const path = name === undefined ? '/api/pools' : `/api/pools/${encodeURIComponent(name)}`;
+  const query = new URLSearchParams({ tenant: tenant.name, namespace: tenant.namespace });
+  return `${path}?${query}`;
+}
+
 export const poolApi = {
-  list: () => apiRequest<PoolListResponse>('/api/pools'),
-  get: (name: string) => apiRequest<PoolItem>(`/api/pools/${encodeURIComponent(name)}`),
-  create: (body: Record<string, unknown>) =>
-    apiRequest<PoolItem>('/api/pools', { method: 'POST', body: JSON.stringify(body) }),
-  update: (name: string, body: Record<string, unknown>) =>
-    apiRequest<PoolItem>(`/api/pools/${encodeURIComponent(name)}`, {
-      method: 'PUT',
-      body: JSON.stringify(body),
-    }),
-  remove: (name: string) =>
-    apiRequest<void>(`/api/pools/${encodeURIComponent(name)}`, { method: 'DELETE' }),
+  list: (tenant: ConsoleTenant) => apiRequest<PoolListResponse>(poolPath(tenant)),
+  get: (tenant: ConsoleTenant, name: string) => apiRequest<PoolItem>(poolPath(tenant, name)),
+  create: (tenant: ConsoleTenant, body: PoolUpsertRequest) =>
+    apiRequest<PoolItem>(poolPath(tenant), { method: 'POST', body: JSON.stringify(body) }),
+  update: (tenant: ConsoleTenant, name: string, body: PoolUpsertRequest) =>
+    apiRequest<PoolItem>(poolPath(tenant, name), { method: 'PUT', body: JSON.stringify(body) }),
+  remove: (tenant: ConsoleTenant, name: string) =>
+    apiRequest<void>(poolPath(tenant, name), { method: 'DELETE' }),
 };
 
 export const platformApi = {

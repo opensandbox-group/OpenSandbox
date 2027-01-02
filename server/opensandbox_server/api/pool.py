@@ -204,7 +204,8 @@ def list_pools(
     """
     List all pre-warmed resource pools.
 
-    Returns all Pool resources in the configured namespace.
+    Returns Pool resources in the authenticated tenant's namespace.
+    When no tenant is authenticated, returns pools in the configured namespace.
     """
     pool_service = _get_pool_service()
     return pool_service.list_pools()

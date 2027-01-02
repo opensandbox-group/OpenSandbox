@@ -369,7 +369,7 @@ api_keys = ["key-beta"]
         self.assertEqual(stats.status_code, 200)
         self.assertEqual(stats.json()["runningCount"], 201)
 
-    def test_pool_proxy_falls_back_when_the_first_key_is_rejected(self) -> None:
+    def test_pool_proxy_pins_the_selected_tenant_during_key_rotation(self) -> None:
         import httpx
 
         from app import lifecycle
@@ -378,14 +378,14 @@ api_keys = ["key-beta"]
         path.write_text(
             """
 [[tenants]]
-name = "old"
-namespace = "ns-old"
-api_keys = ["revoked"]
+name = "alpha"
+namespace = "ns-a"
+api_keys = ["retired-a", "current-a"]
 
 [[tenants]]
-name = "new"
-namespace = "ns-new"
-api_keys = ["live"]
+name = "beta"
+namespace = "ns-b"
+api_keys = ["current-b"]
 """.lstrip(),
             encoding="utf-8",
         )
@@ -394,9 +394,9 @@ api_keys = ["live"]
         async def request(method, url, **kwargs):  # type: ignore[no-untyped-def]
             key = (kwargs.get("headers") or {}).get("OPEN-SANDBOX-API-KEY")
             seen.append(str(key))
-            if key == "revoked":
+            if key == "retired-a" or (key == "current-a" and method != "GET"):
                 return httpx.Response(401, json={"code": "UNAUTHORIZED", "message": "revoked"})
-            return httpx.Response(200, json={"items": [{"name": "pool-a"}]})
+            return httpx.Response(200, json={"items": [{"name": "shared"}]})
 
         settings = get_settings()
         name = settings.bff_session_cookie_name
@@ -405,11 +405,28 @@ api_keys = ["live"]
             with TestClient(app) as client:
                 client.cookies.set(name, _admin_cookie())
                 with unittest.mock.patch.object(lifecycle._shared_client, "request", request):
-                    listed = client.get("/api/pools")
+                    scope = {"tenant": "alpha", "namespace": "ns-a"}
+                    listed = client.get("/api/pools", params=scope)
+                    self.assertEqual(listed.json()["items"], [{"name": "shared"}])
+                    self.assertEqual(seen, ["retired-a", "current-a"])
+                    for method, target, body in [
+                        ("GET", "/api/pools/shared", None),
+                        ("POST", "/api/pools", {"name": "shared"}),
+                        ("PUT", "/api/pools/shared", {}),
+                        ("DELETE", "/api/pools/shared", None),
+                    ]:
+                        with self.subTest(method=method):
+                            seen.clear()
+                            response = client.request(method, target, params=scope, json=body)
+                            self.assertEqual(response.status_code, 200 if method == "GET" else 403)
+                            self.assertEqual(seen, ["retired-a", "current-a"])
+                    seen.clear()
+                    missing = client.delete("/api/pools/shared")
+                    stale = client.delete("/api/pools/shared", params={"tenant": "alpha", "namespace": "ns-b"})
+                    self.assertEqual(missing.status_code, 422)
+                    self.assertEqual(stale.status_code, 409)
+                    self.assertEqual(seen, [])
         clear_tenant_cache()
-        self.assertEqual(listed.status_code, 200)
-        self.assertEqual(listed.json()["items"][0]["name"], "pool-a")
-        self.assertEqual(seen, ["revoked", "live"])
 
 
 if __name__ == "__main__":
