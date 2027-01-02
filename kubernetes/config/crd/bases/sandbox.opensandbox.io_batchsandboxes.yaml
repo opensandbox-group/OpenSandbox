@@ -163,6 +163,16 @@ spec:
                 description: "\tAllocated is the number of actual scheduled Pod"
                 format: int32
                 type: integer
+              completedPodIndexes:
+                description: |-
+                  CompletedPodIndexes records the indexes of dedicated replica Pods whose main container
+                  has exited cleanly. A recorded index stays completed after its Pod is removed, so the
+                  controller neither re-runs it nor treats a missing replica as completed. Pooled
+                  sandboxes leave this field empty because their Pods can be released individually.
+                items:
+                  format: int32
+                  type: integer
+                type: array
               conditions:
                 description: Conditions records lifecycle and operational state details.
                 items:

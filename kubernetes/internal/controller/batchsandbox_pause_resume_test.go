@@ -205,6 +205,32 @@ func TestScaleBatchSandboxRestoresMetadataLabelOverrides(t *testing.T) {
 	assert.Equal(t, "keep", pod.Labels["unrelated"])
 }
 
+func TestScaleBatchSandboxSkipsCompletedReplicaIndexes(t *testing.T) {
+	bs := &sandboxv1alpha1.BatchSandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "completed-skip-scale", Namespace: "default", UID: "completed-skip-scale-uid",
+		},
+		Spec: sandboxv1alpha1.BatchSandboxSpec{
+			Replicas: ptr.To(int32(2)),
+			Template: &corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "img"}}},
+			},
+		},
+		Status: sandboxv1alpha1.BatchSandboxStatus{CompletedPodIndexes: []int32{0}},
+	}
+	r := newTestReconciler(bs)
+	require.NoError(t, r.scaleBatchSandbox(context.Background(), bs, bs.Spec.Template, nil))
+
+	ctx := context.Background()
+	completed := &corev1.Pod{}
+	err := r.Get(ctx, types.NamespacedName{Namespace: "default", Name: "completed-skip-scale-0"}, completed)
+	require.True(t, apierrors.IsNotFound(err), "a completed replica index must not be recreated, got err=%v", err)
+
+	replacement := &corev1.Pod{}
+	require.NoError(t, r.Get(ctx, types.NamespacedName{Namespace: "default", Name: "completed-skip-scale-1"}, replacement))
+	assert.Equal(t, "1", replacement.Labels[labelBatchSandboxPodIndexKey])
+}
+
 func TestDispatchPauseResume_MetadataOnlyUpdateAfterFailedPause(t *testing.T) {
 	// The server stores runtime Pod-label overrides in metadata rather than
 	// spec.template, so the generation stays acknowledged after a failed
@@ -2626,8 +2652,11 @@ func TestBuildRuntimeView_OnFailureCleanExitCompletes(t *testing.T) {
 }
 
 func TestBuildRuntimeView_MultiReplicaCompletionRequiresAllPods(t *testing.T) {
-	// One finished replica must not complete a multi-replica sandbox while its
-	// sibling is still running; the sandbox stays Succeed until every pod is done.
+	bs := &sandboxv1alpha1.BatchSandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-bs", Namespace: "default"},
+		Spec:       sandboxv1alpha1.BatchSandboxSpec{Replicas: ptr.To(int32(2))},
+		Status:     sandboxv1alpha1.BatchSandboxStatus{Phase: sandboxv1alpha1.BatchSandboxPhaseSucceed},
+	}
 	completedPod := completedMainContainerPod("sbx-0", nil)
 	runningReadyPod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "sbx-1", Namespace: "default"},
@@ -2653,27 +2682,85 @@ func TestBuildRuntimeView_MultiReplicaCompletionRequiresAllPods(t *testing.T) {
 	}
 
 	t.Run("partial completion keeps the sandbox running", func(t *testing.T) {
-		bs := &sandboxv1alpha1.BatchSandbox{
-			ObjectMeta: metav1.ObjectMeta{Name: "test-bs", Namespace: "default"},
-			Status:     sandboxv1alpha1.BatchSandboxStatus{Phase: sandboxv1alpha1.BatchSandboxPhaseSucceed},
-		}
-
 		view := buildRuntimeView(bs, []*corev1.Pod{completedPod, runningReadyPod})
 
 		assert.Equal(t, sandboxv1alpha1.BatchSandboxPhaseSucceed, view.status.Phase,
 			"a single finished replica must not complete the whole sandbox")
+		assert.Equal(t, []int32{0}, view.status.CompletedPodIndexes,
+			"the finished replica's index must be recorded before its Pod disappears")
+	})
+
+	t.Run("waits for a missing replica", func(t *testing.T) {
+		view := buildRuntimeView(bs, []*corev1.Pod{completedPod})
+		assert.Equal(t, sandboxv1alpha1.BatchSandboxPhasePending, view.status.Phase)
+		assert.Nil(t, findReadyCondition(view.status.Conditions))
+		assert.Equal(t, []int32{0}, view.status.CompletedPodIndexes)
+	})
+
+	t.Run("a recorded completed replica counts after its Pod disappears", func(t *testing.T) {
+		first := buildRuntimeView(bs, []*corev1.Pod{completedPod, runningReadyPod})
+		assert.Equal(t, sandboxv1alpha1.BatchSandboxPhaseSucceed, first.status.Phase)
+		require.Equal(t, []int32{0}, first.status.CompletedPodIndexes)
+
+		next := bs.DeepCopy()
+		next.Status = *first.status
+		view := buildRuntimeView(next, []*corev1.Pod{completedMainContainerPod("sbx-1", nil)})
+
+		assert.Equal(t, sandboxv1alpha1.BatchSandboxPhaseCompleted, view.status.Phase,
+			"a finished replica must stay completed after its Pod is removed")
+		assert.Equal(t, []int32{0, 1}, view.status.CompletedPodIndexes)
+	})
+
+	t.Run("all recorded replicas complete without Pods", func(t *testing.T) {
+		recorded := bs.DeepCopy()
+		recorded.Status.CompletedPodIndexes = []int32{0, 1}
+
+		view := buildRuntimeView(recorded, nil)
+
+		assert.Equal(t, sandboxv1alpha1.BatchSandboxPhaseCompleted, view.status.Phase)
+		ready := findReadyCondition(view.status.Conditions)
+		require.NotNil(t, ready, "expected Ready condition")
+		assert.Equal(t, "Completed", ready.Reason)
+		assert.Contains(t, ready.Message, "All 2 dedicated replicas completed")
+	})
+
+	t.Run("a running Pod at a recorded index blocks completion", func(t *testing.T) {
+		recorded := bs.DeepCopy()
+		recorded.Status.CompletedPodIndexes = []int32{0}
+
+		view := buildRuntimeView(recorded, []*corev1.Pod{runningReadyPod})
+
+		assert.NotEqual(t, sandboxv1alpha1.BatchSandboxPhaseCompleted, view.status.Phase,
+			"an observed, unfinished Pod at a recorded index must keep the sandbox running")
+	})
+
+	t.Run("a surplus pod cannot stand in for a missing index", func(t *testing.T) {
+		view := buildRuntimeView(bs, []*corev1.Pod{completedPod, completedMainContainerPod("sbx-2", nil)})
+		assert.Equal(t, sandboxv1alpha1.BatchSandboxPhasePending, view.status.Phase)
+	})
+
+	t.Run("pod order does not matter", func(t *testing.T) {
+		view := buildRuntimeView(bs, []*corev1.Pod{completedMainContainerPod("sbx-1", nil), completedPod})
+
+		assert.Equal(t, sandboxv1alpha1.BatchSandboxPhaseCompleted, view.status.Phase,
+			"completion must not depend on callers passing pods in index order")
 	})
 
 	t.Run("all replicas completed converges to Completed", func(t *testing.T) {
-		bs := &sandboxv1alpha1.BatchSandbox{
-			ObjectMeta: metav1.ObjectMeta{Name: "test-bs", Namespace: "default"},
-			Status:     sandboxv1alpha1.BatchSandboxStatus{Phase: sandboxv1alpha1.BatchSandboxPhaseSucceed},
-		}
 		second := completedMainContainerPod("sbx-1", nil)
 
 		view := buildRuntimeView(bs, []*corev1.Pod{completedPod, second})
 
 		assert.Equal(t, sandboxv1alpha1.BatchSandboxPhaseCompleted, view.status.Phase)
+		assert.Equal(t, []int32{0, 1}, view.status.CompletedPodIndexes)
+	})
+
+	t.Run("pooled pods can be released individually", func(t *testing.T) {
+		pooled := bs.DeepCopy()
+		pooled.Spec.PoolRef = "warm"
+		view := buildRuntimeView(pooled, []*corev1.Pod{completedMainContainerPod("warm-abc", nil)})
+		assert.Equal(t, sandboxv1alpha1.BatchSandboxPhaseCompleted, view.status.Phase)
+		assert.Nil(t, view.status.CompletedPodIndexes)
 	})
 }
 

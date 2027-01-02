@@ -168,6 +168,11 @@ func (in *BatchSandboxStatus) DeepCopyInto(out *BatchSandboxStatus) {
 		*out = make([]string, len(*in))
 		copy(*out, *in)
 	}
+	if in.CompletedPodIndexes != nil {
+		in, out := &in.CompletedPodIndexes, &out.CompletedPodIndexes
+		*out = make([]int32, len(*in))
+		copy(*out, *in)
+	}
 	if in.Conditions != nil {
 		in, out := &in.Conditions, &out.Conditions
 		*out = make([]BatchSandboxCondition, len(*in))

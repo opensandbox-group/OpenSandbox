@@ -32,6 +32,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	sandboxv1alpha1 "github.com/alibaba/OpenSandbox/sandbox-k8s/apis/sandbox/v1alpha1"
+	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/controller/strategy"
 	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/utils"
 )
 
@@ -371,25 +372,82 @@ func terminatedMainContainerCompletion(pod *corev1.Pod) (string, bool) {
 	return "", false
 }
 
-// summarizePodCompletions reports whether every observed pod's main container
-// completed successfully (with at least one pod observed). With multiple
-// replicas a single finished pod must not complete the whole sandbox while its
-// siblings are still running or starting. Failure detection always runs first
-// (see applySteadyRuntimePhase), so this only classifies workloads with no
-// observed failures.
-func summarizePodCompletions(pods []*corev1.Pod) (string, bool) {
-	if len(pods) == 0 {
+// mergeCompletedPodIndexes combines the persisted completed replica indexes with
+// the indexes of dedicated Pods whose main container has just exited cleanly.
+// Recording the index keeps a finished replica counted as completed after its
+// Pod is removed, so it is neither replaced nor re-run.
+func mergeCompletedPodIndexes(existing []int32, pods []*corev1.Pod) []int32 {
+	completed := sets.New[int32](existing...)
+	for _, pod := range pods {
+		if _, ok := terminatedMainContainerCompletion(pod); !ok {
+			continue
+		}
+		index, err := parseIndex(pod)
+		if err != nil || index < 0 {
+			continue
+		}
+		completed.Insert(int32(index))
+	}
+	if completed.Len() == 0 {
+		return nil
+	}
+	return sets.List(completed)
+}
+
+// summarizePodCompletions reports whether the workload has finished. A
+// dedicated BatchSandbox must account for every desired replica index: an
+// observed Pod must have completed, and an index whose Pod is gone counts only
+// when a previous reconcile recorded it in status.CompletedPodIndexes. Pooled
+// Pods can be released individually, so they keep the all-observed-Pods rule.
+func summarizePodCompletions(batchSbx *sandboxv1alpha1.BatchSandbox, status *sandboxv1alpha1.BatchSandboxStatus, pods []*corev1.Pod) (string, bool) {
+	message := ""
+	if strategy.NewPoolStrategy(batchSbx).IsPooledMode() {
+		if len(pods) == 0 {
+			return "", false
+		}
+		for i, pod := range pods {
+			podMessage, completed := terminatedMainContainerCompletion(pod)
+			if !completed {
+				return "", false
+			}
+			if i == 0 {
+				message = podMessage
+			}
+		}
+		return message, true
+	}
+
+	required := int(ptr.Deref(batchSbx.Spec.Replicas, 1))
+	if required <= 0 {
 		return "", false
 	}
-	message := ""
-	for i, pod := range pods {
+	completedIndexes := sets.New[int]()
+	for _, index := range status.CompletedPodIndexes {
+		if index >= 0 && int(index) < required {
+			completedIndexes.Insert(int(index))
+		}
+	}
+	for _, pod := range pods {
 		podMessage, completed := terminatedMainContainerCompletion(pod)
 		if !completed {
 			return "", false
 		}
-		if i == 0 {
+		index, err := parseIndex(pod)
+		if err != nil || index < 0 {
+			return "", false
+		}
+		completedIndexes.Insert(index)
+		if message == "" {
 			message = podMessage
 		}
+	}
+	for i := 0; i < required; i++ {
+		if !completedIndexes.Has(i) {
+			return "", false
+		}
+	}
+	if message == "" {
+		message = fmt.Sprintf("All %d dedicated replicas completed", required)
 	}
 	return message, true
 }
@@ -476,6 +534,9 @@ func buildRuntimeView(batchSbx *sandboxv1alpha1.BatchSandbox, pods []*corev1.Pod
 	newStatus.Replicas = 0
 	newStatus.Allocated = 0
 	newStatus.Ready = 0
+	if !strategy.NewPoolStrategy(batchSbx).IsPooledMode() {
+		newStatus.CompletedPodIndexes = mergeCompletedPodIndexes(newStatus.CompletedPodIndexes, pods)
+	}
 
 	ipList := make([]string, len(pods))
 	for i, pod := range pods {
@@ -493,7 +554,7 @@ func buildRuntimeView(batchSbx *sandboxv1alpha1.BatchSandbox, pods []*corev1.Pod
 	case sandboxv1alpha1.BatchSandboxPhasePausing, sandboxv1alpha1.BatchSandboxPhasePaused:
 		// Keep lifecycle-owned stable phases unchanged.
 	case sandboxv1alpha1.BatchSandboxPhaseResuming:
-		applyResumingRuntimePhase(newStatus, pods)
+		applyResumingRuntimePhase(batchSbx, newStatus, pods)
 	default:
 		applySteadyRuntimePhase(batchSbx, newStatus, pods)
 	}
@@ -527,7 +588,7 @@ func isResumeInFlight(batchSbx *sandboxv1alpha1.BatchSandbox) bool {
 		batchSbx.Spec.Pause != nil && !*batchSbx.Spec.Pause
 }
 
-func applyResumingRuntimePhase(status *sandboxv1alpha1.BatchSandboxStatus, pods []*corev1.Pod) {
+func applyResumingRuntimePhase(batchSbx *sandboxv1alpha1.BatchSandbox, status *sandboxv1alpha1.BatchSandboxStatus, pods []*corev1.Pod) {
 	if summary, hasFailures := summarizePodFailures(pods); hasFailures {
 		setConditionInStatus(status, sandboxv1alpha1.BatchSandboxConditionResumeFailed, sandboxv1alpha1.ConditionTrue, summary.primaryReason, summary.message(true))
 		setConditionInStatus(status, sandboxv1alpha1.BatchSandboxConditionPodFailed, sandboxv1alpha1.ConditionTrue, summary.primaryReason, summary.message(false))
@@ -546,7 +607,7 @@ func applyResumingRuntimePhase(status *sandboxv1alpha1.BatchSandboxStatus, pods 
 	// A restored workload whose main container already exited cleanly (before the
 	// pod ever became Ready again) is finished: converge to the sticky Completed
 	// phase instead of staying in Resuming until expireTime.
-	if message, completed := summarizePodCompletions(pods); completed {
+	if message, completed := summarizePodCompletions(batchSbx, status, pods); completed {
 		status.Phase = sandboxv1alpha1.BatchSandboxPhaseCompleted
 		status.FailedPodUIDs = nil
 		recordCompletedReadyCondition(status, message)
@@ -602,7 +663,7 @@ func applySteadyRuntimePhase(batchSbx *sandboxv1alpha1.BatchSandbox, status *san
 	// precedence and converges to Failed. A clean exit of the main container under
 	// restartPolicy=Never is final: converge to the sticky Completed phase within
 	// one reconcile instead of regressing to Pending until expireTime.
-	if message, completed := summarizePodCompletions(pods); completed {
+	if message, completed := summarizePodCompletions(batchSbx, status, pods); completed {
 		status.Phase = sandboxv1alpha1.BatchSandboxPhaseCompleted
 		status.FailedPodUIDs = nil
 		recordCompletedReadyCondition(status, message)

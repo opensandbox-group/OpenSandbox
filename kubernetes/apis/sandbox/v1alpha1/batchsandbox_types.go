@@ -201,6 +201,13 @@ type BatchSandboxStatus struct {
 	// +optional
 	FailedPodUIDs []string `json:"failedPodUIDs,omitempty"`
 
+	// CompletedPodIndexes records the indexes of dedicated replica Pods whose main container
+	// has exited cleanly. A recorded index stays completed after its Pod is removed, so the
+	// controller neither re-runs it nor treats a missing replica as completed. Pooled
+	// sandboxes leave this field empty because their Pods can be released individually.
+	// +optional
+	CompletedPodIndexes []int32 `json:"completedPodIndexes,omitempty"`
+
 	// Conditions records lifecycle and operational state details.
 	// +optional
 	// +listType=map

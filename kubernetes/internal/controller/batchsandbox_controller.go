@@ -742,9 +742,14 @@ func (r *BatchSandboxReconciler) scaleBatchSandbox(ctx context.Context, batchSan
 			return nil
 		}
 	}
-	// TODO consider supply Pods if Pods is deleted unexpectedly
+	// A completed dedicated replica is not replaced after its Pod is removed:
+	// re-running finished work could duplicate external side effects.
+	completedIndexes := sets.New[int32](batchSandbox.Status.CompletedPodIndexes...)
 	var needCreateIndex []int
 	for i := 0; i < int(*batchSandbox.Spec.Replicas); i++ {
+		if completedIndexes.Has(int32(i)) {
+			continue
+		}
 		_, ok := indexedPodMap[i]
 		if !ok {
 			needCreateIndex = append(needCreateIndex, i)
