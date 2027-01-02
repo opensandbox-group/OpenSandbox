@@ -27,6 +27,13 @@ import (
 // Only pre-forward wake timeouts carry this marker; upstream responses must never forge it.
 var WakeMarkerHeader = http.CanonicalHeaderKey("OpenSandbox-Wake")
 
+// RouteRefusedHeader marks a 503 rewritten from a Fastlet Proxy stale-route
+// refusal that could not be replayed: the request never reached the sandbox,
+// so even a POST is safe to retry. Gateway-owned like WakeMarkerHeader.
+var RouteRefusedHeader = http.CanonicalHeaderKey("OpenSandbox-Route-Refused")
+
+const RouteRefusedPreForward = "pre-forward"
+
 const (
 	WakeMarkerExpired  = "expired"
 	WakeTimeoutCode    = "sandbox_wake_timeout"
@@ -86,8 +93,10 @@ func respondWakeTimeout(w http.ResponseWriter, r *http.Request, err error) bool 
 func stripWakeMarkerObserver() func(*http.Response) {
 	return func(response *http.Response) {
 		response.Header.Del(WakeMarkerHeader)
+		response.Header.Del(RouteRefusedHeader)
 		if response.Trailer != nil {
 			response.Trailer.Del(WakeMarkerHeader)
+			response.Trailer.Del(RouteRefusedHeader)
 		}
 		if response.Body != nil {
 			response.Body = &trailerStripper{ReadCloser: response.Body, resp: response}
@@ -104,6 +113,7 @@ func (t *trailerStripper) Read(p []byte) (int, error) {
 	n, err := t.ReadCloser.Read(p)
 	if err == io.EOF && t.resp.Trailer != nil {
 		t.resp.Trailer.Del(WakeMarkerHeader)
+		t.resp.Trailer.Del(RouteRefusedHeader)
 	}
 	return n, err
 }

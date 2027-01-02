@@ -727,6 +727,9 @@ func (p *Proxy) upstreamResponseObserver(target sandbox.EndpointTarget, expected
 		response.StatusCode = http.StatusServiceUnavailable
 		response.Status = fmt.Sprintf("%d %s", http.StatusServiceUnavailable, http.StatusText(http.StatusServiceUnavailable))
 		response.Header.Set("Retry-After", "1")
+		if stale {
+			response.Header.Set(RouteRefusedHeader, RouteRefusedPreForward)
+		}
 	}
 }
 

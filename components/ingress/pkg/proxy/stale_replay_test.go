@@ -151,3 +151,45 @@ func TestProxyReplaysRefusedPostWithoutWaker(t *testing.T) {
 		})
 	}
 }
+
+func TestProxyMarksUnreplayedStaleRouteRefusal(t *testing.T) {
+	var hits hitCounter
+	backend := refusingBackend(t, &hits, 2, http.StatusForbidden, "credential_rejected", "hello")
+	defer backend.Close()
+	provider := &scriptedWakeProvider{responses: []resolveAttempt{{info: cachedFsbInfo(backend.URL)}}}
+
+	response := serveStale(newStaleTestProxy(provider), http.MethodPost, "hello")
+
+	require.Equal(t, http.StatusServiceUnavailable, response.Code)
+	require.Equal(t, RouteRefusedPreForward, response.Header().Get(RouteRefusedHeader))
+	require.Empty(t, response.Header().Get(sandbox.FastSandboxProxyError))
+}
+
+func TestProxyDoesNotMarkUpstreamUnavailable(t *testing.T) {
+	var hits hitCounter
+	backend := refusingBackend(t, &hits, 1, http.StatusBadGateway, "upstream_unavailable", "hello")
+	defer backend.Close()
+	provider := &scriptedWakeProvider{responses: []resolveAttempt{{info: cachedFsbInfo(backend.URL)}}}
+
+	response := serveStale(newStaleTestProxy(provider), http.MethodPost, "hello")
+
+	require.Equal(t, http.StatusServiceUnavailable, response.Code)
+	require.Empty(t, response.Header().Get(RouteRefusedHeader))
+}
+
+func TestProxyStripsRouteRefusedMarkerFromUpstream(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set(RouteRefusedHeader, RouteRefusedPreForward)
+		w.Header().Set("Trailer", RouteRefusedHeader)
+		_, _ = w.Write([]byte("app"))
+		w.Header().Set(RouteRefusedHeader, RouteRefusedPreForward)
+	}))
+	defer backend.Close()
+	provider := &scriptedWakeProvider{responses: []resolveAttempt{{info: cachedFsbInfo(backend.URL)}}}
+
+	response := serveStale(newStaleTestProxy(provider), http.MethodGet, "")
+
+	require.Equal(t, http.StatusOK, response.Code)
+	require.Empty(t, response.Header().Get(RouteRefusedHeader))
+	require.Empty(t, response.Result().Trailer.Get(RouteRefusedHeader))
+}
