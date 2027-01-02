@@ -397,3 +397,62 @@ func TestUploadFileRejectsRedirectThatDowngradesMethod(t *testing.T) {
 	require.True(t, strings.Contains(err.Error(), "refusing 302 redirect that would change POST to GET"), err.Error())
 	require.Equal(t, int32(0), targetCalls.Load())
 }
+
+func TestUnfollowedWriteRedirect(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		delay  int
+	}{{http.StatusFound, 0}, {http.StatusTemporaryRedirect, 5}} {
+		status := tc.status
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				w.Header().Set("Location", "/other")
+				w.Header().Set("Retry-After", fmt.Sprint(tc.delay))
+				w.Header().Set("X-Request-ID", "unfollowed")
+				w.WriteHeader(status)
+				_, _ = io.WriteString(w, "{}")
+			}))
+			defer server.Close()
+			client := NewExecdClient(server.URL, "", WithHTTPClient(&http.Client{
+				CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+			}))
+			ctx := context.Background()
+			check := func(err error) {
+				t.Helper()
+				var apiErr *APIError
+				require.ErrorAs(t, err, &apiErr)
+				require.Equal(t, status, apiErr.StatusCode)
+				require.Equal(t, "unfollowed", apiErr.RequestID)
+				require.True(t, apiErr.RetryAfterPresent)
+				require.Equal(t, time.Duration(tc.delay)*time.Second, apiErr.RetryAfter)
+			}
+			check(client.CreateDirectory(ctx, "/work", 755))
+			_, err := client.CreateSession(ctx)
+			check(err)
+			require.Equal(t, int32(2), calls.Load())
+		})
+	}
+}
+
+func TestUnfollowedWriteRedirectDoesNotWaitForBody(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusTemporaryRedirect)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+	client := NewClient(server.URL, "", "")
+	for _, method := range []string{http.MethodPut, http.MethodPatch, http.MethodDelete} {
+		t.Run(method, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			err := client.doRequest(ctx, method, "/write", nil, nil)
+			var apiErr *APIError
+			require.ErrorAs(t, err, &apiErr)
+			require.Equal(t, http.StatusTemporaryRedirect, apiErr.StatusCode)
+			require.NoError(t, ctx.Err())
+		})
+	}
+}
