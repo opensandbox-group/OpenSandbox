@@ -395,6 +395,26 @@ func TestPTYWS_ViewerFlushesOutputBeforeExit(t *testing.T) {
 	require.Equal(t, "exit", f.Type)
 }
 
+// TestPTYWS_ViewerExitNotBlockedByBackgroundChild checks that a background child
+// that keeps stdout open after the shell exits does not hold back the exit frame.
+func TestPTYWS_ViewerExitNotBlockedByBackgroundChild(t *testing.T) {
+	requireBash(t)
+	srv := newPTYTestServer(t)
+	defer srv.Close()
+
+	id := ptyCreateSession(t, srv)
+	holder := wsDialPTY(t, srv.URL, "/pty/"+id+"/ws", "pty=0")
+	ptyWaitFrame(t, holder, "connected", 10*time.Second)
+	viewer := wsDialPTY(t, srv.URL, "/pty/"+id+"/ws", "mode=viewer")
+	ptyWaitFrame(t, viewer, "connected", 10*time.Second)
+
+	ptyWriteStdin(t, holder, "sleep 12 & printf viewer_exit_marker; exit 3\n")
+	ptyOutputContains(t, viewer, "viewer_exit_marker", 5*time.Second)
+	f := ptyWaitFrame(t, viewer, "exit", 7*time.Second)
+	require.NotNil(t, f.ExitCode)
+	require.Equal(t, 3, *f.ExitCode)
+}
+
 func TestPTYWS_ViewerDisconnectDoesNotAffectSessionOrOtherViewers(t *testing.T) {
 	requireBash(t)
 	srv := newPTYTestServer(t)
@@ -606,7 +626,7 @@ func TestPTYWS_HolderPipeModeFlushesOutputBeforeExit(t *testing.T) {
 
 // TestPTYWS_HolderExitNotBlockedByUnfinishedOutput verifies that a pipe that never
 // reaches EOF after the process exits (for example one held open by a background
-// child) delays the exit frame by at most ptyHolderOutputDrainTimeout.
+// child) delays the exit frame by at most ptyOutputDrainTimeout.
 func TestPTYWS_HolderExitNotBlockedByUnfinishedOutput(t *testing.T) {
 	session := newExitedPipePTYSession()
 	srv := newFakePTYSessionServer(t, session)
@@ -615,7 +635,7 @@ func TestPTYWS_HolderExitNotBlockedByUnfinishedOutput(t *testing.T) {
 	ptyWaitFrame(t, conn, "connected", 5*time.Second)
 
 	close(session.doneCh)
-	f := ptyWaitFrame(t, conn, "exit", ptyHolderOutputDrainTimeout+5*time.Second)
+	f := ptyWaitFrame(t, conn, "exit", ptyOutputDrainTimeout+5*time.Second)
 	require.NotNil(t, f.ExitCode)
 	require.Equal(t, 0, *f.ExitCode)
 }
