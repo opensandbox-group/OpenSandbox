@@ -104,7 +104,17 @@ func TestMain(m *testing.M) {
 // childCmd builds the args needed to re-invoke the test binary in a given
 // child mode. The supervisor sees this as a normal external command.
 func childCmd(mode string, extraEnv ...string) (cmd string, args []string, env []string) {
-	env = append(os.Environ(), childModeEnv+"="+mode)
+	// Under go test -race the detector has the child sleep a second before it
+	// exits, past the budget of the tests that time a run. The child has no
+	// reports to wait for, so it does not sleep; other GORACE options are kept.
+	env = make([]string, 0, len(os.Environ())+len(extraEnv)+2)
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "GORACE=") {
+			env = append(env, kv)
+		}
+	}
+	env = append(env, childModeEnv+"="+mode,
+		"GORACE="+strings.TrimSpace(os.Getenv("GORACE")+" atexit_sleep_ms=0"))
 	env = append(env, extraEnv...)
 	return os.Args[0], []string{"-test.run=TestMain"}, env
 }
