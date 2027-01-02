@@ -967,14 +967,6 @@
   border: 0;
 }
 
-/* ==========================================================================
-   Enterprise Light Theme (Landing Page Only)
-   Three-tier neutral surface stack:
-     Canvas:            #F8FAFC
-     Cards / Panels:    #FFFFFF  (1px solid #E2E8F0)
-     Code / Recessed:   #F1F5F9  (1px solid #CBD5E1)
-     Terminal Output:   #E2E8F0
-   ========================================================================== */
 html:not(.dark) .sandbox-home {
   --vp-c-bg: #F8FAFC;
   --vp-c-bg-alt: #F1F5F9;
