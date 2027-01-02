@@ -746,12 +746,16 @@ class SandboxModelConverter:
 
     @staticmethod
     def to_sandbox_endpoint(
-        api_endpoint: Endpoint, origin: str | None = None
+        api_endpoint: Endpoint,
+        *,
+        origin: str | None = None,
+        egress_routing: str | None = None,
     ) -> SandboxEndpoint:
         """Convert API Endpoint to domain SandboxEndpoint.
 
         ``origin`` carries the value of the OPEN-SANDBOX-ORIGIN response
-        header when the server provides it.
+        header when the server provides it, and ``egress_routing`` carries
+        OPEN-SANDBOX-EGRESS-ROUTING.
         """
         from opensandbox.api.lifecycle.types import Unset
         from opensandbox.models.sandboxes import SandboxEndpoint
@@ -763,6 +767,7 @@ class SandboxModelConverter:
             endpoint=api_endpoint.endpoint,
             headers=headers,
             origin=origin,
+            egress_routing=egress_routing,
         )
 
     @staticmethod

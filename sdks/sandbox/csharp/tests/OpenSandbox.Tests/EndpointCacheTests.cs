@@ -301,7 +301,8 @@ public class EndpointCacheTests
         {
             EndpointAddress = "host:8080",
             Headers = originalHeaders,
-            Origin = "origin-a"
+            Origin = "origin-a",
+            EgressRouting = EgressRouting.ControlPlane
         };
         cache.Put(key, original);
 
@@ -318,6 +319,7 @@ public class EndpointCacheTests
             Assert.Equal("host:8080", result!.EndpointAddress);
             Assert.Equal("original", result.Headers["X-Route"]);
             Assert.Equal("origin-a", result.Origin);
+            Assert.Equal(EgressRouting.ControlPlane, result.EgressRouting);
 
             // Mutate returned endpoint and backing dictionary.
             result.EndpointAddress = "mutated:8080";
@@ -338,7 +340,8 @@ public class EndpointCacheTests
         {
             EndpointAddress = "result:8080",
             Headers = fetchedHeaders,
-            Origin = "origin-1"
+            Origin = "origin-1",
+            EgressRouting = EgressRouting.ControlPlane
         };
         var fetchCount = 0;
 
@@ -369,6 +372,7 @@ public class EndpointCacheTests
             Assert.Equal("result:8080", r.EndpointAddress);
             Assert.Equal("secret", r.Headers["X-Token"]);
             Assert.Equal("origin-1", r.Origin);
+            Assert.Equal(EgressRouting.ControlPlane, r.EgressRouting);
 
             // Mutate this waiter's result; subsequent waiters in this loop must not observe it.
             r.EndpointAddress = $"waiter-{i}:8080";
@@ -382,6 +386,7 @@ public class EndpointCacheTests
         Assert.Equal("result:8080", cached.EndpointAddress);
         Assert.Equal("secret", cached.Headers["X-Token"]);
         Assert.Equal("origin-1", cached.Origin);
+        Assert.Equal(EgressRouting.ControlPlane, cached.EgressRouting);
 
         // Mutating the cache-hit result must not poison the next cache hit.
         cached.EndpointAddress = "hit-mutated:8080";

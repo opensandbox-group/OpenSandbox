@@ -128,11 +128,12 @@ type Sandbox struct {
 	id     string
 	config *ConnectionConfig
 
-	lifecycle *LifecycleClient
-	execd     *ExecdClient
-	egress    *EgressClient
-	origin    SandboxOrigin
-	mu        sync.Mutex
+	lifecycle     *LifecycleClient
+	execd         *ExecdClient
+	egress        *EgressClient
+	origin        SandboxOrigin
+	egressRouting EgressRouting
+	mu            sync.Mutex
 }
 
 // ID returns the sandbox identifier.
@@ -166,6 +167,16 @@ func (s *Sandbox) templateBacked() bool {
 	origin := s.origin
 	s.mu.Unlock()
 	return origin == SandboxOriginTemplate
+}
+
+// usesControlPlaneEgress reports whether egress policy operations should route
+// through the lifecycle control plane (/sandboxes/{id}/networkpolicy) rather
+// than a sandbox-side egress sidecar on port 18080.
+func (s *Sandbox) usesControlPlaneEgress() bool {
+	s.mu.Lock()
+	origin, egressRouting := s.origin, s.egressRouting
+	s.mu.Unlock()
+	return origin == SandboxOriginTemplate || strings.EqualFold(string(egressRouting), string(EgressRoutingControlPlane))
 }
 
 // CreateSandbox creates a new sandbox and waits for it to be ready.
@@ -766,6 +777,9 @@ func (s *Sandbox) resolveExecd(ctx context.Context) error {
 	// Never overwrite locally known origin with a missing header.
 	if endpoint.Origin != "" {
 		s.origin = endpoint.Origin
+	}
+	if endpoint.EgressRouting != "" {
+		s.egressRouting = endpoint.EgressRouting
 	}
 
 	execdURL := s.config.RewriteEndpointURL(endpoint.Endpoint)

@@ -115,6 +115,12 @@ public static class Constants
     public const string SandboxOriginHeader = "OPEN-SANDBOX-ORIGIN";
 
     /// <summary>
+    /// Response header name declaring runtime egress policy routing mode
+    /// (see <see cref="Models.EgressRouting"/>).
+    /// </summary>
+    public const string EgressRoutingHeader = "OPEN-SANDBOX-EGRESS-ROUTING";
+
+    /// <summary>
     /// Gateway-owned OSEP-0024 wake marker header. The gateway strips it from
     /// every upstream response, so its presence on a 503 proves gateway
     /// origin: the request was parked and never forwarded, which is what

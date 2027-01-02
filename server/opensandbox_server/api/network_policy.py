@@ -34,6 +34,11 @@ def _fsb_service():
     return service
 
 
+def _uses_control_plane_egress(sandbox_id: str) -> bool:
+    uses_cp = getattr(lifecycle.sandbox_service, "uses_control_plane_egress_routing", None)
+    return callable(uses_cp) and uses_cp(sandbox_id) is True
+
+
 def _reject_in_forward_mode() -> None:
     """Forward mode (OSEP-0030) has no local policy to read, patch, or delete."""
     if is_egress_forward_mode(get_config().egress):
@@ -54,6 +59,8 @@ async def get_network_policy(request: Request, sandbox_id: str):
     _reject_in_forward_mode()
     if sandbox_id.startswith("fsb-"):
         return await asyncio.to_thread(_fsb_service().get_network_policy, sandbox_id)
+    if _uses_control_plane_egress(sandbox_id):
+        return await asyncio.to_thread(lifecycle.sandbox_service.get_network_policy, sandbox_id)
     return await _proxy_http_request(request, sandbox_id, 18080, "policy", internal=True)
 
 
@@ -63,6 +70,10 @@ async def patch_network_policy(request: Request, sandbox_id: str, rules: list[Ne
     _reject_in_forward_mode()
     if sandbox_id.startswith("fsb-"):
         return await asyncio.to_thread(_fsb_service().patch_network_policy, sandbox_id, rules)
+    if _uses_control_plane_egress(sandbox_id):
+        return await asyncio.to_thread(
+            lifecycle.sandbox_service.patch_network_policy, sandbox_id, rules
+        )
     return await _proxy_http_request(request, sandbox_id, 18080, "policy", internal=True)
 
 
@@ -72,4 +83,8 @@ async def delete_network_policy(request: Request, sandbox_id: str, targets: list
     _reject_in_forward_mode()
     if sandbox_id.startswith("fsb-"):
         return await asyncio.to_thread(_fsb_service().delete_network_policy_rules, sandbox_id, targets)
+    if _uses_control_plane_egress(sandbox_id):
+        return await asyncio.to_thread(
+            lifecycle.sandbox_service.delete_network_policy_rules, sandbox_id, targets
+        )
     return await _proxy_http_request(request, sandbox_id, 18080, "policy", internal=True)

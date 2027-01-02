@@ -21,6 +21,8 @@ from fastapi.testclient import TestClient
 from opensandbox_server.api import lifecycle
 from opensandbox_server.api.schema import Endpoint
 from opensandbox_server.services.constants import (
+    EGRESS_ROUTING_CONTROL_PLANE,
+    OPEN_SANDBOX_EGRESS_ROUTING_HEADER,
     OPEN_SANDBOX_INGRESS_HEADER,
     OPEN_SANDBOX_ORIGIN_HEADER,
     OPEN_SANDBOX_SECURE_ACCESS_HEADER,
@@ -71,11 +73,12 @@ def test_lifecycle_spec_page_size_bounds_match_the_server(client: TestClient) ->
         ), path
 
 
-def test_lifecycle_spec_names_the_origin_header_the_server_sends() -> None:
+def test_lifecycle_spec_names_the_origin_and_egress_routing_headers() -> None:
     spec = _load_lifecycle_spec()
     operation = spec["paths"]["/sandboxes/{sandboxId}/endpoints/{port}"]["get"]
 
     assert OPEN_SANDBOX_ORIGIN_HEADER in operation["responses"]["200"]["headers"]
+    assert OPEN_SANDBOX_EGRESS_ROUTING_HEADER in operation["responses"]["200"]["headers"]
 
 
 def test_get_endpoint_returns_service_result(
@@ -335,6 +338,7 @@ def test_get_endpoint_reports_template_runtime_source_for_fsb_ids(
     )
     assert fsb_response.status_code == 200
     assert fsb_response.headers["OPEN-SANDBOX-ORIGIN"] == "template"
+    assert fsb_response.headers[OPEN_SANDBOX_EGRESS_ROUTING_HEADER] == EGRESS_ROUTING_CONTROL_PLANE
 
     container_response = client.get(
         "/v1/sandboxes/sbx-001/endpoints/44772",
@@ -342,3 +346,35 @@ def test_get_endpoint_reports_template_runtime_source_for_fsb_ids(
     )
     assert container_response.status_code == 200
     assert "OPEN-SANDBOX-ORIGIN" not in container_response.headers
+    assert OPEN_SANDBOX_EGRESS_ROUTING_HEADER not in container_response.headers
+
+
+def test_get_endpoint_reports_control_plane_egress_without_forging_origin(
+    client: TestClient,
+    auth_headers: dict,
+    monkeypatch,
+) -> None:
+    class StubService:
+        @staticmethod
+        def uses_control_plane_egress_routing(sandbox_id: str) -> bool:
+            return sandbox_id == "sbx-kruise"
+
+        @staticmethod
+        def get_endpoint(sandbox_id: str, port: int, **kwargs) -> Endpoint:
+            return Endpoint(endpoint=f"{sandbox_id}-endpoint")
+
+    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+
+    response = client.get(
+        "/v1/sandboxes/sbx-kruise/endpoints/44772",
+        headers={**auth_headers, "Origin": "https://console.example.com"},
+    )
+    assert response.status_code == 200
+    assert OPEN_SANDBOX_ORIGIN_HEADER not in response.headers
+    assert response.headers[OPEN_SANDBOX_EGRESS_ROUTING_HEADER] == EGRESS_ROUTING_CONTROL_PLANE
+    exposed = {
+        item.strip().lower()
+        for item in response.headers.get("access-control-expose-headers", "").split(",")
+        if item.strip()
+    }
+    assert OPEN_SANDBOX_EGRESS_ROUTING_HEADER.lower() in exposed

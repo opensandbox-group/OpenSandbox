@@ -250,3 +250,25 @@ test("endpoints capture the OPEN-SANDBOX-ORIGIN response header", async () => {
   assert.equal(signed.origin, "template");
   assert.equal(unsigned.origin, undefined);
 });
+
+test("endpoints capture the OPEN-SANDBOX-EGRESS-ROUTING response header without setting origin", async () => {
+  const adapter = new SandboxesAdapter({
+    async GET(_path, _options) {
+      return {
+        data: { endpoint: "sandbox.internal:44772", headers: {} },
+        response: new Response(null, {
+          status: 200,
+          headers: { "open-sandbox-egress-routing": "control-plane" },
+        }),
+      };
+    },
+  });
+
+  const endpoint = await adapter.getSandboxEndpoint("sbx-cp", 44772);
+  const signed = await adapter.getSignedEndpoint("sbx-cp", 44772, 1800000000);
+
+  assert.equal(endpoint.origin, undefined);
+  assert.equal(endpoint.egressRouting, "control-plane");
+  assert.equal(signed.origin, undefined);
+  assert.equal(signed.egressRouting, "control-plane");
+});

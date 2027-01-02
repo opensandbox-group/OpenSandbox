@@ -39,6 +39,7 @@ from opensandbox_server.api.schema import (
     Endpoint,
     ListSandboxesRequest,
     ListSandboxesResponse,
+    NetworkRule,
     PatchSandboxMetadataRequest,
     RenewSandboxExpirationRequest,
     RenewSandboxExpirationResponse,
@@ -894,13 +895,42 @@ class KubernetesSandboxService(
             headers={"Retry-After": str(retry_after_seconds)},
         )
 
+    def _provider_manages_network_policy(self) -> bool:
+        return self.workload_provider.manages_network_policy() is True
+
     def _ensure_network_policy_support(self, request: CreateSandboxRequest) -> None:
         """
         Validate that network policy can be honored under the current runtime config.
 
-        This validates that egress.image is configured when network_policy is provided,
-        and that the secure runtime supports the iptables nat table needed by the sidecar.
+        When the workload provider manages network policies natively, sidecar-only
+        checks (egress.image, iptables nat table) are skipped, while sidecar-only
+        modes (credentialProxy, forward mode) are rejected cleanly.
         """
+        if self._provider_manages_network_policy():
+            if request.credential_proxy and request.credential_proxy.enabled:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail={
+                        "code": SandboxErrorCodes.INVALID_PARAMETER,
+                        "message": (
+                            "credentialProxy.enabled is not supported when the workload "
+                            "provider manages network policies without an egress sidecar."
+                        ),
+                    },
+                )
+            if is_egress_forward_mode(self.app_config.egress):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail={
+                        "code": SandboxErrorCodes.INVALID_PARAMETER,
+                        "message": (
+                            'egress.mode = "forward" is not supported when the workload '
+                            "provider manages network policies without an egress sidecar."
+                        ),
+                    },
+                )
+            return
+
         ensure_egress_configured(request.network_policy, self.app_config.egress)
         ensure_credential_proxy_configured(
             request.credential_proxy, request.network_policy, self.app_config.egress
@@ -1389,6 +1419,7 @@ class KubernetesSandboxService(
             )
             pool_manifest = validated_pool if isinstance(validated_pool, dict) else None
             self._ensure_network_policy_support(request)
+            provider_manages_policy = self._provider_manages_network_policy()
 
             tenant = get_current_tenant()
             resolved_ns = self._resolve_namespace()
@@ -1403,6 +1434,7 @@ class KubernetesSandboxService(
                 execd_token_factory=generate_execd_access_token,
                 sandbox_namespace=resolved_ns,
                 tenant_name=tenant.name if tenant is not None else None,
+                provider_manages_network_policy=provider_manages_policy,
             )
             if tenant is not None:
                 context.labels[SANDBOX_TENANT_LABEL] = tenant.name
@@ -1424,24 +1456,29 @@ class KubernetesSandboxService(
             # ValueError means preflight rejected without creating a CR; other failures need rollback before PVC cleanup.
             workload_left_alive = True
             try:
+                create_kwargs: Dict[str, Any] = {
+                    "sandbox_id": sandbox_id,
+                    "namespace": self._resolve_namespace(),
+                    "image_spec": request.image,
+                    "entrypoint": request.entrypoint,
+                    "env": context.sandbox_env,
+                    "resource_limits": context.resource_limits,
+                    "resource_requests": context.resource_requests or None,
+                    "labels": context.labels,
+                    "annotations": context.annotations or None,
+                    "expires_at": context.expires_at,
+                    "execd_image": self.execd_image,
+                    "extensions": request.extensions,
+                    "egress_settings": context.egress_settings,
+                    "volumes": request.volumes,
+                    "platform": request.platform,
+                    "egress_signing_private_pem": context.egress_signing_private_pem,
+                }
+                if provider_manages_policy:
+                    create_kwargs["network_policy"] = request.network_policy
                 workload_info = await _finish_kubernetes_write(
                     self.workload_provider.create_workload,
-                    sandbox_id=sandbox_id,
-                    namespace=self._resolve_namespace(),
-                    image_spec=request.image,
-                    entrypoint=request.entrypoint,
-                    env=context.sandbox_env,
-                    resource_limits=context.resource_limits,
-                    resource_requests=context.resource_requests or None,
-                    labels=context.labels,
-                    annotations=context.annotations or None,
-                    expires_at=context.expires_at,
-                    execd_image=self.execd_image,
-                    extensions=request.extensions,
-                    egress_settings=context.egress_settings,
-                    volumes=request.volumes,
-                    platform=request.platform,
-                    egress_signing_private_pem=context.egress_signing_private_pem,
+                    **create_kwargs,
                 )
                 context.egress_signing_private_pem = None
             except ValueError:
@@ -2266,3 +2303,62 @@ class KubernetesSandboxService(
                 },
             )
         return secure
+
+    def uses_control_plane_egress_routing(self, sandbox_id: str) -> bool:
+        return self._provider_manages_network_policy()
+
+    def _run_provider_network_policy_op(
+        self,
+        action: str,
+        sandbox_id: str,
+        fn,
+        *args: Any,
+    ) -> dict:
+        try:
+            ns = self._resolve_namespace_for_lookup(sandbox_id)
+            _get_owned_workload_or_404(self.workload_provider, ns, sandbox_id)
+            return fn(sandbox_id, ns, *args)
+        except HTTPException:
+            raise
+        except NotImplementedError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_501_NOT_IMPLEMENTED,
+                detail={
+                    "code": SandboxErrorCodes.API_NOT_SUPPORTED,
+                    "message": str(exc),
+                },
+            ) from exc
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "code": SandboxErrorCodes.INVALID_PARAMETER,
+                    "message": str(exc),
+                },
+            ) from exc
+        except Exception as exc:
+            logger.error(f"Error during {action} for {sandbox_id}: {exc}")
+            raise _build_k8s_api_error(action, exc) from exc
+
+    def get_network_policy(self, sandbox_id: str) -> dict:
+        return self._run_provider_network_policy_op(
+            "get network policy",
+            sandbox_id,
+            self.workload_provider.get_network_policy,
+        )
+
+    def patch_network_policy(self, sandbox_id: str, rules: list[NetworkRule]) -> dict:
+        return self._run_provider_network_policy_op(
+            "patch network policy",
+            sandbox_id,
+            self.workload_provider.patch_network_policy,
+            rules,
+        )
+
+    def delete_network_policy_rules(self, sandbox_id: str, targets: list[str]) -> dict:
+        return self._run_provider_network_policy_op(
+            "delete network policy rules",
+            sandbox_id,
+            self.workload_provider.delete_network_policy_rules,
+            targets,
+        )

@@ -35,6 +35,7 @@ import com.alibaba.opensandbox.sandbox.api.models.ResumeSandboxRequest
 import com.alibaba.opensandbox.sandbox.domain.exceptions.InvalidArgumentException
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.CreateTemplateRequest
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.CredentialProxyConfig
+import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.EgressRouting
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.IdlePolicy
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.NetworkPolicy
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.PagedSandboxInfos
@@ -720,7 +721,10 @@ internal class SandboxesAdapter(
                 val body =
                     success.data
                         ?: throw IllegalStateException("Sandbox endpoint response did not contain body")
-                body.toSandboxEndpoint(success.headers.extractSandboxOrigin())
+                body.toSandboxEndpoint(
+                    origin = success.headers.extractHeader(SandboxOrigin.HEADER_NAME),
+                    egressRouting = success.headers.extractHeader(EgressRouting.HEADER_NAME),
+                )
             }
             ResponseType.Informational, ResponseType.Redirection ->
                 throw UnsupportedOperationException("Client does not support informational/redirection responses.")
@@ -734,7 +738,7 @@ internal class SandboxesAdapter(
             }
         }
 
-    private fun Map<String, List<String>>.extractSandboxOrigin(): String? =
-        entries.firstOrNull { (key, _) -> key.equals(SandboxOrigin.HEADER_NAME, ignoreCase = true) }
+    private fun Map<String, List<String>>.extractHeader(headerName: String): String? =
+        entries.firstOrNull { (key, _) -> key.equals(headerName, ignoreCase = true) }
             ?.value?.firstOrNull()?.takeIf { it.isNotBlank() }
 }

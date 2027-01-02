@@ -57,6 +57,7 @@ class EndpointCache(
             endpoint = ep.endpoint,
             headers = ep.headers.toMap(),
             origin = ep.origin,
+            egressRouting = ep.egressRouting,
         )
 
     private class InflightEntry {

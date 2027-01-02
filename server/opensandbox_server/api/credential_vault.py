@@ -14,7 +14,7 @@ token rides along), preserving ``specs/egress-api.yaml`` semantics verbatim.
 import asyncio
 from urllib.parse import quote
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request, status
 from fastapi.responses import Response
 
 from opensandbox_server.api import lifecycle
@@ -65,6 +65,21 @@ def _reject_in_forward_mode() -> None:
         )
 
 
+def _reject_if_no_egress_sidecar(sandbox_id: str) -> None:
+    uses_cp = getattr(lifecycle.sandbox_service, "uses_control_plane_egress_routing", None)
+    if callable(uses_cp) and uses_cp(sandbox_id) is True:
+        raise HTTPException(
+            status_code=status.HTTP_501_NOT_IMPLEMENTED,
+            detail={
+                "code": SandboxErrorCodes.API_NOT_SUPPORTED,
+                "message": (
+                    "Credential Vault is not supported for sandboxes without a "
+                    "sandbox-side egress sidecar."
+                ),
+            },
+        )
+
+
 def _quote_segment(name: str) -> str:
     return quote(name, safe="")
 
@@ -77,6 +92,7 @@ async def create_credential_vault(
     _reject_in_forward_mode()
     if sandbox_id.startswith("fsb-"):
         return await asyncio.to_thread(_fsb_service().create_credential_vault, sandbox_id, body)
+    _reject_if_no_egress_sidecar(sandbox_id)
     return await _proxy_http_request(request, sandbox_id, 18080, "credential-vault", internal=True)
 
 
@@ -86,6 +102,7 @@ async def get_credential_vault(request: Request, sandbox_id: str):
     _reject_in_forward_mode()
     if sandbox_id.startswith("fsb-"):
         return await asyncio.to_thread(_fsb_service().get_credential_vault, sandbox_id)
+    _reject_if_no_egress_sidecar(sandbox_id)
     return await _proxy_http_request(request, sandbox_id, 18080, "credential-vault", internal=True)
 
 
@@ -97,6 +114,7 @@ async def patch_credential_vault(
     _reject_in_forward_mode()
     if sandbox_id.startswith("fsb-"):
         return await asyncio.to_thread(_fsb_service().patch_credential_vault, sandbox_id, body)
+    _reject_if_no_egress_sidecar(sandbox_id)
     return await _proxy_http_request(request, sandbox_id, 18080, "credential-vault", internal=True)
 
 
@@ -106,6 +124,7 @@ async def delete_credential_vault(request: Request, sandbox_id: str):
     if sandbox_id.startswith("fsb-"):
         await asyncio.to_thread(_fsb_service().delete_credential_vault, sandbox_id)
         return Response(status_code=204)
+    _reject_if_no_egress_sidecar(sandbox_id)
     return await _proxy_http_request(request, sandbox_id, 18080, "credential-vault", internal=True)
 
 
@@ -116,6 +135,7 @@ async def list_credential_vault_credentials(request: Request, sandbox_id: str):
         return await asyncio.to_thread(
             _fsb_service().list_credential_vault_credentials, sandbox_id
         )
+    _reject_if_no_egress_sidecar(sandbox_id)
     return await _proxy_http_request(
         request, sandbox_id, 18080, "credential-vault/credentials", internal=True
     )
@@ -130,6 +150,7 @@ async def get_credential_vault_credential(
         return await asyncio.to_thread(
             _fsb_service().get_credential_vault_credential, sandbox_id, credential_name
         )
+    _reject_if_no_egress_sidecar(sandbox_id)
     return await _proxy_http_request(
         request,
         sandbox_id,
@@ -144,6 +165,7 @@ async def list_credential_vault_bindings(request: Request, sandbox_id: str):
     _reject_in_forward_mode()
     if sandbox_id.startswith("fsb-"):
         return await asyncio.to_thread(_fsb_service().list_credential_vault_bindings, sandbox_id)
+    _reject_if_no_egress_sidecar(sandbox_id)
     return await _proxy_http_request(
         request, sandbox_id, 18080, "credential-vault/bindings", internal=True
     )
@@ -156,6 +178,7 @@ async def get_credential_vault_binding(request: Request, sandbox_id: str, bindin
         return await asyncio.to_thread(
             _fsb_service().get_credential_vault_binding, sandbox_id, binding_name
         )
+    _reject_if_no_egress_sidecar(sandbox_id)
     return await _proxy_http_request(
         request,
         sandbox_id,
