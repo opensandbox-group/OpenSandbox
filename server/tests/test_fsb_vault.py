@@ -36,6 +36,7 @@ from kubernetes.client import V1APIResource, V1APIResourceList
 
 from opensandbox_server.api import credential_vault, lifecycle
 from opensandbox_server.middleware.request_id import RequestIdMiddleware
+from opensandbox_server.services.constants import SandboxErrorCodes
 from opensandbox_server.services.fast_sandbox.fastpath_client import (
     FastPathClient,
 )
@@ -649,6 +650,75 @@ def test_patch_fencing_and_mutation_semantics(vault_fsb):
     )
     assert response.status_code == 412
     assert "revision 3" in response.json()["detail"]["message"]
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        pytest.param(
+            {"expectedRevision": 1, "credentials": {"delete": ["gone"]}},
+            id="stale-delete-missing-credential",
+        ),
+        pytest.param(
+            {
+                "expectedRevision": 1,
+                "credentials": {
+                    "replace": [
+                        {"name": "gone", "source": {"type": "inline", "value": "x"}}
+                    ]
+                },
+            },
+            id="stale-replace-missing-credential",
+        ),
+        pytest.param(
+            {
+                "expectedRevision": 1,
+                "credentials": {
+                    "add": [{"name": "tok", "source": {"type": "inline", "value": "x"}}]
+                },
+            },
+            id="stale-add-existing-credential",
+        ),
+        pytest.param(
+            {"expectedRevision": 1, "bindings": {"delete": ["gone-binding"]}},
+            id="stale-delete-missing-binding",
+        ),
+        pytest.param(
+            {
+                "expectedRevision": 1,
+                "credentials": {
+                    "add": [
+                        {"name": "tok2", "source": {"type": "inline", "value": "y"}}
+                    ]
+                },
+            },
+            id="stale-non-colliding-skips-put",
+        ),
+        pytest.param(
+            {"expectedRevision": 0, "credentials": {"delete": ["gone"]}},
+            id="stale-zero-revision",
+        ),
+    ],
+)
+def test_patch_checks_expected_revision_before_merging_mutations(vault_fsb, payload):
+    """A stale expectedRevision must fail with 412 (not 400 from merge
+    validation) and skip the relay PUT, matching egress Store.Patch."""
+    client, fake, _ = vault_fsb
+    fake.outcome = (200, json.dumps(_FULL_REVISION).encode())
+    fake.calls.clear()
+
+    response = client.patch(
+        f"/v1/sandboxes/{_SANDBOX_ID}/credential-vault",
+        json=payload,
+    )
+    assert response.status_code == 412, response.text
+    detail = response.json()["detail"]
+    assert detail["code"] == SandboxErrorCodes.FSB_API_ERROR
+    assert (
+        f"expectedRevision {payload['expectedRevision']} does not match current revision 2"
+        in detail["message"]
+    )
+    assert [call[0] for call in fake.calls] == ["GET"]
 
 
 def test_delete_relays_and_maps_errors(vault_fsb):
