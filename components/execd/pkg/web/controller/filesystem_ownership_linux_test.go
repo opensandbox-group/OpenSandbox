@@ -42,6 +42,7 @@ func TestMakeDirsSetgidInheritance(t *testing.T) {
 		want os.FileMode
 	}{
 		{"explicit parent mode", 755, 0},
+		{"explicit setgid parent mode", 2755, os.ModeSetgid},
 		{"default parent mode", 0, os.ModeSetgid},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -91,6 +92,9 @@ func TestFileOwnershipRoundTripsUnmappedIDs(t *testing.T) {
 	stat := after.Sys().(*syscall.Stat_t)
 	require.Equal(t, uint32(uid), stat.Uid)
 	require.Equal(t, uint32(gid), stat.Gid)
+
+	require.NoError(t, makeDirs(map[string]model.Permission{path + ".d": {Mode: 2755, Group: info.Group}, path + ".d/child": {}}))
+	requireOwnedBy(t, uploadAccount{uid: 0, gid: gid}, path+".d/child")
 }
 
 func TestSetFileOwnershipRejectsInvalidNumericIDs(t *testing.T) {

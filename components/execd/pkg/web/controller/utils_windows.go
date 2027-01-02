@@ -58,22 +58,13 @@ func DeleteFile(filePath string) error {
 }
 
 func ChmodFile(file string, perms model.Permission) error {
+	perms.ModeSet = perms.ModeSet || perms.Mode != 0
 	abs, err := pathutil.ExpandAbsPath(file)
 	if err != nil {
 		return err
 	}
 
-	if perms.Mode != 0 {
-		mode, err := strconv.ParseUint(strconv.Itoa(perms.Mode), 8, 32)
-		if err != nil {
-			return err
-		}
-		err = os.Chmod(abs, os.FileMode(mode))
-		if err != nil {
-			return err
-		}
-	}
-	return SetFileOwnership(abs, perms.Owner, perms.Group)
+	return applyFilePermission(abs, perms)
 }
 
 // SetFileOwnership is a placeholder on Windows where POSIX ownership is not supported.
@@ -89,6 +80,8 @@ func resolveFileOwnership(_, _ string) (fileOwnership, error) {
 }
 
 func (fileOwnership) apply(_ string) error { return nil }
+
+func (*fileOwnership) applyGroup(_ string) error { return nil }
 
 func RenameFile(item model.RenameFileItem) error {
 	srcPath, err := pathutil.ExpandAbsPath(item.Src)

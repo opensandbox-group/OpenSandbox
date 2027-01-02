@@ -169,7 +169,7 @@ func (b *BindView) MkdirAll(path string, perm os.FileMode) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(p, perm); err != nil {
+	if err := mkdirWithParents(nil, p, perm); err != nil {
 		return err
 	}
 	return os.Chown(p, int(b.Uid), int(b.Gid))

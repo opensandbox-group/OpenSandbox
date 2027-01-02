@@ -117,6 +117,11 @@ func (c *FilesystemController) ChmodFiles() {
 		return
 	}
 
+	if err := validatePermissionModes(request); err != nil {
+		c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest, err.Error())
+		return
+	}
+
 	for file, item := range request {
 		err := ChmodFile(file, item)
 		if err != nil {
