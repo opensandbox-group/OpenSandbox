@@ -994,6 +994,44 @@ func TestScanUntilMarker_LineLongerThanMaxScanLine(t *testing.T) {
 	}
 }
 
+// The line passes the limit on its last read, by its own length or by the
+// marker that follows it.
+func TestScanUntilMarker_LineJustOverMaxScanLine(t *testing.T) {
+	const marker = isolatedRunEndMarkerPrefix + "_test"
+	cases := []struct {
+		name   string
+		output string
+		end    string
+	}{
+		{"output over the limit", strings.Repeat("a", maxScanLineBytes+1), "\n"},
+		{"limit inside the marker", strings.Repeat("a", maxScanLineBytes-5), ""},
+		{"limit inside the exit code", strings.Repeat("a", maxScanLineBytes-len(marker)-2), ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			input := tc.output + tc.end + marker + " 17\nnext run output\n"
+			var stdout []string
+			exitCode, err := scanUntilMarker(context.Background(), io.NopCloser(strings.NewReader(input)), marker, func(text string) {
+				stdout = append(stdout, text)
+			})
+			if err != nil {
+				t.Fatalf("scanUntilMarker: %v", err)
+			}
+			if exitCode != 17 {
+				t.Fatalf("exit code = %d, want 17", exitCode)
+			}
+			for i, text := range stdout {
+				if len(text) > maxScanLineBytes {
+					t.Errorf("callback %d received %d bytes, want at most %d", i, len(text), maxScanLineBytes)
+				}
+			}
+			if got := strings.Join(stdout, ""); got != tc.output {
+				t.Fatalf("stdout has %d bytes, want the %d output bytes before the marker", len(got), len(tc.output))
+			}
+		})
+	}
+}
+
 func TestScanUntilMarker_KeepsEmptyLines(t *testing.T) {
 	const marker = isolatedRunEndMarkerPrefix + "_test"
 	input := "a\n\nb\n" + marker + " 0\n"

@@ -17,6 +17,8 @@
 package runtime
 
 import (
+	"errors"
+	"io"
 	"strings"
 	"testing"
 	"testing/iotest"
@@ -68,6 +70,71 @@ func TestScanOutputLines_SplitsLongLine(t *testing.T) {
 		{long[maxScanLineBytes:], true},
 		{"next", true},
 	}, pieces)
+}
+
+// A line can pass the limit on its last read, without filling the reader's
+// buffer again.
+func TestScanOutputLines_SplitsLineExceedingLimitOnLastRead(t *testing.T) {
+	atLimit := strings.Repeat("a", maxScanLineBytes)
+	overLimit := atLimit + "b"
+	// The limit falls inside the two-byte rune.
+	runeAtLimit := atLimit[1:] + "é"
+	errRead := errors.New("read failed")
+
+	cases := []struct {
+		name     string
+		line     string
+		end      string
+		readErr  error
+		wantLens []int
+	}{
+		{"LF", overLimit, "\n", io.EOF, []int{maxScanLineBytes, 1}},
+		{"CRLF", overLimit, "\r\n", io.EOF, []int{maxScanLineBytes, 1}},
+		{"EOF", overLimit, "", io.EOF, []int{maxScanLineBytes, 1}},
+		{"read error", overLimit, "", errRead, []int{maxScanLineBytes, 1}},
+		{"rune at the limit, LF", runeAtLimit, "\n", io.EOF, []int{maxScanLineBytes - 1, 2}},
+		{"rune at the limit, EOF", runeAtLimit, "", io.EOF, []int{maxScanLineBytes - 1, 2}},
+		// The terminator does not count towards the limit.
+		{"exact limit, CRLF", atLimit, "\r\n", io.EOF, []int{maxScanLineBytes}},
+		{"exact limit, EOF", atLimit, "", io.EOF, []int{maxScanLineBytes}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var pieces []outputPiece
+			r := io.MultiReader(strings.NewReader(tc.line+tc.end), iotest.ErrReader(tc.readErr))
+			err := scanOutputLines(r, func(text string, complete bool) bool {
+				pieces = append(pieces, outputPiece{text, complete})
+				return true
+			})
+			if tc.readErr == io.EOF {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, tc.readErr)
+			}
+
+			// Compare lengths first: a diff of the pieces would be huge.
+			var lens []int
+			var joined strings.Builder
+			for i, piece := range pieces {
+				lens = append(lens, len(piece.text))
+				joined.WriteString(piece.text)
+				require.Equal(t, i == len(pieces)-1, piece.complete, "complete of piece %d", i)
+			}
+			require.Equal(t, tc.wantLens, lens)
+			require.True(t, joined.String() == tc.line, "pieces do not add up to the line")
+		})
+	}
+}
+
+func TestScanOutputLines_StopsAtPieceCutOnLastRead(t *testing.T) {
+	input := strings.Repeat("a", maxScanLineBytes+1) + "\nnext\n"
+	var lens []int
+	err := scanOutputLines(strings.NewReader(input), func(text string, _ bool) bool {
+		lens = append(lens, len(text))
+		return false
+	})
+	require.NoError(t, err)
+	require.Equal(t, []int{maxScanLineBytes}, lens)
 }
 
 func TestScanOutputLines_LineOfExactlyMaxBytes(t *testing.T) {

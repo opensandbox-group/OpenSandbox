@@ -41,7 +41,7 @@ func scanOutputLines(r io.Reader, onLine func(text string, complete bool) bool) 
 				line = append(line, chunk...)
 				chunk, line = line, line[:0]
 			}
-			if !onLine(string(dropLineEnd(chunk)), true) {
+			if !sendLine(dropLineEnd(chunk), onLine) {
 				return nil
 			}
 		case errors.Is(err, bufio.ErrBufferFull):
@@ -60,7 +60,7 @@ func scanOutputLines(r io.Reader, onLine func(text string, complete bool) bool) 
 		default:
 			line = append(line, chunk...)
 			if len(line) > 0 {
-				onLine(string(dropLineEnd(line)), true)
+				sendLine(dropLineEnd(line), onLine)
 			}
 			if errors.Is(err, io.EOF) {
 				return nil
@@ -68,6 +68,20 @@ func scanOutputLines(r io.Reader, onLine func(text string, complete bool) bool) 
 			return err
 		}
 	}
+}
+
+// sendLine passes the rest of a line, without its terminator, to onLine. The
+// last read can take a line past maxScanLineBytes, so it may still need a cut.
+// It reports whether to keep scanning.
+func sendLine(line []byte, onLine func(text string, complete bool) bool) bool {
+	for len(line) > maxScanLineBytes {
+		cut := lastRuneBoundary(line[:maxScanLineBytes])
+		if !onLine(string(line[:cut]), false) {
+			return false
+		}
+		line = line[cut:]
+	}
+	return onLine(string(line), true)
 }
 
 // dropLineEnd strips a trailing "\n", "\r\n" or, at EOF, "\r".
