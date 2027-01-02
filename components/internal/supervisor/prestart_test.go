@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 type cancelOnFirstEvent struct {
@@ -63,4 +64,85 @@ func TestRun_ShutdownDuringPreStart(t *testing.T) {
 			}
 		})
 	}
+}
+
+func writeNoopHook(t *testing.T, dir, name string) string {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestRun_ShutdownDuringPreStartSkipsRemainingHooks(t *testing.T) {
+	dir := t.TempDir()
+	firstHook := writeNoopHook(t, dir, "first.sh")
+	secondHook := writeNoopHook(t, dir, "second.sh")
+
+	t.Run("prestart", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		log := &cancelOnFirstEvent{cancel: cancel}
+		err := Run(ctx, Spec{
+			Cmd: "/bin/true",
+			PreStart: []Hook{
+				{Argv: []string{firstHook}},
+				{Argv: []string{secondHook}},
+			},
+			EventLog: log,
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("want context.Canceled, got %v", err)
+		}
+		events := parseEvents(t, &log.Buffer)
+		if len(events) != 2 || events[0].Event != EventPreStart || events[0].Hook != firstHook || events[1].Event != EventShutdown {
+			t.Errorf("want only first prestart and shutdown events, got %s", log.String())
+		}
+		if len(events) > 0 && (events[0].ExitCode == nil || *events[0].ExitCode != 0) {
+			t.Errorf("expected first prestart hook to exit 0, got %+v", events[0])
+		}
+	})
+
+	t.Run("postexit still runs all hooks", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		// Cancel on the worker's exit event so PostExit runs while ctx is already canceled.
+		log := &cancelOnEvent{cancel: cancel, target: EventExit}
+		err := Run(ctx, Spec{
+			Cmd: "/bin/true",
+			PostExit: []Hook{
+				{Argv: []string{firstHook}},
+				{Argv: []string{secondHook}},
+			},
+			PostExitTimeout: 5 * time.Second,
+			EventLog:        log,
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("want context.Canceled, got %v", err)
+		}
+		events := parseEvents(t, &log.Buffer)
+		postExits := filterEvents(events, EventPostExit)
+		if len(postExits) != 2 || postExits[0].Hook != firstHook || postExits[1].Hook != secondHook {
+			t.Fatalf("expected both post-exit hooks to run to completion, got %+v (%s)", postExits, log.String())
+		}
+	})
+}
+
+type cancelOnEvent struct {
+	bytes.Buffer
+	cancel    context.CancelFunc
+	target    string
+	cancelled bool
+}
+
+func (w *cancelOnEvent) Write(p []byte) (int, error) {
+	n, err := w.Buffer.Write(p)
+	if !w.cancelled && bytes.Contains(p, []byte(`"event":"`+w.target+`"`)) {
+		w.cancelled = true
+		w.cancel()
+	}
+	return n, err
 }
