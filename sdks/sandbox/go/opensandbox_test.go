@@ -3065,6 +3065,8 @@ func TestOctalMode(t *testing.T) {
 		{0644, 644},
 		{0700, 700},
 		{0777, 777},
+		{os.ModeDir | 0755, 755},
+		{os.ModeDir | 0700, 700},
 	}
 	for _, tc := range tests {
 		got := OctalMode(tc.mode)
@@ -3454,4 +3456,16 @@ func TestDownloadFileResponse_LineReads(t *testing.T) {
 			require.Equal(t, int64(-1), resp.TotalSize)
 		})
 	}
+}
+
+func TestDirectoryModeWithoutPermissionBits(t *testing.T) {
+	_, client := newExecdServer(t, func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("unexpected request to %s for unrepresentable mode", r.URL.Path)
+	})
+	ctx := context.Background()
+	mode := OctalMode(os.ModeDir)
+	err := client.CreateDirectory(ctx, "/sandbox/empty", mode)
+	require.Error(t, err)
+	err = client.SetPermissions(ctx, PermissionsRequest{"/sandbox/existing": {Mode: mode}})
+	require.Error(t, err)
 }
