@@ -3579,16 +3579,39 @@ def test_restore_cleans_orphan_sidecar():
     mock_cleanup.assert_called_once_with("orphan-id")
 
 
-@pytest.mark.parametrize("lookup_error", [ReadTimeout, RequestsConnectionError])
-def test_expire_retries_container_lookup_error_then_removes_sandbox(lookup_error):
+@pytest.mark.parametrize("error_type", [ReadTimeout, RequestsConnectionError])
+def test_expire_forces_removal_after_kill_transport_error(error_type):
+    service = DockerSandboxService(config=_app_config())
+    container = _mock_container("sb")
+    container.kill.side_effect = error_type()
+
+    with (
+        patch.object(service.docker_client.containers, "get", return_value=container),
+        patch.object(service, "_cleanup_egress_sidecar") as cleanup,
+    ):
+        service._expire_sandbox("sb")
+
+    container.kill.assert_called_once_with()
+    container.remove.assert_called_once_with(force=True)
+    cleanup.assert_called_once_with("sb")
+
+
+@pytest.mark.parametrize("error_type", [ReadTimeout, RequestsConnectionError])
+@pytest.mark.parametrize("failure_at", ["lookup", "remove"])
+def test_expire_retries_transport_error_then_removes_sandbox(failure_at, error_type):
     service = DockerSandboxService(config=_app_config())
     deadline = datetime.now(timezone.utc) - timedelta(seconds=1)
     service._sandbox_expirations["sb"] = deadline
     container = _mock_container("sb")
+    if failure_at == "lookup":
+        first_lookup = error_type()
+    else:
+        first_lookup = _mock_container("sb")
+        first_lookup.remove.side_effect = error_type()
 
     with (
         patch.object(
-            service.docker_client.containers, "get", side_effect=[lookup_error(), container]
+            service.docker_client.containers, "get", side_effect=[first_lookup, container]
         ),
         patch.object(service, "_cleanup_egress_sidecar") as mock_cleanup,
         patch.object(service, "_cleanup_windows_oem_volume") as mock_cleanup_oem,
@@ -3612,6 +3635,39 @@ def test_expire_retries_container_lookup_error_then_removes_sandbox(lookup_error
     container.remove.assert_called_once_with(force=True)
     assert "sb" not in service._expiration_timers
     assert "sb" not in service._sandbox_expirations
+
+
+@pytest.mark.parametrize("retry_by", ["ttl", "delete"])
+def test_expire_lost_remove_response_cleans_only_owned_volumes(retry_by):
+    service = DockerSandboxService(config=_app_config())
+    container = _mock_container(
+        "sb", extra_labels={SANDBOX_MANAGED_VOLUMES_LABEL: '["scratch","reused"]'}
+    )
+    container.remove.side_effect = ReadTimeout("lost response after removal")
+    missing = HTTPException(status_code=404)
+
+    def inspect_volume(name):
+        owner = "sb" if name == "scratch" else "other"
+        return {"Labels": {SANDBOX_MANAGED_VOLUMES_LABEL: "server", SANDBOX_ID_LABEL: owner}}
+
+    with (
+        patch.object(service, "_get_container_by_sandbox_id", side_effect=[container, missing]),
+        patch.object(service, "_cleanup_windows_oem_volume"),
+        patch.object(service.docker_client.api, "inspect_volume", side_effect=inspect_volume),
+        patch.object(service.docker_client.api, "remove_volume") as remove_volume,
+    ):
+        try:
+            service._expire_sandbox("sb")
+            remove_volume.assert_not_called()
+            if retry_by == "ttl":
+                service._expiration_timers["sb"].function()
+            else:
+                with pytest.raises(HTTPException) as exc:
+                    service.delete_sandbox("sb")
+                assert exc.value.status_code == 404
+            remove_volume.assert_called_once_with("scratch")
+        finally:
+            service.close()
 
 
 def test_expire_not_found_attempts_windows_oem_volume_cleanup():
