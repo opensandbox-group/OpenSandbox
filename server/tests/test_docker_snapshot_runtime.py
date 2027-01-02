@@ -14,6 +14,8 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -515,3 +517,38 @@ def test_create_snapshot_aborts_when_diff_api_unavailable() -> None:
     assert status.reason == "snapshot_runtime_unsupported"
     assert "diff API is unavailable" in (status.message or "")
 
+
+@pytest.mark.parametrize(
+    ("lookup_error", "expected_state", "expected_reason"),
+    [(None, SnapshotState.READY, "snapshot_runtime_ready"), (ImageNotFound("missing"), SnapshotState.FAILED, "snapshot_runtime_timeout")],
+)
+def test_create_snapshot_releases_lifecycle_lock_before_read_timeout_image_check(
+    lookup_error: Exception | None, expected_state: SnapshotState, expected_reason: str
+) -> None:
+    raw_lock, events, states = threading.Lock(), [], []
+    @contextmanager
+    def lifecycle_lock(sandbox_id: str):
+        events.append(("acquire", sandbox_id))
+        with raw_lock:
+            yield
+        events.append(("release", sandbox_id))
+    def commit(*, repository: str, tag: str) -> None:
+        states.append(("commit", raw_lock.locked()))
+        raise ReadTimeout("commit response timed out")
+    def get_image(_image_ref: str):
+        if (acquired := raw_lock.acquire(blocking=False)):
+            raw_lock.release()
+        states.append(("images.get", not acquired))
+        if lookup_error is not None:
+            raise lookup_error
+        return object()
+    client = _docker_client(containers=[_container(runtime="runc", commit=commit)], runtimes={"runc": {"path": "runc"}})
+    client.images = SimpleNamespace(get=get_image)
+    runtime = DockerSnapshotRuntime(client, lifecycle_lock=lifecycle_lock)
+    # Holding the non-reentrant lock on the same thread proves preflight never acquires it.
+    with raw_lock:
+        runtime.preflight_create_snapshot("sbx-001")
+    assert events == []
+    result = runtime.create_snapshot("snap-timeout", "sbx-001")
+    assert result is not None and result.state == expected_state and result.reason == expected_reason
+    assert events == [("acquire", "sbx-001"), ("release", "sbx-001")] and states == [("commit", True), ("images.get", False)]

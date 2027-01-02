@@ -13,7 +13,9 @@
 # limitations under the License.
 
 from concurrent.futures import Future
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
+from datetime import timedelta
 from pathlib import Path
 import sqlite3
 import threading
@@ -23,11 +25,16 @@ from unittest.mock import Mock
 
 import pytest
 from docker.errors import APIError
+from docker.errors import NotFound as DockerNotFound
 from fastapi import HTTPException
 from requests.exceptions import ReadTimeout
 
 from opensandbox_server.api.schema import CreateSnapshotRequest, ListSnapshotsRequest, SnapshotFilter
+from opensandbox_server.api.schema import RenewSandboxExpirationRequest
+from opensandbox_server.config import AppConfig, IngressConfig, RuntimeConfig, ServerConfig
 from opensandbox_server.repositories.snapshots.sqlite import SQLiteSnapshotRepository
+from opensandbox_server.services.docker.docker_service import DockerSandboxService
+from opensandbox_server.services.docker.metadata import DockerMetadataStore
 from opensandbox_server.services.docker.snapshot_runtime import DockerSnapshotRuntime
 from opensandbox_server.services.snapshot_models import (
     SnapshotCreateSource,
@@ -52,6 +59,7 @@ from opensandbox_server.services.snapshot_service import (
     create_snapshot_service,
 )
 from opensandbox_server.services.constants import SnapshotErrorCodes
+from opensandbox_server.services.constants import SANDBOX_EXPIRES_AT_LABEL, SANDBOX_ID_LABEL, SandboxErrorCodes
 
 
 class StubSandboxService:
@@ -2251,3 +2259,129 @@ def test_snapshot_service_ready_keeps_persisted_limits_over_status(tmp_path) -> 
     )
 
     assert converged.restore_config.limits == {"cpu": "4", "memory": "2Gi"}
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["direct", "wrapped-default-service"])
+def test_create_snapshot_service_wires_docker_lifecycle_lock(tmp_path, monkeypatch, wrapped: bool) -> None:
+    repo = SQLiteSnapshotRepository(tmp_path / f"wire-{wrapped}.db")
+    cfg = AppConfig(server=ServerConfig(), runtime=RuntimeConfig(type="docker", execd_image="opensandbox/execd:test"), ingress=IngressConfig(mode="direct"))
+    docker_svc = SimpleNamespace(docker_client=object(), _sandbox_lifecycle_lock=lambda _sid: nullcontext())
+    monkeypatch.setattr(snapshot_service_module, "get_config", lambda: cfg)
+    monkeypatch.setattr(snapshot_service_module, "get_snapshot_repository", lambda: repo)
+    service = create_snapshot_service(SimpleNamespace(default_service=docker_svc) if wrapped else docker_svc)
+    try:
+        assert isinstance(service, PersistedSnapshotService) and isinstance(service._snapshot_runtime, DockerSnapshotRuntime)
+        assert service._snapshot_runtime._lifecycle_lock is docker_svc._sandbox_lifecycle_lock
+    finally:
+        service.close()
+        repo.close()
+
+
+def _fake_docker_container(sid: str, registry: dict, *, paused: bool = False, expires_at: datetime | None = None,
+                           entered: threading.Event | None = None, release: threading.Event | None = None):
+    lock, calls, now = threading.Lock(), [], datetime.now(timezone.utc)
+    exp = expires_at or (now + timedelta(minutes=30))
+    attrs = {
+        "Id": f"ctr-{sid}", "Name": f"/sandbox-{sid}", "Created": now.isoformat(), "HostConfig": {"Runtime": "runc"},
+        "Config": {"Image": "busybox:latest", "Env": [], "Labels": {SANDBOX_ID_LABEL: sid, SANDBOX_EXPIRES_AT_LABEL: exp.isoformat()}},
+        "State": {"Running": True, "Paused": paused, "Status": "paused" if paused else "running", "StartedAt": now.isoformat()},
+    }
+    def step(op: str, **state) -> None:
+        with lock:
+            calls.append(op)
+            attrs["State"].update(state)
+    def commit(*, repository: str, tag: str) -> None:
+        with lock:
+            was_paused = attrs["State"]["Paused"]
+            attrs["State"].update(Paused=True, Status="paused")
+        try:
+            entered and entered.set()
+            assert not release or release.wait(5)
+            if "remove" in calls:
+                raise DockerNotFound(sid)
+        finally:
+            with lock:
+                if "remove" not in calls:
+                    attrs["State"].update(Paused=was_paused, Status="paused" if was_paused else "running")
+    return SimpleNamespace(
+        id=f"ctr-{sid}", name=f"sandbox-{sid}", attrs=attrs, calls=calls, diff=lambda: [], commit=commit,
+        pause=lambda: step("pause", Paused=True, Status="paused"), unpause=lambda: step("unpause", Paused=False, Status="running"),
+        kill=lambda: step("kill", Running=False, Paused=False, Status="exited"),
+        remove=lambda *, force=False: (step("remove"), registry.pop(sid, None)),
+    )
+
+
+@pytest.mark.parametrize("operation", ["pause", "resume_running", "resume_paused", "delete", "renew", "expire"])
+def test_docker_snapshot_commit_serializes_concurrent_lifecycle_ops(tmp_path, monkeypatch, operation: str) -> None:
+    entered, release, contended, acquired = threading.Event(), threading.Event(), threading.Event(), 0
+    sid, now, containers = f"sbx-{operation}", datetime.now(timezone.utc), {}
+    cfg = AppConfig(server=ServerConfig(), runtime=RuntimeConfig(type="docker", execd_image="opensandbox/execd:test"), ingress=IngressConfig(mode="direct"))
+    exp = now - timedelta(seconds=10) if operation == "expire" else now + timedelta(minutes=10)
+    ctr = _fake_docker_container(sid, containers, paused=(operation == "resume_paused"), expires_at=exp, entered=entered, release=release)
+    containers[sid] = ctr
+    if operation == "pause":
+        containers["sbx-other"] = _fake_docker_container("sbx-other", containers)
+    docker_svc = DockerSandboxService(config=cfg)
+    docker_svc.docker_client = SimpleNamespace(
+        containers=SimpleNamespace(
+            get=lambda n: next((c for c in list(containers.values()) if n in (c.name, c.id)), None) or (_ for _ in ()).throw(DockerNotFound(n)),
+            list=lambda *, all=False, filters=None: [c for c in list(containers.values()) if not (lf := (filters or {}).get("label")) or c.attrs["Config"]["Labels"].get(lf.split("=", 1)[0]) == lf.split("=", 1)[1]],
+        ),
+        info=lambda: {"Runtimes": {"runc": {"path": "runc"}}}, api=SimpleNamespace(timeout=60, inspect_volume=lambda n: (_ for _ in ()).throw(DockerNotFound(n))),
+    )
+    docker_svc._metadata_store = DockerMetadataStore(root=tmp_path / "metadata")
+    orig_lock = docker_svc._sandbox_lifecycle_lock
+    @contextmanager
+    def probe_lock(sandbox_id: str):
+        nonlocal acquired
+        with docker_svc._lifecycle_locks_guard:
+            lock = docker_svc._lifecycle_locks.get(sandbox_id)
+        if sandbox_id == sid and lock is not None and lock.locked():
+            contended.set()
+        with orig_lock(sandbox_id):
+            acquired += int(sandbox_id == sid)
+            yield
+    monkeypatch.setattr(docker_svc, "_sandbox_lifecycle_lock", probe_lock)
+    repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
+    monkeypatch.setattr(snapshot_service_module, "get_config", lambda: cfg)
+    monkeypatch.setattr(snapshot_service_module, "get_snapshot_repository", lambda: repo)
+    snap_svc, renewed_expiry, errors = create_snapshot_service(docker_svc), now + timedelta(hours=2), []
+    ops = {
+        "pause": lambda: docker_svc.pause_sandbox(sid), "delete": lambda: docker_svc.delete_sandbox(sid),
+        "resume_running": lambda: docker_svc.resume_sandbox(sid), "resume_paused": lambda: docker_svc.resume_sandbox(sid),
+        "renew": lambda: docker_svc.renew_expiration(sid, RenewSandboxExpirationRequest(expires_at=renewed_expiry)), "expire": lambda: docker_svc._expire_sandbox(sid),
+    }
+    try:
+        created = snap_svc.create_snapshot(sid, CreateSnapshotRequest())
+        assert entered.wait(5)
+        if operation == "pause":
+            docker_svc.pause_sandbox("sbx-other")
+            docker_svc.delete_sandbox("sbx-other")
+            assert "sbx-other" not in containers
+        def run_op() -> None:
+            try:
+                ops[operation]()
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+        t = threading.Thread(target=run_op)
+        t.start()
+        assert contended.wait(2.0) and acquired == 1 and t.is_alive() and ctr.calls == [] and docker_svc._metadata_store.get_expiration(sid) is None
+        release.set()
+        t.join(timeout=5)
+        assert not t.is_alive() and acquired == 2
+        deadline = time.monotonic() + 5.0
+        while (final := snap_svc.get_snapshot(created.id)).status.state == SnapshotState.CREATING.value:
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        assert final.status.state == SnapshotState.READY.value
+        if operation == "resume_running":
+            assert len(errors) == 1 and isinstance(errors[0], HTTPException) and errors[0].status_code == 409 and errors[0].detail["code"] == SandboxErrorCodes.SANDBOX_NOT_PAUSED and ctr.calls == []
+        else:
+            expected = {"pause": ["pause"], "resume_paused": ["unpause"], "delete": ["kill", "remove"], "renew": [], "expire": ["kill", "remove"]}
+            assert errors == [] and ctr.calls == expected[operation]
+            assert (docker_svc._metadata_store.get_expiration(sid) == renewed_expiry.isoformat()) if operation == "renew" else (sid not in containers if operation in ("delete", "expire") else True)
+    finally:
+        release.set()
+        for resource in (snap_svc, docker_svc, repo):
+            resource.close()
+
