@@ -361,7 +361,9 @@ config := opensandbox.ConnectionConfig{
 
 ### Redirects and TLS Hardening
 
-SDK-created HTTP clients enforce NIST 2030 minimum certificate key lengths by default (override via `TransportConfig.AllowWeakServerCertKeyLengths`) and strip OpenSandbox authentication headers automatically on cross-origin redirects (including file transfers and SSE streams).
+SDK-created HTTP clients enforce NIST 2030 minimum certificate key lengths by default (override via `TransportConfig.AllowWeakServerCertKeyLengths`) and strip OpenSandbox authentication headers automatically on cross-origin redirects, including those for file downloads and SSE streams.
+
+`UploadFile` and `UploadFiles` reject **301, 302 and 303** because following them can turn the POST into a GET and report success without writing the files. For **307 and 308**, the SDK resends the multipart POST from each file’s original offset only if every reader supports seeking (`io.ReadSeeker`) and the redirect policy allows it. If any file is a one-shot stream, the upload fails without contacting the redirect target. For proxies that redirect uploads, use the final endpoint directly to avoid resending data or failing on non-seekable streams.
 
 Redirects that would change a non-`GET`/`HEAD` method to `GET` are rejected. Because Go's `net/http` rewrites every non-`GET`/`HEAD` method to `GET` after `301`/`302`/`303`, those redirects are refused for writes in both same-origin and cross-origin cases; `307`/`308` preserve the method and body when the body is replayable.
 
