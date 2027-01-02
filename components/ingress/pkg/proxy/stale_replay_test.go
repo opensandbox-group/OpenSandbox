@@ -132,3 +132,22 @@ func TestProxyUpstreamUnavailableIsNotReplayed(t *testing.T) {
 		})
 	}
 }
+
+func TestProxyReplaysRefusedPostWithoutWaker(t *testing.T) {
+	// The common case after a resume: POST /command through a replica that
+	// still holds the pre-pause route.
+	for _, method := range []string{http.MethodPost, http.MethodPatch} {
+		t.Run(method, func(t *testing.T) {
+			var hits hitCounter
+			backend := refusingBackend(t, &hits, 1, http.StatusForbidden, "credential_rejected", `{"command":"echo ok"}`)
+			defer backend.Close()
+			provider := &scriptedWakeProvider{responses: []resolveAttempt{{info: cachedFsbInfo(backend.URL)}}}
+
+			response := serveStale(newStaleTestProxy(provider), method, `{"command":"echo ok"}`)
+
+			require.Equal(t, http.StatusOK, response.Code)
+			require.Equal(t, "recovered", response.Body.String())
+			require.Equal(t, 2, hits.load())
+		})
+	}
+}
