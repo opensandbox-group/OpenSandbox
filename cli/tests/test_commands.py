@@ -3897,6 +3897,7 @@ class TestTerminal:
         assert "Terminal connection timed out waiting for the sandbox." in result.output
         assert "The PTY session was kept on the sandbox: sess-1" in result.output
         assert ws.probes >= 1
+        ws.transport.abort.assert_called_once()
         delete.assert_not_called()
 
     @pytest.mark.parametrize("reply", ['{"type":"pong"}', b"\x01hello"])
@@ -4039,6 +4040,50 @@ class TestTerminal:
                 finally:
                     os.close(master)
                     os.close(slave)
+
+        asyncio.run(scenario())
+
+    def test_heartbeat_timeout_aborts_transport_without_close_handshake(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            "opensandbox_cli.commands.terminal.PTY_HEARTBEAT_INTERVAL", 0.02
+        )
+        monkeypatch.setattr(
+            "opensandbox_cli.commands.terminal.PTY_HEARTBEAT_TIMEOUT", 0.05
+        )
+
+        async def scenario() -> None:
+            disconnects: list[websockets.ConnectionClosed] = []
+
+            async def handle(ws: websockets.ServerConnection) -> None:
+                try:
+                    while True:
+                        await ws.recv()
+                except websockets.ConnectionClosed as exc:
+                    disconnects.append(exc)
+
+            async def stdin_read() -> bytes:
+                await asyncio.Future()
+                return b""
+
+            async with websockets.serve(handle, "127.0.0.1", 0) as server:
+                port = server.sockets[0].getsockname()[1]
+                with pytest.raises(_TerminalHeartbeatTimeout):
+                    await asyncio.wait_for(
+                        _connect_and_stream(
+                            f"ws://127.0.0.1:{port}",
+                            {},
+                            stdin_read=stdin_read,
+                            stdout_write=lambda _: None,
+                            get_size=lambda: (80, 24),
+                        ),
+                        timeout=2,
+                    )
+
+            # A transport abort disconnects the peer without sending a Close frame.
+            assert len(disconnects) == 1
+            assert disconnects[0].rcvd is None
 
         asyncio.run(scenario())
 
