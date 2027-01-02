@@ -170,7 +170,9 @@ func (c *wakeReplay) WriteHeader(code int) {
 		c.replayable() && c.stale.Load() && c.intercepted.CompareAndSwap(false, true) {
 		// Discard stale-response headers before parking; no bytes have reached the client.
 		clear(c.Header())
-		c.wakeErr = c.proxy.waker.Wake(c.r.Context(), c.target)
+		if c.proxy.waker != nil {
+			c.wakeErr = c.proxy.waker.Wake(c.r.Context(), c.target)
+		}
 		return
 	}
 	c.statusCapturingResponseWriter.WriteHeader(code)

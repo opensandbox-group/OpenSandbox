@@ -270,10 +270,12 @@ func (p *Proxy) handle(sw *statusCapturingResponseWriter, r *http.Request) {
 		slogger.Field{Key: "method", Value: r.Method},
 	).Infof("ingress requested")
 
-	// A cached route may be paused or migrated between resolution and forwarding.
+	// A cached route may be paused, migrated or superseded by a resume between
+	// resolution and forwarding; a stale-route refusal is replayed once on a
+	// fresh route even without wake-on-access.
 	isWS := p.isWebSocketRequest(r)
 	var replay *wakeReplay
-	if p.waker != nil && host.routeKind == sandbox.RouteKindFastSandbox && !isWS {
+	if host.routeKind == sandbox.RouteKindFastSandbox && !isWS && (p.waker != nil || (host.info != nil && host.info.FromCache)) {
 		replay = newWakeReplay(p, sw, host, r, target)
 	}
 	if !p.serveWithDialRetry(sw, replay, r, host, target, originalURL, originalHost, targetURL, isWS) {
