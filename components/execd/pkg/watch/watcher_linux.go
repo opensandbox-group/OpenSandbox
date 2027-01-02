@@ -68,7 +68,7 @@ func newTree(root string, opts Options) (*tree, error) {
 		return nil, errors.New("watch: queue size must be positive")
 	}
 	fd, err := unix.InotifyInit1(unix.IN_CLOEXEC | unix.IN_NONBLOCK)
-	if errors.Is(err, unix.EMFILE) {
+	if errors.Is(err, unix.EMFILE) || errors.Is(err, unix.ENFILE) {
 		return nil, fmt.Errorf("%w: %w", ErrLimit, err)
 	}
 	if err != nil {
@@ -383,12 +383,10 @@ func (t *tree) report(e Event) {
 	}
 	wd, isNew, err := t.addDir(dir)
 	t.queue.push(e)
-	if errors.Is(err, ErrLimit) {
-		t.end(nil, err)
-		return
-	}
 	if err != nil {
-		// Gone, unreadable or no longer a directory.
+		if !skippableDirError(err) {
+			t.end(nil, err)
+		}
 		return
 	}
 	// The root mounted below itself, or a directory exchanged with one that
@@ -407,7 +405,12 @@ func (t *tree) report(e Event) {
 		}
 		return
 	}
-	for _, entry := range t.readDir(dir) {
+	entries, err := t.readDir(dir)
+	if err != nil {
+		t.end(nil, err)
+		return
+	}
+	for _, entry := range entries {
 		if t.ended {
 			return
 		}
@@ -418,11 +421,6 @@ func (t *tree) report(e Event) {
 // handleOverflow resynchronizes the watches with the tree after the kernel
 // dropped events, then reports the loss.
 func (t *tree) handleOverflow() {
-	if wd, _, err := t.addDir(t.root); err != nil || wd != t.rootWD {
-		// Removed or replaced while its events were being dropped.
-		t.end(nil, ErrRootUnavailable)
-		return
-	}
 	// The watches the dropped events left behind still count against the
 	// limits, so the directories that do not fit yet are watched once those
 	// are pruned.
@@ -432,6 +430,8 @@ func (t *tree) handleOverflow() {
 		t.end(nil, err)
 		return
 	}
+	// Only a complete scan can distinguish stale watches from directories
+	// that could not be scanned.
 	for wd := range t.dirs {
 		if !found[wd] {
 			t.unwatch(wd)
@@ -452,12 +452,18 @@ func (t *tree) handleOverflow() {
 // the limits is added to it, unwatched, instead of failing the sync.
 func (t *tree) syncDir(dir string, found map[int]bool, overLimit *[]string) error {
 	wd, _, err := t.addDir(dir)
-	if errors.Is(err, ErrLimit) && overLimit != nil {
+	if dir == t.root {
+		if skippableDirError(err) {
+			return ErrRootUnavailable
+		}
+	} else if errors.Is(err, ErrLimit) && overLimit != nil {
 		*overLimit = append(*overLimit, dir)
+		return nil
+	} else if skippableDirError(err) {
 		return nil
 	}
 	if err != nil {
-		return limitOnly(err)
+		return err
 	}
 	if found[wd] {
 		return nil
@@ -467,7 +473,11 @@ func (t *tree) syncDir(dir string, found map[int]bool, overLimit *[]string) erro
 	if !t.opts.Recursive {
 		return nil
 	}
-	for _, entry := range t.readDir(dir) {
+	entries, err := t.readDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
 		if entry.IsDir() {
 			if err := t.syncDir(filepath.Join(dir, entry.Name()), found, overLimit); err != nil {
 				return err
@@ -507,6 +517,11 @@ func (t *tree) addDir(dir string) (int, bool, error) {
 	}
 	if err != nil {
 		return 0, false, &fs.PathError{Op: "inotify_add_watch", Path: dir, Err: err}
+	}
+	// A replacement root must end the watch even if the old root still
+	// occupies the last slot in the directory budget.
+	if dir == t.root && t.rootWD != 0 && wd != t.rootWD {
+		return 0, false, ErrRootUnavailable
 	}
 	if _, ok := t.dirs[wd]; ok {
 		return wd, false, nil
@@ -603,20 +618,26 @@ func (t *tree) queuedBytes() int {
 	return n
 }
 
-// readDir lists the entries of dir that are reported, ignoring a directory
-// that is gone, unreadable or no longer a directory: its watch, if any,
-// reports what happens to it. A directory replaced by a symbolic link is not
-// listed through the link, which could lead out of the tree.
-func (t *tree) readDir(dir string) []fs.DirEntry {
+// Do not follow a directory replaced by a symlink between addDir and the scan.
+func (t *tree) readDir(dir string) ([]fs.DirEntry, error) {
 	f, err := os.OpenFile(dir, os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
 	if err != nil {
-		return nil
+		if dir != t.root && skippableDirError(err) {
+			return nil, nil
+		}
+		if errors.Is(err, unix.EMFILE) || errors.Is(err, unix.ENFILE) {
+			return nil, fmt.Errorf("%w: %w", ErrLimit, err)
+		}
+		return nil, err
 	}
 	defer f.Close()
-	entries, _ := f.ReadDir(-1)
+	entries, err := f.ReadDir(-1)
+	if err != nil {
+		return nil, err
+	}
 	return slices.DeleteFunc(entries, func(entry fs.DirEntry) bool {
 		return t.ignored(entry.Name())
-	})
+	}), nil
 }
 
 func (t *tree) ignored(name string) bool {
@@ -631,7 +652,8 @@ func (t *tree) end(last *Event, err error) {
 func (t *tree) control(f func(fd int) error) error {
 	var err error
 	if cerr := t.conn.Control(func(fd uintptr) { err = f(int(fd)) }); cerr != nil {
-		return cerr
+		// Close won the race to the inotify file before the callback ran.
+		return fmt.Errorf("%w: %w", ErrClosed, cerr)
 	}
 	return err
 }
@@ -642,14 +664,11 @@ func checkListable(dir string) error {
 	return unix.Faccessat(unix.AT_FDCWD, dir, unix.R_OK|unix.X_OK, unix.AT_EACCESS)
 }
 
-// limitOnly keeps ErrLimit from watching a directory below the root and
-// drops other failures: a directory that is gone, unreadable or no longer a
-// directory has nothing to watch.
-func limitOnly(err error) error {
-	if errors.Is(err, ErrLimit) {
-		return err
-	}
-	return nil
+// A subdirectory can disappear, become inaccessible or be replaced between
+// listing its parent and installing its watch.
+func skippableDirError(err error) bool {
+	return errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR) ||
+		errors.Is(err, unix.ELOOP) || errors.Is(err, unix.EACCES)
 }
 
 // isWithin reports whether path is dir or below it.

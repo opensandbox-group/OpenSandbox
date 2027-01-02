@@ -24,6 +24,7 @@ import (
 	"io/fs"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -275,6 +276,72 @@ func TestWatchLimits(t *testing.T) {
 	require.ErrorIs(t, err, ErrLimit)
 }
 
+// RLIMIT_NOFILE applies to the whole process. Keep the other tests and
+// their goroutines out of the failure window.
+func TestRecursiveWatchScanFailure(t *testing.T) {
+	const child = "EXECD_WATCH_SCAN_FAILURE_CHILD"
+	if os.Getenv(child) != "1" {
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestRecursiveWatchScanFailure$", "-test.timeout=15s")
+		cmd.Env = append(os.Environ(), child+"=1")
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, "%s", out)
+		return
+	}
+
+	limitFDs := func(t *testing.T, slots int) {
+		t.Helper()
+		var old unix.Rlimit
+		require.NoError(t, unix.Getrlimit(unix.RLIMIT_NOFILE, &old))
+		fd, err := unix.Dup(2)
+		require.NoError(t, err)
+		require.NoError(t, unix.Close(fd))
+		// Dup returned the lowest unused descriptor.
+		limit := unix.Rlimit{Cur: uint64(fd + slots), Max: old.Max}
+		require.NoError(t, unix.Setrlimit(unix.RLIMIT_NOFILE, &limit))
+		t.Cleanup(func() { require.NoError(t, unix.Setrlimit(unix.RLIMIT_NOFILE, &old)) })
+	}
+
+	t.Run("initial scan", func(t *testing.T) {
+		root := t.TempDir()
+		require.NoError(t, os.Mkdir(filepath.Join(root, "sub"), 0o755))
+		budget := NewBudget(2)
+		limitFDs(t, 1) // Enough for inotify, but not for opening root.
+		w, err := New(root, testOptions(Options{Recursive: true, Budget: budget}))
+		if w != nil {
+			w.Close()
+		}
+		require.ErrorIs(t, err, unix.EMFILE)
+		require.ErrorIs(t, err, ErrLimit)
+		require.Zero(t, budgetUsed(budget))
+	})
+
+	t.Run("moved in directory", func(t *testing.T) {
+		root, outside := t.TempDir(), t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(outside, "a", "sub"), 0o755))
+		w := startWatch(t, root, Options{Recursive: true})
+		limitFDs(t, 0)
+		dir := filepath.Join(root, "a")
+		require.NoError(t, os.Rename(filepath.Join(outside, "a"), dir))
+		expectEvents(t, w, Event{Op: OpCreate, Path: dir, IsDir: true})
+		_, err := next(t, w)
+		require.ErrorIs(t, err, unix.EMFILE)
+	})
+
+	t.Run("overflow recovery", func(t *testing.T) {
+		root := t.TempDir()
+		sub := filepath.Join(root, "sub")
+		require.NoError(t, os.Mkdir(sub, 0o755))
+		tr := newTestTree(t, root, Options{Recursive: true})
+		limitFDs(t, 0)
+		tr.handle(rawEvent{wd: -1, mask: unix.IN_Q_OVERFLOW})
+		require.True(t, tr.watching(sub), "an incomplete scan must not prune existing watches")
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		_, err := tr.queue.next(ctx)
+		require.ErrorIs(t, err, unix.EMFILE)
+	})
+}
+
 func TestWatchCloseReleasesBudget(t *testing.T) {
 	root := t.TempDir()
 	budget := NewBudget(1)
@@ -287,6 +354,21 @@ func TestWatchCloseReleasesBudget(t *testing.T) {
 	_, err = next(t, w)
 	require.ErrorIs(t, err, ErrClosed)
 	require.Equal(t, 0, budgetUsed(budget))
+}
+
+func TestTreeClosedBeforeRegisteringSubdirectory(t *testing.T) {
+	root := t.TempDir()
+	tr := newTestTree(t, root, Options{Recursive: true})
+	require.NoError(t, os.Mkdir(filepath.Join(root, "sub"), 0o755))
+	// Close can interrupt the event loop after it reads the create event.
+	require.NoError(t, tr.file.Close())
+	tr.handle(rawEvent{wd: tr.rootWD, mask: unix.IN_CREATE | unix.IN_ISDIR, name: "sub"})
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	_, err := tr.queue.next(ctx)
+	require.NoError(t, err)
+	_, err = tr.queue.next(ctx)
+	require.ErrorIs(t, err, ErrClosed)
 }
 
 func TestWatchDropsDirectoriesThatBecomeUnreadable(t *testing.T) {
@@ -419,7 +501,7 @@ func TestTreeResyncsAfterKernelOverflow(t *testing.T) {
 func TestTreeOverflowEndsWhenRootWasReplaced(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "root")
 	require.NoError(t, os.Mkdir(root, 0o755))
-	tr := newTestTree(t, root, Options{})
+	tr := newTestTree(t, root, Options{MaxDirs: 1})
 
 	require.NoError(t, os.Remove(root))
 	require.NoError(t, os.Mkdir(root, 0o755))
@@ -457,7 +539,9 @@ func TestTreeDoesNotListThroughSymlink(t *testing.T) {
 	link := filepath.Join(dir, "sub")
 	require.NoError(t, os.Symlink(outside, link))
 
-	require.Empty(t, (&tree{}).readDir(link))
+	entries, err := (&tree{}).readDir(link)
+	require.NoError(t, err)
+	require.Empty(t, entries)
 }
 
 func TestIsWithin(t *testing.T) {
