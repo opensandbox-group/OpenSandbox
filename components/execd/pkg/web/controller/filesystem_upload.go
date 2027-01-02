@@ -254,6 +254,16 @@ func writeUploadStream(target string, r io.Reader) *uploadError {
 			fmt.Sprintf("error creating the upload staging file for %s. %v", resolvedTarget, err),
 		)
 	}
+	if err := commitStagedFile(tmp, resolvedTarget, existing, r, nil); err != nil {
+		return uploadWriteError(resolvedTarget, err)
+	}
+	return nil
+}
+
+// commitStagedFile owns tmp and removes it on failure. Uploads preserve
+// ownership best-effort. Text edits supply a source descriptor to preserve
+// ownership and the Linux access ACL before publishing the new content.
+func commitStagedFile(tmp *os.File, resolvedTarget string, existing os.FileInfo, r io.Reader, source *os.File) error {
 	tmpName := tmp.Name()
 	committed := false
 	defer func() {
@@ -265,28 +275,47 @@ func writeUploadStream(target string, r io.Reader) *uploadError {
 	}()
 
 	if _, err := io.Copy(tmp, r); err != nil {
-		return uploadWriteError(resolvedTarget, err)
+		return err
 	}
 
-	if statErr == nil {
+	if existing != nil {
 		// Apply metadata after the content: writing and chown both clear
 		// setuid/setgid, so doing this before io.Copy silently dropped them.
 		if err := copyFileOwnership(tmp, existing); err != nil {
+			if source != nil {
+				return err
+			}
 			log.Warn("upload: preserve owner/group of %s: %v", resolvedTarget, err)
 		}
+		if source != nil {
+			if err := copyReplacementACL(source, tmp); err != nil {
+				return fmt.Errorf("preserve access ACL: %w", err)
+			}
+		}
 		if err := tmp.Chmod(uploadDestinationMode(existing.Mode())); err != nil {
-			return uploadWriteError(resolvedTarget, err)
+			return err
 		}
 	}
 
 	if err := tmp.Sync(); err != nil {
-		return uploadWriteError(resolvedTarget, err)
+		return err
 	}
 	if err := tmp.Close(); err != nil {
-		return uploadWriteError(resolvedTarget, err)
+		return err
+	}
+	if source != nil {
+		// A replacement is based on a particular file. Don't publish it
+		// over a different entry that appeared while staging the edit.
+		current, err := os.Lstat(resolvedTarget)
+		if err != nil {
+			return err
+		}
+		if !os.SameFile(existing, current) {
+			return fmt.Errorf("replacement target changed: %s", resolvedTarget)
+		}
 	}
 	if err := os.Rename(tmpName, resolvedTarget); err != nil {
-		return uploadWriteError(resolvedTarget, err)
+		return err
 	}
 	committed = true
 

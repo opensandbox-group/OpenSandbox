@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -148,4 +149,167 @@ func newTestIsolatedSession(t *testing.T, workspaceMode string) (sessionID, work
 		}
 	})
 	return sessionID, workspace
+}
+
+func TestReplaceContentStagesThroughSymlink(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target")
+	link := filepath.Join(dir, "current")
+	require.NoError(t, os.WriteFile(target, []byte("old old"), 0o640))
+	require.NoError(t, os.Symlink("target", link))
+	before, err := os.Stat(target)
+	require.NoError(t, err)
+	body, err := json.Marshal(map[string]model.ReplaceFileContentItem{
+		link: {Old: "old", New: "new"},
+	})
+	require.NoError(t, err)
+	ctrl, rec := newFilesystemController(t, http.MethodPost, "/files/replace?verbose=true", body)
+
+	ctrl.ReplaceContent()
+
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var results map[string]model.ReplaceFileContentResult
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &results))
+	require.Equal(t, 2, results[link].ReplacedCount)
+	dest, err := os.Readlink(link)
+	require.NoError(t, err)
+	require.Equal(t, "target", dest)
+	got, err := os.ReadFile(target)
+	require.NoError(t, err)
+	require.Equal(t, "new new", string(got))
+	after, err := os.Stat(target)
+	require.NoError(t, err)
+	require.Equal(t, before.Mode(), after.Mode())
+	require.False(t, os.SameFile(before, after))
+	requireNoUploadStaging(t, dir)
+}
+
+func TestWriteReplacementRespectsReadOnlyFile(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "locked")
+	require.NoError(t, os.WriteFile(target, []byte("old"), 0o444))
+	if probe, err := os.OpenFile(target, os.O_WRONLY, 0); err == nil {
+		require.NoError(t, probe.Close())
+		t.Skip("process can write read-only files")
+	}
+
+	_, err := replaceFileContent(target, "old", "new")
+	require.ErrorIs(t, err, os.ErrPermission)
+
+	got, err := os.ReadFile(target)
+	require.NoError(t, err)
+	require.Equal(t, "old", string(got))
+	requireNoUploadStaging(t, dir)
+}
+
+func TestWriteReplacementWithoutDirectoryWrite(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "file")
+	require.NoError(t, os.WriteFile(path, []byte("longer old content"), 0o600))
+	require.NoError(t, os.Chmod(dir, 0o555))
+	t.Cleanup(func() { require.NoError(t, os.Chmod(dir, 0o755)) })
+
+	_, err := replaceFileContent(path, "longer old content", "new")
+	require.NoError(t, err)
+
+	got, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, "new", string(got))
+	requireNoUploadStaging(t, dir)
+}
+
+func TestReplacementNeedsInPlace(t *testing.T) {
+	for _, cause := range []error{unix.EPERM, unix.EACCES, unix.EBUSY} {
+		require.True(t, replacementNeedsInPlace(&os.LinkError{Op: "rename", Err: cause}))
+	}
+	for _, cause := range []error{unix.ENOSPC, unix.EIO, unix.EDQUOT} {
+		require.False(t, replacementNeedsInPlace(&os.LinkError{Op: "rename", Err: cause}))
+	}
+	require.True(t, replacementNeedsInPlace(&os.PathError{Op: "chown", Err: unix.EPERM}))
+	require.False(t, replacementNeedsInPlace(&os.PathError{Op: "write", Err: unix.EPERM}))
+}
+
+func TestWriteReplacementPreservesHardLinks(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target")
+	link := filepath.Join(dir, "other")
+	require.NoError(t, os.WriteFile(target, []byte("longer old content"), 0o600))
+	if err := os.Link(target, link); err != nil {
+		t.Skipf("hard links unavailable: %v", err)
+	}
+
+	_, err := replaceFileContent(target, "longer old content", "new")
+	require.NoError(t, err)
+
+	got, err := os.ReadFile(link)
+	require.NoError(t, err)
+	require.Equal(t, "new", string(got))
+}
+
+func TestWriteReplacementRejectsSymlinkToFIFO(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		withReader bool
+	}{
+		{"no reader", false},
+		{"with reader", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			fifo := filepath.Join(dir, "pipe")
+			link := filepath.Join(dir, "current")
+			require.NoError(t, unix.Mkfifo(fifo, 0o600))
+			require.NoError(t, os.Symlink("pipe", link))
+			openReader := func() {
+				reader, err := os.OpenFile(fifo, os.O_RDONLY|unix.O_NONBLOCK, 0)
+				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, reader.Close()) })
+			}
+			if tc.withReader {
+				openReader()
+			}
+
+			done := make(chan error, 1)
+			go func() {
+				_, err := replaceFileContent(link, "old", "new")
+				done <- err
+			}()
+			select {
+			case err := <-done:
+				require.ErrorIs(t, err, errNotRegularFile)
+			case <-time.After(2 * time.Second):
+				t.Fatal("replacement blocked on a FIFO")
+			}
+
+			info, err := os.Lstat(fifo)
+			require.NoError(t, err)
+			require.Equal(t, os.ModeNamedPipe, info.Mode().Type())
+			dest, err := os.Readlink(link)
+			require.NoError(t, err)
+			require.Equal(t, "pipe", dest)
+			requireNoUploadStaging(t, dir)
+		})
+	}
+}
+
+func TestStagedReplacementRejectsChangedDestination(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "notes")
+	require.NoError(t, os.WriteFile(path, []byte("old"), 0o600))
+	source, info, err := openRegularFileNonBlocking(path, os.O_RDWR, 0)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, source.Close()) })
+
+	require.NoError(t, os.Rename(path, path+".old"))
+	require.NoError(t, os.WriteFile(path, []byte("other"), 0o600))
+	tmp, err := createUploadTemp(dir, 0o600)
+	require.NoError(t, err)
+	err = commitStagedFile(tmp, path, info, strings.NewReader("new"), source)
+
+	require.Error(t, err)
+	require.False(t, replacementNeedsInPlace(err))
+	got, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, "other", string(got))
+	requireNoUploadStaging(t, dir)
 }

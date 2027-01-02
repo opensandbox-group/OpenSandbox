@@ -31,6 +31,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/alibaba/opensandbox/execd/pkg/log"
 	"github.com/alibaba/opensandbox/execd/pkg/util/glob"
 	"github.com/alibaba/opensandbox/execd/pkg/util/pathutil"
 	"github.com/alibaba/opensandbox/execd/pkg/web/model"
@@ -478,33 +479,13 @@ func (c *FilesystemController) ReplaceContent() {
 			return
 		}
 
-		handle, _, err := openRegularFileNonBlocking(file, os.O_RDWR, 0)
+		contentStr, err := replaceFileContent(file, item.Old, item.New)
 		if err != nil {
 			if errors.Is(err, errNotRegularFile) {
 				c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest,
 					fmt.Sprintf("path is not a regular file: %s", file))
 				return
 			}
-			c.handleFileError(err)
-			return
-		}
-
-		content, err := io.ReadAll(handle)
-		if err != nil {
-			_ = handle.Close()
-			c.handleFileError(err)
-			return
-		}
-
-		contentStr := string(content)
-		newContent := strings.ReplaceAll(contentStr, item.Old, item.New)
-
-		if err := overwriteOpenFile(handle, []byte(newContent)); err != nil {
-			_ = handle.Close()
-			c.handleFileError(err)
-			return
-		}
-		if err := handle.Close(); err != nil {
 			c.handleFileError(err)
 			return
 		}
@@ -521,4 +502,76 @@ func (c *FilesystemController) ReplaceContent() {
 	} else {
 		c.RespondSuccess(nil)
 	}
+}
+
+// replaceFileContent reads and edits through one checked descriptor. The
+// caller uses the original text to count matches only for verbose requests.
+func replaceFileContent(path, old, replacement string) (original string, err error) {
+	target, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", err
+	}
+	if err := rejectStagingPath(target); err != nil {
+		return "", err
+	}
+	source, info, err := openRegularFileNonBlocking(target, os.O_RDWR|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return "", err
+	}
+	committed := false
+	defer func() {
+		if closeErr := source.Close(); closeErr != nil {
+			if committed {
+				log.Warn("replace: close source file: %v", closeErr)
+			} else {
+				err = errors.Join(err, closeErr)
+			}
+		}
+	}()
+	data, err := io.ReadAll(source)
+	if err != nil {
+		return "", err
+	}
+	original = string(data)
+	content := strings.ReplaceAll(original, old, replacement)
+
+	// Replacing one name would leave the other links with stale content.
+	if stat, ok := info.Sys().(*syscall.Stat_t); ok && stat.Nlink > 1 {
+		return original, replaceInPlace(source, content, nil)
+	}
+	tmp, err := createUploadTemp(filepath.Dir(target), 0o600)
+	if err != nil {
+		// Some writable files have no writable siblings, including procfs
+		// controls where creation fails with ENOENT.
+		if errors.Is(err, fs.ErrPermission) || errors.Is(err, fs.ErrNotExist) ||
+			errors.Is(err, syscall.EROFS) || errors.Is(err, syscall.ENOTSUP) {
+			return original, replaceInPlace(source, content, err)
+		}
+		return "", err
+	}
+	err = commitStagedFile(tmp, target, info, strings.NewReader(content), source)
+	if replacementNeedsInPlace(err) {
+		return original, replaceInPlace(source, content, err)
+	}
+	committed = err == nil
+	return original, err
+}
+
+// Sticky directories and bind mounts can forbid a rename even for
+// writable files. Never retry storage or write failures in place.
+func replacementNeedsInPlace(err error) bool {
+	var linkErr *os.LinkError
+	if errors.As(err, &linkErr) && linkErr.Op == "rename" {
+		return errors.Is(err, fs.ErrPermission) || errors.Is(err, syscall.EBUSY)
+	}
+	var pathErr *os.PathError
+	return errors.As(err, &pathErr) && pathErr.Op == "chown" && errors.Is(err, fs.ErrPermission)
+}
+
+// Reuse the checked descriptor so the fallback cannot reopen a different file.
+func replaceInPlace(file *os.File, content string, stageErr error) error {
+	if err := overwriteOpenFile(file, []byte(content)); err != nil {
+		return errors.Join(stageErr, err)
+	}
+	return nil
 }
