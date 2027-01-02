@@ -22,6 +22,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -41,6 +42,17 @@ func newInterruptTestSession(t *testing.T) (*IsolatedRunner, string) {
 	}
 	t.Cleanup(func() { _ = runner.DeleteIsolatedSession(id) })
 	return runner, id
+}
+
+// runWithTimeout runs code in the session and returns its output lines.
+func runWithTimeout(runner *IsolatedRunner, id string, timeout time.Duration, code string) ([]string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	var lines []string
+	err := runner.RunInIsolatedSession(ctx, id, code, nil, func(line string) {
+		lines = append(lines, line)
+	})
+	return lines, err
 }
 
 // TestRunInIsolatedSession_InterruptKeepsSessionAlive verifies that a
@@ -347,6 +359,132 @@ func TestRunInIsolatedSession_InterruptedRunDoesNotLeakIntoNext(t *testing.T) {
 	}
 	if len(lines) != 1 || lines[0] != "next" {
 		t.Fatalf("follow-up output = %v, want exactly [next]", lines)
+	}
+}
+
+// TestRunInIsolatedSession_InterruptStopsWholeScript verifies that an interrupt
+// ends the script and not only the command it is running, and that the session
+// then works as before, with its state.
+func TestRunInIsolatedSession_InterruptStopsWholeScript(t *testing.T) {
+	tests := []struct {
+		name string
+		code string
+		// bashOnly marks code that a plain sh may not stop, or not parse.
+		bashOnly bool
+	}{
+		{
+			name: "later lines",
+			code: "sleep 30\ntouch leaked",
+		},
+		{
+			name: "loop",
+			code: "while true; do sleep 0.1; done\ntouch leaked",
+		},
+		{
+			name:     "rest of a function",
+			code:     "work() { sleep 30; touch leaked; }\nwork\ntouch leaked",
+			bashOnly: true,
+		},
+		{
+			name:     "loop inside a function",
+			code:     "work() { while true; do :; done; }\nwork\ntouch leaked",
+			bashOnly: true,
+		},
+		{
+			name:     "loop calling a function",
+			code:     "work() { sleep 0.1; }\nwhile true; do work; done\ntouch leaked",
+			bashOnly: true,
+		},
+		{
+			name: "loops after a function",
+			code: "work() { sleep 30; }\nwork\n" +
+				"for i in 1 2; do touch leaked; done\n" +
+				"for ((i = 0; i < 2; i++)); do touch leaked; done",
+			bashOnly: true,
+		},
+		{
+			name: "function that sets a variable later",
+			code: "set -u\nwork() { sleep 30; local items=x; for i in $items; do touch leaked; done; }\n" +
+				"work",
+			bashOnly: true,
+		},
+		{
+			name:     "function with an inherited RETURN trap",
+			code:     "set -T\ntrap : RETURN\nwork() { sleep 30; touch leaked; }\nwork",
+			bashOnly: true,
+		},
+	}
+
+	originalEscalation := isolatedInterruptEscalationTimeout
+	isolatedInterruptEscalationTimeout = 3 * time.Second
+	t.Cleanup(func() { isolatedInterruptEscalationTimeout = originalEscalation })
+
+	for _, shell := range []string{"bash", "sh"} {
+		for _, tt := range tests {
+			if shell == "sh" && tt.bashOnly {
+				continue
+			}
+			t.Run(shell+"/"+tt.name, func(t *testing.T) {
+				path := os.Getenv("PATH")
+				if shell == "sh" {
+					useShOnlyPath(t)
+				} else if getShell() != bashShell {
+					t.Skip("bash not found")
+				}
+				runner, id := newInterruptTestSession(t)
+				dir := t.TempDir()
+
+				setup := "export PATH=" + shellescape(path) + "\ncd " + shellescape(dir) + "\nSTATE=kept"
+				if _, err := runWithTimeout(runner, id, 5*time.Second, setup); err != nil {
+					t.Fatalf("setup run: %v", err)
+				}
+				lines, err := runWithTimeout(runner, id, 300*time.Millisecond, tt.code)
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("interrupted run error = %v, want context.DeadlineExceeded", err)
+				}
+				if len(lines) > 0 {
+					t.Errorf("the interrupt added output: %q", lines)
+				}
+				if _, err := os.Stat(filepath.Join(dir, "leaked")); err == nil {
+					t.Error("the script kept running after the interrupt")
+				}
+
+				lines, err = runWithTimeout(runner, id, 5*time.Second,
+					`next() { for i in 1 2; do echo "$STATE $i"; done; }`+"\nnext")
+				if err != nil {
+					t.Fatalf("follow-up run: %v", err)
+				}
+				if got, want := strings.Join(lines, ","), "kept 1,kept 2"; got != want {
+					t.Fatalf("follow-up output = %q, want %q", got, want)
+				}
+			})
+		}
+	}
+}
+
+// TestRunInIsolatedSession_InterruptKeepsShellOptions verifies that ending a
+// function leaves the options and the DEBUG trap of the session shell as they
+// were.
+func TestRunInIsolatedSession_InterruptKeepsShellOptions(t *testing.T) {
+	if getShell() != bashShell {
+		t.Skip("bash not found")
+	}
+	const show = `echo "$-"; shopt extdebug; trap -p DEBUG`
+
+	for _, setup := range []string{"set +ET", "set -E", "set -T"} {
+		t.Run(setup, func(t *testing.T) {
+			runner, id := newInterruptTestSession(t)
+			// shopt fails when the option is off, so the runs that show it do too.
+			before, _ := runWithTimeout(runner, id, 5*time.Second, setup+"; "+show)
+			_, err := runWithTimeout(runner, id, 300*time.Millisecond, "work() { sleep 30; }\nwork")
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("interrupted run error = %v, want context.DeadlineExceeded", err)
+			}
+			after, _ := runWithTimeout(runner, id, 5*time.Second, show)
+			if len(before) != 2 || strings.Join(after, "\n") != strings.Join(before, "\n") {
+				t.Fatalf("shell state after the interrupt = %q, want %q", after, before)
+			}
+		})
 	}
 }
 

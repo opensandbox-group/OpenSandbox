@@ -154,9 +154,42 @@ type isolatedSession struct {
 
 const isolatedSessionStartupTimeout = 10 * time.Second
 
-// interruptTrapScript makes the session shell survive the SIGINT that cancels
-// a run, which then ends only the running command.
-const interruptTrapScript = "trap : INT\n"
+// interruptTrapScript makes the SIGINT that cancels a run end the run's whole
+// script, not only the running command, without ending the session shell.
+//
+// break leaves the loop RunInIsolatedSession puts around the code, but in bash 4.4
+// and later it does not reach past a function. There the trap makes bash return
+// from the function instead: with extdebug set, a DEBUG trap that fails keeps the
+// next command from running, and status 2, which [ 1 -eq x ] gives, also returns.
+// Skipping the rest without returning is not enough: a later loop head or
+// redirection may expand a variable that a skipped command sets, which ends the
+// shell under set -u.
+//
+// Outside functions the DEBUG trap breaks. At the end marker it removes itself
+// and restores -E and -T, which extdebug turns on and off. A repeated SIGINT must
+// not take the changed options for the original ones, so the first one replaces
+// the INT trap. It also removes a RETURN trap that functions inherit, because the
+// commands of that trap would return again without end. busybox ash sets FUNCNAME
+// too, but it has no RETURN trap, so it goes on to the final break, which is
+// enough there.
+//
+// A break that no loop takes up stops the shell from running anything else, so
+// loop heads are special. `for x in` takes it up only after its body, so the
+// trap lets the head pass. `for ((` may end without taking it up, so the trap
+// does not break there; bash shows its parts like any other (( )) command.
+//
+// The script is one line so that the line numbers in shell errors stay as they
+// are, and the outer redirection keeps it out of the output of set -x.
+const interruptTrapScript = `{ trap '[ "${FUNCNAME-}" ] && ` +
+	`trap "break 999 2>/dev/null" INT && trap - RETURN 2>/dev/null && ` +
+	`trap "case \${FUNCNAME:+fn:}\$BASH_COMMAND in ` +
+	`*` + isolatedRunEndMarkerPrefix + `*) trap - DEBUG; shopt -u extdebug; ` +
+	`case x$- in *E*) set -E ;; esac; case x$- in *T*) set -T ;; esac ;; ` +
+	`fn:*) [ 1 -eq x ] 2>/dev/null ;; ` +
+	`for\ *) break 999 ;; ` +
+	`\(\(*) ! : ;; ` +
+	`*) ! break 999 2>/dev/null ;; ` +
+	`esac" DEBUG && shopt -s extdebug || break 999 2>/dev/null' INT; } 2>/dev/null` + "\n"
 
 // shellReadyMarker is what a new session shell prints once its interrupt trap
 // is set.
