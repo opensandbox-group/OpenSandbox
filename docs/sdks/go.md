@@ -347,7 +347,7 @@ Use `NewSandboxPoolBuilder` with an in-memory store or `github.com/alibaba/OpenS
 ```go
 config := opensandbox.ConnectionConfig{
     Domain:         "localhost:8080",   // fallback: OPEN_SANDBOX_DOMAIN
-    Protocol:       "http",             // "http" or "https"
+    Protocol:       "http",             // "http" or "https"; fallback: OPEN_SANDBOX_PROTOCOL, then the scheme in Domain
     APIKey:         "your-api-key",     // fallback: OPEN_SANDBOX_API_KEY
     DisableMetrics: false,              // fallback: OPENSANDBOX_DISABLE_METRICS=1
     Retry: &opensandbox.RetryConfig{

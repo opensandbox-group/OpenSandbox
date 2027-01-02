@@ -553,9 +553,11 @@ If a file without the osb marker already exists at a per-skill location, `instal
 The CLI resolves configuration in this order:
 
 1. root CLI flags such as `--api-key`, `--domain`, `--protocol`, `--request-timeout`, `--config`
-2. environment variables such as `OPEN_SANDBOX_API_KEY` and `OPEN_SANDBOX_DOMAIN`
+2. environment variables: `OPEN_SANDBOX_API_KEY`, `OPEN_SANDBOX_DOMAIN`, `OPEN_SANDBOX_PROTOCOL` (`http` or `https`), `OPEN_SANDBOX_REQUEST_TIMEOUT` (whole seconds), and `OPEN_SANDBOX_USE_SERVER_PROXY` (deprecated)
 3. config file, defaulting to `~/.opensandbox/config.toml`
 4. SDK defaults
+
+`OPEN_SANDBOX_REQUEST_TIMEOUT` must be a whole number; otherwise commands fail even when `--request-timeout` is set.
 
 Config commands:
 

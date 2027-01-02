@@ -252,9 +252,11 @@ osb skills uninstall sandbox-troubleshooting --target claude --scope project
 ### Configuration precedence
 
 1. Root CLI flags (`--domain`, `--api-key`, `--protocol`, `--request-timeout`, `--config`, `--no-color`, `-v`)
-2. Environment variables (`OPEN_SANDBOX_DOMAIN`, `OPEN_SANDBOX_API_KEY`)
+2. Environment variables (`OPEN_SANDBOX_DOMAIN`, `OPEN_SANDBOX_API_KEY`, `OPEN_SANDBOX_PROTOCOL`, `OPEN_SANDBOX_REQUEST_TIMEOUT` in whole seconds, and the deprecated `OPEN_SANDBOX_USE_SERVER_PROXY`)
 3. TOML config file (`~/.opensandbox/config.toml`, containing `[connection]`, `[output]`, and `[defaults]` tables)
 4. Built-in SDK defaults (`http://localhost:8080`, 30s request timeout)
+
+`OPEN_SANDBOX_REQUEST_TIMEOUT` must be a whole number; otherwise commands fail even when `--request-timeout` is set.
 
 ### Output formats (`-o`)
 

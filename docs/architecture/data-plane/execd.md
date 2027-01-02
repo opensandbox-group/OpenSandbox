@@ -67,7 +67,7 @@ Inside the outer container or microVM boundary, `execd` supports defense-in-dept
 
 - **Hardening floor & Process QoS**: An optional native launcher drops Linux capabilities, sets `no_new_privs`, installs a seccomp syscall denylist, restricts filesystem writes via Landlock, and applies best-effort CPU/OOM scheduling preferences (see [In-Sandbox Privilege Reduction](/guides/privilege-reduction)).
 - **Isolated sessions**: Per-session `bubblewrap` namespaces (`bwrap`) isolate untrusted sub-tasks to an explicit read/write path allowlist (see [Isolation Sessions](/guides/isolation-sessions)).
-- **Optional eBPF auditing**: An `execd-ebpf` build variant traces cgroup-scoped process executions, network connections, and privilege transitions.
+- **Optional eBPF auditing**: An `execd-ebpf` build variant traces cgroup-scoped process executions, network connections, and privilege transitions. The server cannot select this variant yet; see the [known issue](https://github.com/opensandbox-group/OpenSandbox/blob/main/components/execd/README.md#known-issue--todo-execd-ebpf-selection-is-not-wired-end-to-end).
 
 Each layer reports its active, degraded, or unsupported status so callers can verify effective enforcement at runtime.
 
