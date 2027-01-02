@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strings"
 
 	"github.com/alibaba/opensandbox/execd/pkg/jupyter/auth"
 	"github.com/alibaba/opensandbox/execd/pkg/jupyter/execute"
@@ -51,7 +52,12 @@ func WithToken(token string) ClientOption {
 	}
 }
 
+func normalizeBaseURL(baseURL string) string {
+	return strings.TrimRight(strings.TrimSpace(baseURL), "/")
+}
+
 func NewClient(baseURL string, options ...ClientOption) *Client {
+	baseURL = normalizeBaseURL(baseURL)
 	client := &Client{
 		BaseURL:    baseURL,
 		httpClient: http.DefaultClient,
@@ -124,28 +130,55 @@ func (c *Client) DeleteSession(sessionId string) error {
 	return c.sessionClient.DeleteSession(sessionId)
 }
 
-func (c *Client) ConnectToKernel(kernelId string) error {
-	parsedURL, err := url.Parse(c.BaseURL)
+func buildKernelChannelsURL(baseURL, kernelID, sessionID, token string) (string, error) {
+	parsedURL, err := url.Parse(normalizeBaseURL(baseURL))
 	if err != nil {
-		return fmt.Errorf("invalid base URL: %w", err)
+		return "", fmt.Errorf("invalid base URL: %w", err)
 	}
 
 	scheme := "ws"
-	if parsedURL.Scheme == "https" {
+	if parsedURL.Scheme == "https" || parsedURL.Scheme == "wss" {
 		scheme = "wss"
 	}
 
 	query := url.Values{}
-	if sessionID := c.executeClient.SessionID(); sessionID != "" {
+	if sessionID != "" {
 		query.Set("session_id", sessionID)
 	}
-	if c.Auth.Token != "" {
-		query.Set("token", c.Auth.Token)
+	if token != "" {
+		query.Set("token", token)
 	}
 
-	wsURL := fmt.Sprintf("%s://%s/api/kernels/%s/channels", scheme, parsedURL.Host, kernelId)
-	if encoded := query.Encode(); encoded != "" {
-		wsURL = fmt.Sprintf("%s?%s", wsURL, encoded)
+	basePath := parsedURL.Path
+	baseEscapedPath := parsedURL.EscapedPath()
+	for strings.HasSuffix(baseEscapedPath, "/") {
+		baseEscapedPath = strings.TrimSuffix(baseEscapedPath, "/")
+		basePath = strings.TrimSuffix(basePath, "/")
+	}
+	wsURL := url.URL{
+		Scheme:   scheme,
+		Host:     parsedURL.Host,
+		Path:     basePath + "/api/kernels/" + kernelID + "/channels",
+		RawPath:  baseEscapedPath + "/api/kernels/" + url.PathEscape(kernelID) + "/channels",
+		RawQuery: query.Encode(),
+	}
+
+	return wsURL.String(), nil
+}
+
+func (c *Client) ConnectToKernel(kernelId string) error {
+	var sessionID, token string
+	if c.executeClient != nil {
+		sessionID = c.executeClient.SessionID()
+	}
+	if c.Auth != nil {
+		token = c.Auth.Token
+	}
+
+	// Re-normalize because BaseURL is exported and callers may mutate it after NewClient.
+	wsURL, err := buildKernelChannelsURL(c.BaseURL, kernelId, sessionID, token)
+	if err != nil {
+		return err
 	}
 
 	return c.executeClient.Connect(wsURL)
