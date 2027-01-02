@@ -119,8 +119,12 @@ import type { ExecutionHandlers } from "@alibaba-group/opensandbox";
 
 // 1. Real-time streaming callbacks
 const handlers: ExecutionHandlers = {
-  onStdout: (m) => process.stdout.write(m.text),
-  onStderr: (m) => process.stderr.write(m.text),
+  onStdout: (m) => {
+    process.stdout.write(m.text);
+  },
+  onStderr: (m) => {
+    process.stderr.write(m.text);
+  },
   onExecutionComplete: (c) => console.log(`Finished in ${c.executionTimeMs}ms`),
 };
 await sandbox.commands.run('for i in 1 2 3; do echo "step-$i"; sleep 0.2; done', undefined, handlers);
