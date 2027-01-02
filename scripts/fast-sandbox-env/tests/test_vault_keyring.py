@@ -148,6 +148,17 @@ class VaultKeyringManifestAndSyncTest(unittest.TestCase):
                     text,
                 )
 
+    def test_vault_verify_waits_for_sandbox_running_after_egress_restart(self):
+        for path in (ENV_SH, VAULT_SH):
+            with self.subTest(path=os.path.basename(path)):
+                with open(path, encoding="utf-8") as handle:
+                    text = handle.read()
+                wait_running = 'wait_for "vault sandbox Running after egress restart" 120 sandbox_running'
+                snap_create = 'osb_api snapshot create "$source_id" --name env-vault-seal -o json'
+                self.assertIn(wait_running, text)
+                self.assertIn(snap_create, text)
+                self.assertLess(text.index(wait_running), text.index(snap_create))
+
     def test_integration_env_wires_vault_keyring_up_and_cleanup(self):
         with open(ENV_SH, encoding="utf-8") as handle:
             text = handle.read()
