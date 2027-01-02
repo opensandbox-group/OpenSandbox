@@ -449,6 +449,40 @@ func TestDownloadFileMultiRange(t *testing.T) {
 	}
 }
 
+// TestAccessTokenRecordsWhatARequestWasAdmittedUnder verifies that every
+// request that passed the token check carries the access it was admitted
+// under, for the handler to check once it has read the body.
+func TestAccessTokenRecordsWhatARequestWasAdmittedUnder(t *testing.T) {
+	withTestBinding(t, &binding.RuntimeBinding{
+		SandboxID:       "sandbox-1",
+		Generation:      1,
+		HasAccessToken:  true,
+		AccessTokenHash: mustHash(t, "token-1"),
+	})
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.Use(runtimeInitGate(), accessTokenMiddleware(""))
+	var admitted *binding.Snapshot
+	var recorded bool
+	record := func(ctx *gin.Context) {
+		admitted, recorded = controller.AdmittedRevision(ctx)
+		okHandler(ctx)
+	}
+	r.POST("/command", record)
+	r.POST("/internal/init", record)
+
+	doJSONRequest(t, r, http.MethodPost, "/command", "token-1", "{}")
+	require.True(t, recorded)
+	require.Same(t, binding.CurrentSnapshot(), admitted)
+
+	// /internal/init skips the token check unless --init-auth is set, and
+	// then has no admitted access to answer for.
+	admitted, recorded = nil, false
+	doJSONRequest(t, r, http.MethodPost, "/internal/init", "", "{}")
+	require.False(t, recorded)
+	require.Nil(t, admitted)
+}
+
 func mustHash(t *testing.T, raw string) [32]byte {
 	t.Helper()
 	digest, err := binding.ParseAccessTokenHash(binding.HashAccessToken(raw))

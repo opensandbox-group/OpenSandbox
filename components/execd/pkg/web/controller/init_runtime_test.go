@@ -26,6 +26,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -49,6 +50,54 @@ func (r *recordingResetter) Reset() error {
 func newTestInitManager(t *testing.T, cfg RuntimeInitConfig) *RuntimeInitManager {
 	t.Helper()
 	return InitRuntimeInitManager(&cfg)
+}
+
+// blockingResetter holds an apply in its workload reset, after ready dropped
+// and before the binding is applied.
+type blockingResetter struct {
+	entered   chan struct{}
+	enterOnce sync.Once
+	release   chan struct{}
+}
+
+func newBlockingResetter() *blockingResetter {
+	return &blockingResetter{entered: make(chan struct{}), release: make(chan struct{})}
+}
+
+func (r *blockingResetter) Reset() error {
+	r.enterOnce.Do(func() { close(r.entered) })
+	<-r.release
+	return nil
+}
+
+// withInitHeldAtReset starts a /internal/init for another sandbox and holds it
+// in the window where the previous access no longer serves but is still the
+// current binding. The init is let to finish when the test ends.
+func withInitHeldAtReset(t *testing.T) {
+	t.Helper()
+	prev := binding.Apply(&binding.RuntimeBinding{SandboxID: "original"})
+	t.Cleanup(func() { binding.Apply(prev) })
+
+	resetter := newBlockingResetter()
+	manager := newTestInitManager(t, RuntimeInitConfig{IsolatedResetter: resetter})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		manager.Apply(validInitRequest())
+	}()
+	select {
+	case <-resetter.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the init did not reach the workload reset")
+	}
+	t.Cleanup(func() {
+		close(resetter.release)
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Error("the init did not finish")
+		}
+	})
 }
 
 func clearInitManager(t *testing.T) {

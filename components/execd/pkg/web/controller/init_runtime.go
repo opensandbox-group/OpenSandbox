@@ -98,6 +98,9 @@ type RuntimeInitManager struct {
 
 	mu    sync.Mutex
 	ready atomic.Bool
+	// initInProgress is set once ApplyWithFence takes its lock, until the
+	// binding is applied and the server is ready again.
+	initInProgress atomic.Bool
 
 	// startup and periodic are readable without mu, which is held for as long
 	// as preStart runs, so the lifecycle status stays available meanwhile.
@@ -175,6 +178,10 @@ func (m *RuntimeInitManager) markBindingReady() {
 	if m.cfg.TriggerResourceSnapshot != nil {
 		m.cfg.TriggerResourceSnapshot()
 	}
+	// From here on the gate lets requests of the new access through, so the
+	// init must stop refusing them before ready is published. The deferred
+	// clear in ApplyWithFence covers the paths that return before this.
+	m.initInProgress.Store(false)
 	m.MarkReady()
 }
 
@@ -188,6 +195,14 @@ func (m *RuntimeInitManager) Ready() bool {
 	return m.ready.Load()
 }
 
+// InitInProgress reports whether a /internal/init is replacing the binding
+// right now. Requests are refused meanwhile: the previous access stops serving
+// as soon as the init starts, but stays the current binding until the new one
+// is applied.
+func (m *RuntimeInitManager) InitInProgress() bool {
+	return m != nil && m.initInProgress.Load()
+}
+
 // InitController serves POST /internal/init and GET /ready.
 type InitController struct {
 	*basicController
@@ -195,7 +210,11 @@ type InitController struct {
 
 // NewInitController follows the per-request controller constructor pattern.
 func NewInitController(ctx *gin.Context) *InitController {
-	return &InitController{basicController: newBasicController(ctx)}
+	c := &InitController{basicController: newBasicController(ctx)}
+	// A second init queues behind a running one; it is not refused like the
+	// requests of the access the running init replaces.
+	c.isRuntimeInit = true
+	return c
 }
 
 // Ready implements GET /ready: 200 once user workloads may run, 503 while
@@ -287,6 +306,11 @@ func (m *RuntimeInitManager) ApplyWithFence(req *model.RuntimeInitRequest, expec
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	// From here on the previous access is no longer in charge of anything:
+	// ready drops below while the binding stays until applyBinding, so a
+	// request that reads its body meanwhile is refused rather than run.
+	m.initInProgress.Store(true)
+	defer m.initInProgress.Store(false)
 	prevBinding := binding.Current()
 	if fenced && prevBinding != expectedBinding {
 		return nil, model.ErrorCodeRuntimeError, http.StatusUnauthorized, errors.New("Unauthorized: runtime binding changed concurrently during /internal/init")
