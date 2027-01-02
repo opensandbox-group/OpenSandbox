@@ -152,8 +152,25 @@ var ErrSymlinkDenied = errors.New("symlink target denied")
 // parents are fixed when the session starts, so a symlink there is not one
 // the session planted.
 func (m *MergedView) rejectSymlink(rel string) error {
+	return m.rejectSymlinkComponents(rel, true)
+}
+
+// rejectSymlinkParents refuses a path in upper whose existing parent
+// components below UpperDir include a symlink. The final component may be a
+// symlink because rename and remove operate on the link entry itself without
+// following it; a symlinked parent, however, would redirect those operations
+// outside the workspace.
+func (m *MergedView) rejectSymlinkParents(rel string) error {
+	return m.rejectSymlinkComponents(rel, false)
+}
+
+func (m *MergedView) rejectSymlinkComponents(rel string, includeFinal bool) error {
+	segments := strings.Split(rel, string(filepath.Separator))
+	if !includeFinal && len(segments) > 0 {
+		segments = segments[:len(segments)-1]
+	}
 	check := m.UpperDir
-	for _, seg := range strings.Split(rel, string(filepath.Separator)) {
+	for _, seg := range segments {
 		if seg == "." {
 			continue
 		}
@@ -268,6 +285,11 @@ func (m *MergedView) ReadDir(path string) ([]os.DirEntry, error) {
 	rel, err := m.safePath(path)
 	if err != nil {
 		return nil, err
+	}
+	if m.UpperDir != "" {
+		if err := m.rejectSymlink(rel); err != nil {
+			return nil, err
+		}
 	}
 
 	entryMap := make(map[string]os.DirEntry)
@@ -454,13 +476,16 @@ func (m *MergedView) Remove(path string) error {
 	}
 
 	if m.UpperDir != "" {
+		if err := m.rejectSymlinkParents(rel); err != nil {
+			return err
+		}
 		upperPath := m.resolveUpper(rel)
-		if _, err := os.Stat(upperPath); err == nil {
+		if _, err := os.Lstat(upperPath); err == nil {
 			if err := os.Remove(upperPath); err != nil {
 				return err
 			}
 			// If it also exists in lower, create whiteout to hide it.
-			if _, err := os.Stat(m.resolveLower(rel)); err == nil {
+			if _, err := os.Lstat(m.resolveLower(rel)); err == nil {
 				return m.createWhiteout(rel)
 			}
 			return nil
@@ -469,7 +494,7 @@ func (m *MergedView) Remove(path string) error {
 
 	// File exists only in lower — create whiteout to mask it.
 	lowerPath := m.resolveLower(rel)
-	if _, err := os.Stat(lowerPath); err == nil {
+	if _, err := os.Lstat(lowerPath); err == nil {
 		if m.UpperDir == "" {
 			return fmt.Errorf("remove denied: no upper directory")
 		}
@@ -494,13 +519,16 @@ func (m *MergedView) RemoveAll(path string) error {
 	if m.UpperDir == "" {
 		return fmt.Errorf("remove denied: no upper directory")
 	}
+	if err := m.rejectSymlinkParents(rel); err != nil {
+		return err
+	}
 
 	upperPath := m.resolveUpper(rel)
 	if err := os.RemoveAll(upperPath); err != nil {
 		return err
 	}
 
-	if _, err := os.Stat(m.resolveLower(rel)); err == nil {
+	if _, err := os.Lstat(m.resolveLower(rel)); err == nil {
 		return m.createWhiteout(rel)
 	}
 	return nil
@@ -517,6 +545,9 @@ func (m *MergedView) MkdirAll(path string, perm os.FileMode) error {
 
 	rel, err := m.safePath(path)
 	if err != nil {
+		return err
+	}
+	if err := m.rejectSymlink(rel); err != nil {
 		return err
 	}
 	upperPath := m.resolveUpper(rel)
@@ -544,6 +575,12 @@ func (m *MergedView) Rename(oldPath, newPath string) error {
 
 	if m.UpperDir == "" {
 		return fmt.Errorf("no upper directory")
+	}
+	if err := m.rejectSymlinkParents(oldRel); err != nil {
+		return err
+	}
+	if err := m.rejectSymlinkParents(newRel); err != nil {
+		return err
 	}
 
 	oldUpper := m.resolveUpper(oldRel)
@@ -759,6 +796,11 @@ func (m *MergedView) Search(root, pattern string) ([]string, error) { //nolint:g
 	rootRel, err := m.safePath(root)
 	if err != nil {
 		return nil, err
+	}
+	if m.UpperDir != "" {
+		if err := m.rejectSymlink(rootRel); err != nil {
+			return nil, err
+		}
 	}
 
 	var results []string

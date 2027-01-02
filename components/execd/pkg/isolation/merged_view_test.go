@@ -311,6 +311,60 @@ func TestMergedView_RejectsSymlinkOnlyBelowUpperDir(t *testing.T) {
 	assert.NoFileExists(t, filepath.Join(target, "outside", "file.txt"))
 }
 
+func TestMergedView_RejectsSymlinkEscapeOnMutations(t *testing.T) {
+	mv := newTestMergedView(t, WorkspaceRW)
+	outside := filepath.Join(t.TempDir(), "outside")
+	require.NoError(t, os.MkdirAll(outside, 0o755))
+	victim := filepath.Join(outside, "victim.txt")
+	require.NoError(t, os.WriteFile(victim, []byte("keep"), 0o644))
+	victimDir := filepath.Join(outside, "tree")
+	require.NoError(t, os.MkdirAll(victimDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(victimDir, "file.txt"), []byte("keep"), 0o644))
+	require.NoError(t, os.Symlink(outside, filepath.Join(mv.UpperDir, "escape")))
+	require.NoError(t, os.WriteFile(filepath.Join(mv.UpperDir, "source.txt"), []byte("source"), 0o644))
+
+	require.ErrorIs(t, mv.Remove(filepath.Join("escape", "victim.txt")), ErrSymlinkDenied)
+	require.FileExists(t, victim)
+
+	require.ErrorIs(t, mv.RemoveAll(filepath.Join("escape", "tree")), ErrSymlinkDenied)
+	require.DirExists(t, victimDir)
+
+	for _, path := range []string{"escape", filepath.Join("escape", "created")} {
+		require.ErrorIs(t, mv.MkdirAll(path, 0o755), ErrSymlinkDenied, path)
+	}
+	_, err := os.Stat(filepath.Join(outside, "created"))
+	require.ErrorIs(t, err, fs.ErrNotExist)
+
+	require.ErrorIs(t, mv.Rename(filepath.Join("escape", "victim.txt"), "moved.txt"), ErrSymlinkDenied)
+	require.FileExists(t, victim)
+	require.NoFileExists(t, filepath.Join(mv.UpperDir, "moved.txt"))
+
+	require.ErrorIs(t, mv.Rename("source.txt", filepath.Join("escape", "moved.txt")), ErrSymlinkDenied)
+	require.FileExists(t, filepath.Join(mv.UpperDir, "source.txt"))
+	require.NoFileExists(t, filepath.Join(outside, "moved.txt"))
+}
+
+func TestMergedView_MutationAllowsFinalSymlink(t *testing.T) {
+	mv := newTestMergedView(t, WorkspaceRW)
+	outside := filepath.Join(t.TempDir(), "outside.txt")
+	require.NoError(t, os.WriteFile(outside, []byte("target"), 0o644))
+
+	link := filepath.Join(mv.UpperDir, "link")
+	require.NoError(t, os.Symlink(outside, link))
+	require.NoError(t, mv.Rename("link", "moved"))
+	target, err := os.Readlink(filepath.Join(mv.UpperDir, "moved"))
+	require.NoError(t, err)
+	assert.Equal(t, outside, target)
+	_, err = os.Stat(outside)
+	require.NoError(t, err)
+
+	dangling := filepath.Join(mv.UpperDir, "dangling")
+	require.NoError(t, os.Symlink(filepath.Join(outside, "missing"), dangling))
+	require.NoError(t, mv.Remove("dangling"))
+	_, err = os.Lstat(dangling)
+	assert.ErrorIs(t, err, fs.ErrNotExist)
+}
+
 func TestMergedView_Chmod_LowerSymlinkDenied(t *testing.T) {
 	mv := newTestMergedView(t, WorkspaceRW)
 	target := filepath.Join(t.TempDir(), "outside.txt")
