@@ -18,12 +18,14 @@
 package runtime
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -34,6 +36,7 @@ import (
 
 	"github.com/alibaba/opensandbox/internal/safego"
 	"github.com/google/uuid"
+	"golang.org/x/sys/unix"
 
 	"github.com/alibaba/opensandbox/execd/pkg/isolation"
 	"github.com/alibaba/opensandbox/execd/pkg/jupyter/execute"
@@ -49,13 +52,6 @@ func containsStr(list []string, s string) bool {
 	}
 	return false
 }
-
-const (
-	envDumpStartMarker = "__ENV_DUMP_START__"
-	envDumpEndMarker   = "__ENV_DUMP_END__"
-	exitMarkerPrefix   = "__EXIT_CODE__:"
-	pwdMarkerPrefix    = "__PWD__:"
-)
 
 func (c *Controller) createBashSession(req *CreateContextRequest) (string, error) {
 	env := newBashSessionEnv()
@@ -282,20 +278,41 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 	ctx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
 
-	script := buildWrappedScript(request.Code, envSnapshot, cwd)
-	scriptFile, err := os.CreateTemp("", "execd_bash_*.sh")
+	tmp, err := filepath.Abs(os.TempDir())
 	if err != nil {
-		return fmt.Errorf("create script file: %w", err)
+		return fmt.Errorf("resolve session temp directory: %w", err)
 	}
-	scriptPath := scriptFile.Name()
-	// The script embeds the session environment; do not leave it behind.
+	dir, err := os.MkdirTemp(tmp, "execd_bash_*")
+	if err != nil {
+		return fmt.Errorf("create session directory: %w", err)
+	}
+	defer os.Remove(dir)
+
+	// Open the FIFO by absolute path only for the state dump. Reserving a
+	// descriptor across eval can overwrite a user's FD before an EXIT trap.
+	statePath := filepath.Join(dir, "state")
+	if err := unix.Mkfifo(statePath, 0o600); err != nil {
+		return fmt.Errorf("create session state FIFO: %w", err)
+	}
+	defer os.Remove(statePath)
+	// Opening both ends keeps the reader from seeing EOF before the
+	// shell opens the FIFO, without blocking startup on a writer.
+	stateHold, err := os.OpenFile(statePath, os.O_RDWR|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return fmt.Errorf("open session state FIFO: %w", err)
+	}
+	defer stateHold.Close()
+	stateR, err := os.Open(statePath)
+	if err != nil {
+		return fmt.Errorf("open session state reader: %w", err)
+	}
+	defer stateR.Close()
+
+	script := buildWrappedScript(request.Code, envSnapshot, cwd, statePath)
+	scriptPath := filepath.Join(dir, "run.sh")
 	defer os.Remove(scriptPath)
-	if _, err := scriptFile.WriteString(script); err != nil {
-		_ = scriptFile.Close()
+	if err := os.WriteFile(scriptPath, []byte(script), 0o600); err != nil {
 		return fmt.Errorf("write script file: %w", err)
-	}
-	if err := scriptFile.Close(); err != nil {
-		return fmt.Errorf("close script file: %w", err)
 	}
 
 	shell, args := shellCommand(scriptPath)
@@ -312,6 +329,7 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 	if err != nil {
 		return fmt.Errorf("stdout pipe: %w", err)
 	}
+	defer stdoutR.Close()
 	cmd.Stdout = stdoutW
 	cmd.Stderr = stdoutW
 
@@ -319,7 +337,6 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 	mp, err := launchManaged(cmd, groupTracker.preReapOption(cmd))
 	if err != nil {
 		groupTracker.close()
-		_ = stdoutR.Close()
 		_ = stdoutW.Close()
 		log.Error("bash session: start %s: %v (command: %q)", shell, err, log.SanitizeCommand(request.Code))
 		return fmt.Errorf("start %s: %w", shell, err)
@@ -328,7 +345,6 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 	// scanner below see EOF as soon as the child (and its descendants that
 	// inherited stdout) exit.
 	_ = stdoutW.Close()
-	defer stdoutR.Close()
 	defer groupTracker.close()
 	runPid := cmd.Process.Pid
 
@@ -351,6 +367,7 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 		// write end of stdout open after the shell is killed or already
 		// reaped; expire the read deadline so scanLineFragments cannot block.
 		_ = stdoutR.SetReadDeadline(time.Now())
+		_ = stateR.SetReadDeadline(time.Now())
 	}
 	runID, tracked := s.trackRun(terminateRun, interrupts)
 	if tracked {
@@ -364,9 +381,15 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 	stopGroupKill := killProcessGroupOnDone(ctx, terminateRun)
 	defer stopGroupKill()
 
-	envLines, pwdLine, exitCode, scanErr := scanBashSessionOutput(stdoutR, request.Hooks.OnExecuteStdout)
+	finishState := startBashSessionStateReader(stateR, stateHold)
+	scanErr := scanLineFragments(stdoutR, func(fragment string, _ bool) {
+		if request.Hooks.OnExecuteStdout != nil {
+			request.Hooks.OnExecuteStdout(fragment)
+		}
+	})
 
 	waitErr := mp.Wait()
+	state, stateErr := finishState()
 	stopGroupKill()
 	s.untrackRun(runID)
 	groupTracker.close()
@@ -382,20 +405,24 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 		return fmt.Errorf("timeout after %s", wait)
 	}
 
+	exitCode := state.exitCode
 	if exitCode == nil && mp.ExitCode() >= 0 {
 		code := mp.ExitCode()
 		exitCode = &code
 	}
 
 	if !terminated.Load() {
-		updatedEnv := parseExportDump(envLines)
+		if stateErr != nil {
+			return fmt.Errorf("read session state: %w", stateErr)
+		}
+		updatedEnv := parseExportDump(state.envLines)
 		s.mu.Lock()
 		if s.started {
 			if len(updatedEnv) > 0 {
 				s.env = updatedEnv
 			}
-			if pwdLine != "" {
-				s.cwd = pwdLine
+			if state.cwd != "" {
+				s.cwd = state.cwd
 			}
 		}
 		s.mu.Unlock()
@@ -404,92 +431,63 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 	return reportRunResult(request, waitErr, exitCode, startAt)
 }
 
-// scanBashSessionOutput streams user stdout fragments to onStdout while
-// extracting the wrapper script's env dump, working directory, and exit code.
-func scanBashSessionOutput(r io.Reader, onStdout func(string)) ([]string, string, *int, error) {
-	var (
-		envLines []string
-		pwdLine  string
-		exitCode *int
-		inEnv    bool
-	)
-	// Env-dump records are reassembled from raw fragment bytes and only
-	// finalized on LF: values may contain literal CR bytes (dash quotes them
-	// verbatim), so CR-split fragments must be joined before parseExportLine
-	// sees a record.
-	var envRecord strings.Builder
-	flushEnvRecord := func() {
-		if envRecord.Len() == 0 {
-			return
-		}
-		envLines = append(envLines, strings.TrimSuffix(envRecord.String(), "\n"))
-		envRecord.Reset()
-	}
+type bashSessionState struct {
+	envLines []string
+	cwd      string
+	exitCode *int
+}
 
-	emit := func(fragment string) {
-		if onStdout != nil {
-			onStdout(fragment)
+// Drain the state pipe while stdout is being streamed: an export dump
+// can exceed pipe capacity while the shell still holds stdout open.
+// Call the returned function once, after the shell has been reaped.
+func startBashSessionStateReader(stateR, stateHold *os.File) func() (bashSessionState, error) {
+	var state bashSessionState
+	var stateErr error
+	stateDone := make(chan struct{})
+	safego.Go(func() {
+		defer close(stateDone)
+		state, stateErr = readBashSessionState(stateR)
+		if stateErr != nil {
+			_ = stateR.Close()
 		}
-	}
-
-	// handleFragment forwards user output while intercepting the wrapper's
-	// protocol lines. The wrapper prints the env-dump marker on its own line,
-	// so user output that lacks a trailing newline merges with the marker
-	// line; stripping the marker suffix keeps that output byte-exact.
-	handleFragment := func(fragment string) {
-		content := lineContent(fragment)
-		switch {
-		case content == envDumpStartMarker:
-			inEnv = true
-			return
-		case strings.HasSuffix(content, envDumpStartMarker):
-			inEnv = true
-			if prefix := strings.TrimSuffix(content, envDumpStartMarker); prefix != "" {
-				emit(prefix)
-			}
-			return
-		case content == envDumpEndMarker:
-			inEnv = false
-			return
-		case strings.HasPrefix(content, exitMarkerPrefix):
-			if code, err := strconv.Atoi(strings.TrimPrefix(content, exitMarkerPrefix)); err == nil {
-				exitCode = &code //nolint:ineffassign
-			}
-			return
-		case strings.HasPrefix(content, pwdMarkerPrefix):
-			pwdLine = strings.TrimPrefix(content, pwdMarkerPrefix)
-			return
-		}
-		if inEnv {
-			envRecord.WriteString(fragment)
-			if strings.HasSuffix(fragment, "\n") {
-				flushEnvRecord()
-			}
-			return
-		}
-		emit(fragment)
-	}
-
-	// carry holds the tail of an unfinished piece of a long line: the wrapper's
-	// env-dump marker follows output that lacks a trailing newline on the same
-	// line, so it can be split across two pieces. The scanner always passes
-	// another fragment after an unfinished piece, so carry is never left over.
-	var carry string
-	scanErr := scanLineFragments(r, func(fragment string, complete bool) {
-		fragment = carry + fragment
-		carry = ""
-		if !complete {
-			fragment, carry = holdBackMarkerPrefix(fragment, envDumpStartMarker)
-		}
-		handleFragment(fragment)
 	})
-	if inEnv {
-		// The run was killed before the dump ended. A partial dump must not
-		// replace the session environment.
-		envLines = nil
+	return func() (bashSessionState, error) {
+		// Closing execd's last writer after the shell exits
+		// lets the reader drain queued bytes and see EOF even on early exit.
+		_ = stateHold.Close()
+		<-stateDone
+		return state, stateErr
 	}
+}
 
-	return envLines, pwdLine, exitCode, scanErr
+// Shell variables and paths cannot contain NUL. Keep newlines and carriage
+// returns in paths, removing only the LF written by pwd.
+func readBashSessionState(r io.Reader) (bashSessionState, error) {
+	reader := bufio.NewReader(r)
+	var fields [3]string
+	for i := range fields {
+		field, err := reader.ReadString(0)
+		if errors.Is(err, io.EOF) {
+			return bashSessionState{}, nil
+		}
+		if err != nil {
+			return bashSessionState{}, err
+		}
+		fields[i] = strings.TrimSuffix(field, "\x00")
+	}
+	status, complete := strings.CutSuffix(fields[2], "\n")
+	if !complete {
+		return bashSessionState{}, nil
+	}
+	code, err := strconv.Atoi(status)
+	if err != nil {
+		return bashSessionState{}, err
+	}
+	return bashSessionState{
+		envLines: strings.Split(strings.TrimSuffix(fields[0], "\n"), "\n"),
+		cwd:      strings.TrimSuffix(fields[1], "\n"),
+		exitCode: &code,
+	}, nil
 }
 
 // scanLineFragments reads r and calls onFragment for each fragment terminated
@@ -527,18 +525,6 @@ func scanLineFragments(r io.Reader, onFragment func(fragment string, complete bo
 			return readErr
 		}
 	}
-}
-
-// lineContent strips the single line-ending byte from a fragment produced by
-// scanLineFragments; unterminated fragments are returned unchanged.
-func lineContent(fragment string) string {
-	if fragment == "" {
-		return ""
-	}
-	if c := fragment[len(fragment)-1]; c == '\n' || c == '\r' {
-		return fragment[:len(fragment)-1]
-	}
-	return fragment
 }
 
 // reportRunResult maps the shell's wait result and parsed exit code onto the
@@ -618,7 +604,7 @@ func killProcessGroupOnDone(ctx context.Context, cancel func()) (stop func()) {
 	}
 }
 
-func buildWrappedScript(command string, env map[string]string, cwd string) string {
+func buildWrappedScript(command string, env map[string]string, cwd, statePath string) string {
 	var b strings.Builder
 
 	keys := make([]string, 0, len(env))
@@ -645,19 +631,24 @@ func buildWrappedScript(command string, env map[string]string, cwd string) strin
 		b.WriteString(" || exit\n")
 	}
 
-	b.WriteString(command)
-	if !strings.HasSuffix(command, "\n") {
-		b.WriteString("\n")
-	}
-
-	b.WriteString("__USER_EXIT_CODE__=$?\n")
-	b.WriteString("printf \"%s\\n\" \"" + envDumpStartMarker + "\"\n")
-	b.WriteString("export -p\n")
-	b.WriteString("printf \"%s\\n\" \"" + envDumpEndMarker + "\"\n")
-	b.WriteString("printf \"" + pwdMarkerPrefix + "%s\\n\" \"$(pwd)\"\n")
-	b.WriteString("printf \"" + exitMarkerPrefix + "%s\\n\" \"$__USER_EXIT_CODE__\"\n")
+	// As in isolated sessions, eval parses the quoted script one command at
+	// a time in this shell. A brace group would parse aliases before they
+	// are defined.
+	b.WriteString("\\command eval ")
+	b.WriteString(shellEscape("\n" + command))
+	b.WriteString("\n")
+	stateTarget := shellEscape(statePath)
+	b.WriteString(`{ __USER_EXIT_CODE__=$?; set +x; } 2>/dev/null
+command test -p ` + stateTarget + ` || exit 1
+`)
+	// A group redirect would also send the user's DEBUG trap output
+	// into the FIFO before each command, corrupting the state fields.
+	redirect := " >" + stateTarget + " || exit 1\n"
+	b.WriteString("export -p" + redirect)
+	b.WriteString(`command printf '\000'` + redirect)
+	b.WriteString("command pwd" + redirect)
+	b.WriteString(`command printf '\000%s\n\000' "$__USER_EXIT_CODE__"` + redirect)
 	b.WriteString("exit \"$__USER_EXIT_CODE__\"\n")
-
 	return b.String()
 }
 
