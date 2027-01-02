@@ -370,8 +370,6 @@ func (r *BatchSandboxReconciler) handlePause(ctx context.Context, bs *sandboxv1a
 		return ctrl.Result{}, err
 	}
 
-	_ = r.setCondition(ctx, bs, sandboxv1alpha1.BatchSandboxConditionPauseFailed, sandboxv1alpha1.ConditionFalse, "", "")
-
 	if err := r.ackPauseWithPhase(ctx, bs, sandboxv1alpha1.BatchSandboxPhasePausing, ""); err != nil {
 		return ctrl.Result{}, err
 	}
@@ -918,8 +916,11 @@ func (r *BatchSandboxReconciler) ackPauseWithPhase(ctx context.Context, bs *sand
 	applyAck := func(obj *sandboxv1alpha1.BatchSandbox) {
 		obj.Status.PauseObservedGeneration = obj.Generation
 		obj.Status.Phase = phase
-		if phase == sandboxv1alpha1.BatchSandboxPhaseResuming {
-			// Clear a previous failure atomically with the new resume attempt.
+		// Clear a previous failure atomically with the new attempt.
+		switch phase {
+		case sandboxv1alpha1.BatchSandboxPhasePausing:
+			setConditionInStatus(&obj.Status, sandboxv1alpha1.BatchSandboxConditionPauseFailed, sandboxv1alpha1.ConditionFalse, "", "")
+		case sandboxv1alpha1.BatchSandboxPhaseResuming:
 			setConditionInStatus(&obj.Status, sandboxv1alpha1.BatchSandboxConditionResumeFailed, sandboxv1alpha1.ConditionFalse, "", "")
 		}
 		applyBatchSandboxPhaseConditions(&obj.Status)
