@@ -15,6 +15,7 @@
 import { SandboxError, SandboxException } from "../core/exceptions.js";
 import type { ExecdClient } from "../openapi/execdClient.js";
 import { throwOnOpenApiFetchError } from "./openapiError.js";
+import { parseOptionalDate } from "./parseOptionalDate.js";
 import { parseJsonEventStream } from "./sse.js";
 import type { paths as ExecdPaths } from "../api/execd.js";
 import type {
@@ -168,19 +169,6 @@ function buildSetEnvCommand(key: string, value: string): string {
     `fi`,
     `printf '%s\\n' ${shellQuote(entry)} >> "$EXECD_ENVS"`,
   ].join("\n");
-}
-
-function parseOptionalDate(value: unknown, field: string): Date | undefined {
-  if (value == null) return undefined;
-  if (value instanceof Date) return value;
-  if (typeof value !== "string") {
-    throw new Error(`Invalid ${field}: expected ISO string, got ${typeof value}`);
-  }
-  const parsed = new Date(value);
-  if (Number.isNaN(parsed.getTime())) {
-    throw new Error(`Invalid ${field}: ${value}`);
-  }
-  return parsed;
 }
 
 export interface CommandsAdapterOptions {

@@ -84,6 +84,10 @@ test("public type declarations export lifecycle models", async () => {
   assert.ok(exportedNames.size > 0, "failed to parse any export clause from dist/index.d.ts");
   assert.equal(exportedNames.has("LifecycleHook"), true);
   assert.equal(exportedNames.has("PeriodicLifecycleHook"), true);
+  assert.equal(exportedNames.has("LifecycleStatus"), true);
+  assert.equal(exportedNames.has("LifecycleStartupStatus"), true);
+  assert.equal(exportedNames.has("LifecycleHookStatus"), true);
+  assert.equal(exportedNames.has("PeriodicLifecycleHookStatus"), true);
   assert.equal(exportedNames.has("SandboxLifecycle"), true);
   assert.equal(exportedNames.has("SnapshotMode"), true);
 });

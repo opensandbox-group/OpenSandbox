@@ -12,9 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import type { components } from "../api/execd.js";
+import type { LifecycleHookStatus, LifecycleStatus } from "../models/execd.js";
 import type { ExecdClient } from "../openapi/execdClient.js";
 import { throwOnOpenApiFetchError } from "./openapiError.js";
+import { parseOptionalDate } from "./parseOptionalDate.js";
 import type { ExecdHealth } from "../services/execdHealth.js";
+
+function normalizeHook(hook: components["schemas"]["LifecycleHookStatus"]): LifecycleHookStatus {
+  const result: LifecycleHookStatus = { consecutiveFailures: hook.consecutiveFailures };
+  if (hook.lastExitCode != null) result.lastExitCode = hook.lastExitCode;
+  if (hook.lastRunAt != null) result.lastRunAt = parseOptionalDate(hook.lastRunAt, "lastRunAt");
+  return result;
+}
 
 export class HealthAdapter implements ExecdHealth {
   constructor(private readonly client: ExecdClient) {}
@@ -26,5 +36,23 @@ export class HealthAdapter implements ExecdHealth {
     });
     throwOnOpenApiFetchError({ error, response }, "Execd ping failed");
     return true;
+  }
+
+  async getLifecycleStatus(): Promise<LifecycleStatus> {
+    const { data, error, response } = await this.client.GET("/v1/lifecycle/status");
+    throwOnOpenApiFetchError({ error, response }, "Get lifecycle status failed");
+    if (!data?.startup?.state) {
+      throw new Error("Get lifecycle status failed: missing startup state");
+    }
+    const status: LifecycleStatus = { startup: { state: data.startup.state } };
+    if (data.preStart) status.preStart = normalizeHook(data.preStart);
+    if (data.periodic) {
+      status.periodic = data.periodic.map((hook) => ({
+        name: hook.name,
+        ...normalizeHook(hook),
+        ...(hook.nextRunAt != null && { nextRunAt: parseOptionalDate(hook.nextRunAt, "nextRunAt") }),
+      }));
+    }
+    return status;
   }
 }

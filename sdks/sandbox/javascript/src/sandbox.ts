@@ -36,7 +36,7 @@ import type { ExecdCommands } from "./services/execdCommands.js";
 import type { ExecdHealth } from "./services/execdHealth.js";
 import type { ExecdMetrics } from "./services/execdMetrics.js";
 import type { IsolationService, IsolationSession } from "./services/isolatedSessions.js";
-import type { CommandExecution } from "./models/execd.js";
+import type { CommandExecution, LifecycleStatus } from "./models/execd.js";
 import type { IsolatedCapabilities, IsolatedSessionSummary } from "./models/isolated.js";
 import type {
   CreateSandboxFromTemplateRequest,
@@ -1095,6 +1095,17 @@ export class Sandbox {
     } catch {
       return false;
     }
+  }
+
+  /**
+   * Read startup and hook results without waiting for startup to finish.
+   * The default health check can pass while preStart is still running.
+   */
+  async getLifecycleStatus(): Promise<LifecycleStatus> {
+    if (typeof this.health.getLifecycleStatus !== "function") {
+      throw new Error("Lifecycle status is not available: the selected health adapter does not implement getLifecycleStatus");
+    }
+    return this.health.getLifecycleStatus();
   }
 
   async getMetrics() {
