@@ -295,4 +295,4 @@ OpenSandbox is a project of the [Agentic AI Foundation (AAIF)](https://aaif.io/p
 
 Code is licensed under the [Apache 2.0 License](LICENSE). See the [contribution guide](CONTRIBUTING.md#license) for documentation licensing and contribution terms, and [SECURITY.md](SECURITY.md) for vulnerability reporting.
 
-<!-- Temporary publisher verification 1. Do not merge. -->
+<!-- Temporary publisher verification 2. Do not merge. -->
