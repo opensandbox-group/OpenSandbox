@@ -2121,12 +2121,20 @@ export interface components {
         /**
          * @description Endpoint for accessing a service running in the sandbox.
          *     The service must be listening on the specified port inside the sandbox for the endpoint to be available.
+         *
+         *     The server encodes the route to the sandbox and port in `endpoint` and `headers`
+         *     according to its runtime and ingress configuration. To call the service, prepend a
+         *     scheme (for example `https://`) to `endpoint`, append the request path, and send
+         *     every entry of `headers` unchanged. Do not append the sandbox ID or port yourself.
          */
         Endpoint: {
             /**
-             * @description Public URL to access the service from outside the sandbox.
-             *     Format: {endpoint-host}/sandboxes/{sandboxId}/port/{port}
-             *     Example: endpoint.opensandbox.io/sandboxes/abc123/port/8080
+             * @description Address for reaching the service from outside the sandbox: `host[:port]`,
+             *     optionally followed by a path prefix, with no scheme. Its shape depends on the
+             *     server configuration, for example:
+             *     - `abc123-8080.sandbox.example.com` (wildcard host routing)
+             *     - `gateway.example.com/abc123/8080` (URI routing)
+             *     - `gateway.example.com` (header routing; the route is carried in `headers`)
              */
             endpoint: string;
             /** @description Requests targeting the sandbox must include the corresponding header(s). */

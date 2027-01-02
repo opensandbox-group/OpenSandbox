@@ -15,6 +15,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
+import { SandboxException } from "../dist/index.js";
 import { IsolatedSessionsAdapter } from "../dist/internal.js";
 
 function createAdapter(mockFetch) {
@@ -45,7 +46,7 @@ function mockFetchForSession(sessionId, opts = {}) {
       if (opts.runFails) {
         return new Response("internal error", { status: 500 });
       }
-      const body = 'data: {"type":"complete"}\n\n';
+      const body = 'data: {"type":"execution_complete","execution_time":1,"timestamp":1}\n\n';
       return new Response(body, {
         status: 200,
         headers: { "content-type": "text/event-stream" },
@@ -209,6 +210,50 @@ describe("isolated session run exit codes", () => {
 
     assert.equal(execution.error?.exitCode, undefined);
     assert.equal(execution.exitCode, null);
+  });
+
+  it("rejects premature stream EOF without terminal event and cleans up session in runOnce", async () => {
+    for (const [label, events, expectedStdout] of [
+      ["empty-body", [], []],
+      ["after-init", [{ type: "init", text: "run-cut", timestamp: 1 }], []],
+      [
+        "after-partial-output",
+        [
+          { type: "init", text: "run-cut", timestamp: 1 },
+          { type: "stdout", text: "partial\n", timestamp: 2 },
+        ],
+        ["partial\n"],
+      ],
+    ]) {
+      const seenStdout = [];
+      const calls = [];
+      const baseMock = mockFetchStreamingRun(`sess-cut-${label}`, events);
+      const adapter = createAdapter(async (url, init) => {
+        const urlStr = typeof url === "string" ? url : url.toString();
+        const method = init?.method ?? "GET";
+        if (method === "POST" && urlStr.includes("/run")) calls.push("run");
+        else if (method === "POST") calls.push("create");
+        else if (method === "DELETE") calls.push("delete");
+        return baseMock(url, init);
+      });
+
+      await assert.rejects(
+        adapter.runOnce("echo partial", "/workspace", {
+          handlers: {
+            onStdout: (msg) => {
+              seenStdout.push(msg.text);
+            },
+          },
+        }),
+        (err) => {
+          assert.ok(err instanceof SandboxException, label);
+          assert.equal(err.error.code, "COMMAND_STREAM_INCOMPLETE", label);
+          return true;
+        },
+      );
+      assert.deepStrictEqual(seenStdout, expectedStdout, label);
+      assert.deepStrictEqual(calls, ["create", "run", "delete"], label);
+    }
   });
 });
 

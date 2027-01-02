@@ -122,9 +122,9 @@ osb sandbox create -f sandbox-request.json -o json
 
 Use these options deliberately:
 
-- `--image`: required unless the CLI already has `defaults.image` configured
+- `--image` selects a container image. To use a configured `defaults.image`, run `osb sandbox create -o json` with no source flags. Blank `--template` and `--snapshot-id` values are rejected.
 - `--image-auth-username` and `--image-auth-password`: use together when the image is in a private registry
-- `--timeout`: recommended for most temporary workloads so sandboxes do not linger indefinitely
+- Set `--timeout` or `defaults.timeout` to at least 60 seconds (e.g. `1m`) for automatic expiration
 - `--timeout none`: disable automatic expiration and switch the sandbox to manual cleanup mode
 - omit `--timeout`: use `defaults.timeout` when configured; otherwise the request falls back to the SDK/server default TTL
 - `--entrypoint`: repeat the flag once per argv item; do not use JSON or shell-wrapped command strings

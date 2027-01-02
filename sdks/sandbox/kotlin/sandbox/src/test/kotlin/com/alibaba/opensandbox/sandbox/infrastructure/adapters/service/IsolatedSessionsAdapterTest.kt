@@ -19,6 +19,8 @@ package com.alibaba.opensandbox.sandbox.infrastructure.adapters.service
 import com.alibaba.opensandbox.sandbox.HttpClientProvider
 import com.alibaba.opensandbox.sandbox.config.ConnectionConfig
 import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxApiException
+import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxError
+import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxException
 import com.alibaba.opensandbox.sandbox.domain.models.execd.filesystem.ContentReplaceEntry
 import com.alibaba.opensandbox.sandbox.domain.models.execd.filesystem.WriteEntry
 import com.alibaba.opensandbox.sandbox.domain.models.execd.isolated.CreateIsolatedSessionRequest
@@ -1077,5 +1079,31 @@ class IsolatedSessionsAdapterTest {
         assertEquals("second line\n", page2.text)
         assertEquals(23L, page2.cursor)
         assertEquals("11", mockWebServer.takeRequest().requestUrl?.queryParameter("cursor"))
+    }
+
+    @Test
+    fun `run rejects stream ending without terminal event`() {
+        val cutOffBodies =
+            listOf(
+                "",
+                """data: {"type":"init","text":"iso-cut","timestamp":1}""" + "\n\n",
+                """data: {"type":"init","text":"iso-cut","timestamp":1}""" +
+                    "\n\n" +
+                    """data: {"type":"stdout","text":"partial\n","timestamp":2}""" +
+                    "\n\n",
+            )
+
+        mockWebServer.enqueue(MockResponse().setBody("""{"status":"active"}"""))
+        val session = adapter.attach("sess-incomplete")
+        mockWebServer.takeRequest()
+
+        for (body in cutOffBodies) {
+            mockWebServer.enqueue(MockResponse().setResponseCode(200).setBody(body))
+            val ex =
+                assertThrows(SandboxException::class.java) {
+                    session.run(IsolatedRunRequest(code = "echo partial"))
+                }
+            assertEquals(SandboxError.COMMAND_STREAM_INCOMPLETE, ex.error.code)
+        }
     }
 }

@@ -26,7 +26,7 @@ class ConnectionConfigUserAgentTest {
     fun `default userAgent matches package version`() {
         val config = ConnectionConfig.builder().build()
 
-        assertEquals("OpenSandbox-Kotlin-SDK/1.3.1", config.userAgent)
+        assertEquals("OpenSandbox-Kotlin-SDK/1.3.2", config.userAgent)
     }
 
     @Test

@@ -407,6 +407,61 @@ func TestRunJupyterRecyclesWebSocketAfterContextCancellation(t *testing.T) {
 	require.Equal(t, int32(2), wsConns.Load())
 }
 
+func TestRunJupyterDoesNotSendCodeAfterDisconnectDuringKernelCreation(t *testing.T) {
+	var sent atomic.Int32
+	closed := make(chan struct{}, 2)
+	jupyterServer, _ := newMockJupyterServer(t, func(conn *websocket.Conn, _ *http.Request, _ int) {
+		defer func() { closed <- struct{}{} }()
+		for {
+			var msg execute.Message
+			if err := conn.ReadJSON(&msg); err != nil {
+				return
+			}
+			sent.Add(1)
+			if !writeJupyterMsg(t, conn, execute.MsgExecuteReply, msg.Header, execute.ExecuteReply{Status: "ok", ExecutionCount: 1}) ||
+				!writeJupyterMsg(t, conn, execute.MsgStatus, msg.Header, execute.StatusUpdate{ExecutionState: execute.StateIdle}) {
+				return
+			}
+		}
+	})
+	defer jupyterServer.Close()
+
+	requestCtx, disconnect := context.WithCancel(context.Background())
+	defer disconnect()
+	var sessionsCreated atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/sessions":
+			sessionsCreated.Add(1)
+		case "/api/kernels":
+			// Listing the kernels is the last step of kernel creation.
+			disconnect()
+		}
+		jupyterServer.Config.Handler.ServeHTTP(w, r)
+	}))
+	defer server.Close()
+
+	ctrl := NewController(server.URL, "test-token")
+	defer ctrl.Reset()
+	err := ctrl.Execute(&ExecuteCodeRequest{
+		Language:           Python,
+		Code:               "print(1)",
+		CancelOnDisconnect: true,
+		RequestContext:     requestCtx,
+	})
+	require.ErrorIs(t, err, context.Canceled)
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the kernel websocket was not closed")
+	}
+	require.Zero(t, sent.Load(), "the code must not be sent after the client disconnected")
+
+	require.NoError(t, ctrl.Execute(&ExecuteCodeRequest{Language: Python, Code: "print(2)"}))
+	require.Equal(t, int32(1), sent.Load())
+	require.Equal(t, int32(1), sessionsCreated.Load(), "the next execution must reuse the kernel")
+}
+
 func TestRunJupyterDeleteContextDuringExecutionClosesWebSocketWhenDone(t *testing.T) {
 	inFlight := make(chan struct{})
 	releaseExec := make(chan struct{})
@@ -606,6 +661,38 @@ func TestRunJupyterReconnectsOnceOnPreSendDisconnect(t *testing.T) {
 		require.Equal(t, querySessionIDs[0], hdrSession)
 	}
 	mu.Unlock()
+}
+
+func TestRunJupyterDoesNotResendCodeAfterCancellation(t *testing.T) {
+	server, wsConns := newMockJupyterServer(t, func(conn *websocket.Conn, _ *http.Request, _ int) {
+		_, _, _ = conn.ReadMessage()
+	})
+	defer server.Close()
+
+	ctrl := NewController(server.URL, "test-token")
+	sessionID, err := ctrl.CreateContext(context.Background(), &CreateContextRequest{Language: Python})
+	require.NoError(t, err)
+	kernel := ctrl.getJupyterKernel(sessionID)
+	require.NoError(t, kernel.client.ConnectToKernel(kernel.kernelID))
+	defer kernel.client.DisconnectFromKernel()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	attempts := 0
+	kernel.client = &interceptingJupyterClient{
+		jupyterKernelClient: kernel.client,
+		onExecute: func(string, string, chan *execute.ExecutionResult) error {
+			attempts++
+			cancel()
+			return execute.ErrNotConnected
+		},
+	}
+
+	err = ctrl.runJupyterCode(ctx, kernel, &ExecuteCodeRequest{Code: "print(1)"})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, 1, attempts)
+	require.Eventually(t, func() bool { return wsConns.Load() == 2 }, 2*time.Second, 5*time.Millisecond, "the websocket must be dialed again")
+	require.False(t, kernel.client.IsConnected())
 }
 
 func TestRunJupyterPropagatesSecondFailureOnPreSendReconnect(t *testing.T) {

@@ -1001,24 +1001,15 @@ func dedupeUpstreamAddrs(addrs []string) []string {
 	return out
 }
 
-// AllowIPsFromUpstreamAddrs collects literal resolver IPs from the host:port upstream list (nft allow, deduped).
-func AllowIPsFromUpstreamAddrs(upstreams []string) []netip.Addr {
-	var out []netip.Addr
-	seen := make(map[netip.Addr]struct{})
+// ResolversFromUpstreamAddrs collects literal resolver endpoints from the host:port upstream list (nft allow).
+func ResolversFromUpstreamAddrs(upstreams []string) []netip.AddrPort {
+	var out []netip.AddrPort
 	for _, a := range upstreams {
-		host, _, err := net.SplitHostPort(a)
+		resolver, err := netip.ParseAddrPort(a)
 		if err != nil {
 			continue
 		}
-		ip, err := netip.ParseAddr(host)
-		if err != nil {
-			continue
-		}
-		if _, ok := seen[ip]; ok {
-			continue
-		}
-		seen[ip] = struct{}{}
-		out = append(out, ip)
+		out = append(out, resolver)
 	}
 	return out
 }

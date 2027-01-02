@@ -239,5 +239,8 @@ class Codes(Protocol):
 
         Returns:
             True if the code execution service is responsive, False otherwise
+
+        Raises:
+            SandboxApiException: If execd rejects the credentials with HTTP 401 or 403.
         """
         ...

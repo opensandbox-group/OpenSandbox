@@ -28,6 +28,36 @@ namespace OpenSandbox.CodeInterpreter.Tests;
 
 public class CodesAdapterTests
 {
+    [Theory]
+    [InlineData(HttpStatusCode.Unauthorized, 401)]
+    [InlineData(HttpStatusCode.Forbidden, 403)]
+    public async Task PingAsync_RethrowsReadinessAuthErrors(HttpStatusCode statusCode, int expectedStatus)
+    {
+        var adapter = CreateAdapter(
+            new StubHttpMessageHandler((_, _) => Task.FromResult(new HttpResponseMessage(statusCode)
+            {
+                Content = new StringContent(
+                    "{\"code\":\"UNAUTHORIZED\",\"message\":\"denied\"}",
+                    Encoding.UTF8,
+                    "application/json")
+            })),
+            new StubHttpMessageHandler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK))));
+
+        var ex = await Assert.ThrowsAsync<SandboxApiException>(() => adapter.PingAsync());
+
+        Assert.Equal(expectedStatus, ex.StatusCode);
+    }
+
+    [Fact]
+    public async Task PingAsync_ReturnsFalseOnNonAuthHttpError()
+    {
+        var adapter = CreateAdapter(
+            new StubHttpMessageHandler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable))),
+            new StubHttpMessageHandler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK))));
+
+        Assert.False(await adapter.PingAsync());
+    }
+
     [Fact]
     public async Task ListContextsAsync_ThrowsOnEmptyLanguage()
     {
@@ -311,6 +341,44 @@ public class CodesAdapterTests
             };
             return Task.FromResult(response);
         });
+    }
+
+    [Theory]
+    [InlineData("", new string[0])]
+    [InlineData("data: {\"type\":\"init\",\"text\":\"exec-cut\",\"timestamp\":1}\n\n", new string[0])]
+    [InlineData("data: {\"type\":\"init\",\"text\":\"exec-cut\",\"timestamp\":1}\n\ndata: {\"type\":\"stdout\",\"text\":\"step 1\\n\",\"timestamp\":2}\n\n", new[] { "step 1\n" })]
+    public async Task RunAsync_RejectsStreamWithoutTerminalEvent(string sseBody, string[] expectedStdout)
+    {
+        var seenStdout = new List<string>();
+        var sseHandler = new StubHttpMessageHandler((_, _) =>
+        {
+            var response = new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(sseBody, Encoding.UTF8, "text/event-stream")
+            };
+            return Task.FromResult(response);
+        });
+
+        var adapter = CreateAdapter(
+            new StubHttpMessageHandler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK))),
+            sseHandler);
+
+        var ex = await Assert.ThrowsAsync<SandboxException>(() => adapter.RunAsync(
+            "long_job()",
+            new RunCodeOptions
+            {
+                Handlers = new ExecutionHandlers
+                {
+                    OnStdout = msg =>
+                    {
+                        seenStdout.Add(msg.Text);
+                        return Task.CompletedTask;
+                    }
+                }
+            }));
+
+        Assert.Equal(SandboxErrorCodes.CommandStreamIncomplete, ex.Error.Code);
+        Assert.Equal(expectedStdout, seenStdout);
     }
 
     private static async Task DrainAsync<T>(IAsyncEnumerable<T> source)

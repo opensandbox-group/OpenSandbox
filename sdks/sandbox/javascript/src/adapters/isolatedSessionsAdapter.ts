@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import { SandboxError, SandboxException } from "../core/exceptions.js";
 import { createExecdClient } from "../openapi/execdClient.js";
 import { IsolatedFilesystemAdapter } from "./isolatedFilesystemAdapter.js";
 import { throwOnFailedResponse } from "./openapiError.js";
@@ -235,6 +236,13 @@ export class IsolatedSessionsAdapter implements IsolationService {
       fallbackErrorMessage: "Run in isolated session failed",
     })) {
       await dispatcher.dispatch(ev as any);
+    }
+
+    if (execution.complete == null && execution.error == null) {
+      throw new SandboxException({
+        message: "Foreground command stream ended without a terminal event",
+        error: new SandboxError(SandboxError.COMMAND_STREAM_INCOMPLETE),
+      });
     }
 
     execution.exitCode = inferExecutionExitCode(execution);

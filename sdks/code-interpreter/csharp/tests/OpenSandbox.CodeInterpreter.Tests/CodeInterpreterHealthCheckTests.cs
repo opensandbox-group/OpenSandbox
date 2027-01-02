@@ -125,6 +125,98 @@ public class CodeInterpreterHealthCheckTests
         await sandbox.DisposeAsync();
     }
 
+    [Theory]
+    [InlineData(401)]
+    [InlineData(403)]
+    public async Task CreateAsync_RethrowsAuthRejectionFromPingWithoutRetrying(int statusCode)
+    {
+        var commands = new Mock<IExecdCommands>();
+        var sandbox = await CreateConnectedSandboxAsync(commands.Object);
+        var authError = new SandboxApiException($"HTTP {statusCode}", statusCode: statusCode);
+        var codes = new FakeCodes(
+            pingSucceedsAfter: int.MaxValue,
+            ping: _ => Task.FromException<bool>(authError));
+        var factory = new FakeAdapterFactory(codes);
+
+        var ex = await Assert.ThrowsAsync<SandboxApiException>(() =>
+            CodeInterpreter.CreateAsync(sandbox, new CodeInterpreterCreateOptions
+            {
+                AdapterFactory = factory,
+                ReadyTimeoutSeconds = 10,
+                HealthCheckPollingInterval = 1
+            }));
+
+        Assert.Same(authError, ex);
+        Assert.Equal(1, codes.PingAttempts);
+        commands.Verify(
+            x => x.RunAsync(
+                It.IsAny<string>(),
+                It.IsAny<RunCommandOptions?>(),
+                It.IsAny<ExecutionHandlers?>(),
+                It.IsAny<CancellationToken>()),
+            Times.Never);
+        await sandbox.DisposeAsync();
+    }
+
+    [Theory]
+    [InlineData(401)]
+    [InlineData(403)]
+    public async Task CreateAsync_RethrowsAuthRejectionFromRuntimeCheckWithoutRetrying(int statusCode)
+    {
+        var authError = new SandboxApiException($"HTTP {statusCode}", statusCode: statusCode);
+        var commands = new Mock<IExecdCommands>();
+        commands
+            .Setup(x => x.RunAsync(
+                It.IsAny<string>(),
+                It.IsAny<RunCommandOptions?>(),
+                It.IsAny<ExecutionHandlers?>(),
+                It.IsAny<CancellationToken>()))
+            .Returns(Task.FromException<Execution>(authError));
+        var sandbox = await CreateConnectedSandboxAsync(commands.Object);
+        var codes = new FakeCodes(pingSucceedsAfter: 1);
+        var factory = new FakeAdapterFactory(codes);
+
+        var ex = await Assert.ThrowsAsync<SandboxApiException>(() =>
+            CodeInterpreter.CreateAsync(sandbox, new CodeInterpreterCreateOptions
+            {
+                AdapterFactory = factory,
+                ReadyTimeoutSeconds = 1,
+                HealthCheckPollingInterval = 1
+            }));
+
+        Assert.Same(authError, ex);
+        Assert.Equal(1, codes.PingAttempts);
+        commands.Verify(
+            x => x.RunAsync(
+                It.IsAny<string>(),
+                It.IsAny<RunCommandOptions?>(),
+                It.IsAny<ExecutionHandlers?>(),
+                It.IsAny<CancellationToken>()),
+            Times.Once);
+        await sandbox.DisposeAsync();
+    }
+
+    [Theory]
+    [InlineData(401)]
+    [InlineData(403)]
+    public async Task IsHealthyAsync_RemainsFalseOnAuthRejection(int statusCode)
+    {
+        var sandbox = await CreateConnectedSandboxAsync();
+        var authError = new SandboxApiException($"HTTP {statusCode}", statusCode: statusCode);
+        var codes = new FakeCodes(
+            pingSucceedsAfter: 1,
+            ping: _ => Task.FromException<bool>(authError));
+        var interpreter = await CodeInterpreter.CreateAsync(sandbox, new CodeInterpreterCreateOptions
+        {
+            AdapterFactory = new FakeAdapterFactory(codes),
+            SkipHealthCheck = true
+        });
+
+        Assert.False(await interpreter.IsHealthyAsync());
+        Assert.Equal(1, codes.PingAttempts);
+        await sandbox.DisposeAsync();
+    }
+
     [Fact]
     public async Task CreateAsync_ThrowsWhenRuntimeProcessNeverAppears()
     {

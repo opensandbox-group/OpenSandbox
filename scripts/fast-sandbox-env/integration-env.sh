@@ -3097,13 +3097,13 @@ egress_vault_sealed_ready() {
 	egress_vault_keyring_matches "" ""
 }
 
-# Assert the P2P outcome from DART block counters: the artifact set is
-# pulled ~once per 4MiB block from the origin cluster-wide, and extra nodes
-# must be fed by peers, not the origin.
+# Coalesced DART reads count once per caller, but only one copy crosses
+# the wire. Compare transfer bytes with the three published object sizes.
 p2p_evidence() { # description
 	local description="$1"
-	local pods pod manifest_ref manifest_key build_dir expected_blocks=0 stat_json
-	local origin_total=0 peer_total=0 cache_total=0 size source value active_nodes=0 node_total
+	local pods pod manifest_ref manifest_key build_dir expected_bytes=0 stat_json
+	local origin_total=0 peer_total=0 size counters origin peer client active_nodes=0
+	local allowance=$((4 * 4194304)) # four 4 MiB blocks
 	manifest_ref="$(osb_api template get "$TEMPLATE_ID" -o json 2>/dev/null | jq -r '.status.manifest_ref // empty')"
 	manifest_key="${manifest_ref#s3://$RUSTFS_BUCKET/}"
 	build_dir="$(dirname "$manifest_key")"
@@ -3113,39 +3113,35 @@ p2p_evidence() { # description
 			|| die "rc stat failed for published $object (publish incomplete?): $stat_json"
 		size="$(jq -er '.size_bytes | numbers' <<<"$stat_json" 2>/dev/null)" \
 			|| die "rc stat returned no numeric size_bytes for published $object"
-		expected_blocks=$((expected_blocks + (size + 4194303) / 4194304))
+		expected_bytes=$((expected_bytes + size))
 	done
 	pods="$(runtime_pods)"
 	for pod in $pods; do
-		node_total=0
-		while read -r source value; do
-			case "$source" in
-				origin) origin_total=$((origin_total + value)); node_total=$((node_total + value)) ;;
-				peer) peer_total=$((peer_total + value)); node_total=$((node_total + value)) ;;
-				cache) cache_total=$((cache_total + value)); node_total=$((node_total + value)) ;;
-			esac
-		done < <(dart_source_counters "$pod")
-		[[ "$node_total" -gt 0 ]] && active_nodes=$((active_nodes + 1))
+		counters="$(dart_byte_counters "$pod")" || fail "missing DART transfer counters on $pod"
+		read -r origin peer client <<<"$counters"
+		origin_total=$((origin_total + origin))
+		peer_total=$((peer_total + peer))
+		[[ "$client" -gt 0 ]] && active_nodes=$((active_nodes + 1))
 	done
-	log "p2p evidence ($description): expected origin=$expected_blocks blocks; cluster origin=$origin_total peer=$peer_total cache=$cache_total active-nodes=$active_nodes"
-	[[ "$origin_total" -ge "$expected_blocks" ]] || fail "cluster origin $origin_total < expected $expected_blocks blocks"
-	[[ "$origin_total" -le $((expected_blocks + 4)) ]] \
-		|| fail "origin amplified: $origin_total > $((expected_blocks + 4)): pulls were not deduplicated by DART"
+	log "p2p evidence ($description): expected origin=$expected_bytes bytes; cluster origin=$origin_total peer=$peer_total active-nodes=$active_nodes"
+	[[ "$origin_total" -ge "$expected_bytes" ]] || fail "cluster origin $origin_total < expected $expected_bytes bytes"
+	[[ "$origin_total" -le $((expected_bytes + allowance)) ]] \
+		|| fail "origin amplified: $origin_total > $((expected_bytes + allowance)) bytes"
 	if [[ "$active_nodes" -ge 2 ]]; then
 		[[ "$peer_total" -gt 0 ]] || fail "no peer traffic across $active_nodes nodes: the second node was not served by the peer"
-		pass "P2P evidence ($description): origin ~1 fetch per block (cluster=$origin_total/$expected_blocks), peer=$peer_total, nodes=$active_nodes"
-	else
-		pass "P2P evidence ($description): origin ~1 fetch per block (cluster=$origin_total/$expected_blocks) on $active_nodes node (no peer needed)"
 	fi
+	pass "P2P evidence ($description): origin=$origin_total/$expected_bytes bytes, peer=$peer_total bytes, nodes=$active_nodes"
 }
 
-dart_source_counters() { # pod -> "<source> <value>" lines
+dart_byte_counters() { # pod -> origin_in peer_in client
 	local pod="$1"
 	kubectl exec -n "$NS" "$pod" -- sh -c 'curl -fsS --noproxy "*" http://127.0.0.1:8147/metrics' 2>/dev/null \
-		| awk '/^dart_block_source_total\{source="(cache|peer|origin)"\}/ {
-			match($0, /source="[^"]+"/); s = substr($0, RSTART + 8, RLENGTH - 9)
-			match($0, /} [0-9]+$/); print s, substr($0, RSTART + 2)
-		}'
+		| awk -F'[" ]' '
+			/^dart_bytes_total\{direction="(origin_in|peer_in|client)"\} [0-9]+$/ { bytes[$2] = $4 }
+			END {
+				if (!("origin_in" in bytes) || !("peer_in" in bytes) || !("client" in bytes)) exit 1
+				print bytes["origin_in"], bytes["peer_in"], bytes["client"]
+			}'
 }
 
 # --- stage: idle-pause Redis (OSEP-0024 profile)
@@ -3251,13 +3247,17 @@ path = "/var/lib/opensandbox-server/opensandbox.db"
 TOML
 	fi
 	if [[ "$IDLE_PAUSE" == "1" ]]; then
-		# Dotted keys nest the redis sub-table.
+		# Dotted keys nest the redis sub-table. Route server-originated
+		# activeProbe requests to the in-cluster ingress-gateway Service because
+		# server.gateway.host (127.0.0.1:$GATEWAY_HOST_PORT) is a host-side Kind
+		# port publish unreachable from inside the server pod.
 		cat >> "$GEN_DIR/osb-server-config.toml" <<TOML
 
 [automation.idle_pause]
 enabled = true
 sweep_interval_seconds = 5
 activity_ttl_seconds = 1800
+probe_gateway_address = "opensandbox-ingress-gateway.$OSB_NS.svc.cluster.local:80"
 redis.dsn = "$REDIS_DSN"
 redis.lock_ttl_seconds = 30
 TOML
@@ -4182,6 +4182,12 @@ vault_template_snapshot_bundle() { # <snapshot-id> -> vault.json bytes from S3 t
 	rc cat "chain/$RUSTFS_BUCKET/$key" 2>/dev/null
 }
 
+vault_bundle_uploaded() { # <reader> <id> -> true once vault.json bytes are readable
+	local bundle
+	bundle="$("$1" "$2")" || return 1
+	[[ -n "$bundle" ]]
+}
+
 vault_egress_restart_total() {
 	local pods pod count total=0
 	pods="$(pool_pods)" || return 1
@@ -4307,6 +4313,10 @@ vault_lifecycle_verify() {
 		vault_log_contains "subject s-$sandbox_uid: vault exported to snapshot bundle"
 	checkpoint_ref="$(kubectl -n "$RESOURCE_NS" get sandbox "$VERIFY_ID" -o jsonpath='{.status.runtime.checkpoint.manifestRef}' 2>/dev/null || true)"
 	if [[ "$checkpoint_ref" == "s3://$RUSTFS_BUCKET/"* ]]; then
+		# Paused means the checkpoint is resumable, not that its upload has
+		# finished; wait for vault.json with a bound before reading it (#4351).
+		wait_for "checkpoint vault.json uploaded to $checkpoint_ref" 120 \
+			vault_bundle_uploaded vault_checkpoint_bundle "$VERIFY_ID"
 		checkpoint_bundle="$(vault_checkpoint_bundle "$VERIFY_ID")" \
 			|| fail "vault verify: failed to read checkpoint vault.json from $checkpoint_ref"
 		vault_assert_sealed_envelope "$checkpoint_bundle" "checkpoint" "$initial_kid" "$vault_secret" \
@@ -4375,14 +4385,18 @@ vault_lifecycle_verify() {
 		wait_for "vault reloaded from sealed file after egress restart (kid=$next_kid)" 120 \
 			vault_log_contains "subject s-$sandbox_uid: vault reloaded from file (sealed, kid=$next_kid,"
 		wait_for "vault revision preserved after egress restart" 240 vault_revision_is "$rev"
+		# Killing egress transiently clears the Sandbox CR Ready condition until
+		# the controller re-observes the replayed binding; wait for the server's
+		# Running view before snapshot create (which returns 409 otherwise).
+		wait_for "vault sandbox Running after egress restart" 120 sandbox_running
 		pass "vault reloaded from sealed file after egress restart (kid=$next_kid, revision $rev preserved)"
 	fi
 
 	# 5) template snapshot carry (OSEP-0040 scope=template): seal-free export
 	#    keeps source live, S3 vault.json is sealed with scope=template, and a
 	#    clone sandbox with a distinct UID inherits the sealed vault.
-	snap_out="$(osb_api snapshot create "$source_id" --name env-vault-seal -o json 2>/dev/null)" \
-		|| fail "vault verify: template snapshot create failed for $source_id"
+	snap_out="$(osb_api snapshot create "$source_id" --name env-vault-seal -o json 2>"$LOGS_DIR/vault-snapshot-create.err")" \
+		|| fail "vault verify: template snapshot create failed for $source_id: $(tr '\n' ' ' < "$LOGS_DIR/vault-snapshot-create.err" 2>/dev/null | head -c 300)"
 	vault_snap_id="$(printf '%s' "$snap_out" | jq -r '.id // empty')"
 	[[ -n "$vault_snap_id" && "$vault_snap_id" != "null" ]] \
 		|| fail "vault verify: template snapshot create carried no id"
@@ -4397,6 +4411,10 @@ vault_lifecycle_verify() {
 	snap_cr="osb-snap-$(printf '%s' "$vault_snap_id" | tr -d '-')"
 	snap_ref="$(kubectl -n "$RESOURCE_NS" get sandboxsnapshot "$snap_cr" -o jsonpath='{.status.manifestRef}' 2>/dev/null || true)"
 	if [[ "$snap_ref" == "s3://$RUSTFS_BUCKET/"* ]]; then
+		# Snapshot publication can be reported before every object has landed;
+		# wait for vault.json with a bound before reading it (#4351).
+		wait_for "template snapshot vault.json uploaded to $snap_ref" 120 \
+			vault_bundle_uploaded vault_template_snapshot_bundle "$vault_snap_id"
 		snap_bundle="$(vault_template_snapshot_bundle "$vault_snap_id")" \
 			|| fail "vault verify: failed to read template snapshot vault.json from $snap_ref"
 		vault_assert_sealed_envelope "$snap_bundle" "template" "$next_kid" "$vault_secret" \

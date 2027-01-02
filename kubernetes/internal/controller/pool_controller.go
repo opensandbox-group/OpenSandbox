@@ -440,18 +440,18 @@ func (r *PoolReconciler) reconcilePool(ctx context.Context, pool *sandboxv1alpha
 		}
 
 		// 5. Handle pool scale
-		toDeletePods := append(updateResult.ToDeletePods, schedResult.ToDelete...)
 		// Scheduling identifies idle pods from schedulePods before the rolling update.
 		// Its complement counts only allocations with a pod in that same population.
 		allocatedCnt := int32(len(schedulePods) - len(schedResult.IdlePods))
 		args := &scaleArgs{
-			updateRevision: updateResult.UpdateRevision,
-			pods:           schedulePods,
-			totalPodCnt:    totalPodCnt,
-			allocatedCnt:   allocatedCnt,
-			idlePods:       updateResult.IdlePods,
-			toDeletePods:   toDeletePods,
-			supplyCnt:      schedResult.SupplyCnt + updateResult.SupplyUpdateRevision,
+			updateRevision:   updateResult.UpdateRevision,
+			pods:             schedulePods,
+			totalPodCnt:      totalPodCnt,
+			allocatedCnt:     allocatedCnt,
+			idlePods:         updateResult.IdlePods,
+			toDeletePods:     schedResult.ToDelete,
+			updateDeletePods: updateResult.ToDeletePods,
+			supplyCnt:        schedResult.SupplyCnt + updateResult.SupplyUpdateRevision,
 		}
 
 		scalePending, err := r.scalePool(ctx, latestPool, args)
@@ -867,6 +867,12 @@ func (r *PoolReconciler) syncSandboxConcurrently(ctx context.Context, batchSandb
 	return gerrors.Join(errs...)
 }
 
+// recycleTask identifies one (sandbox, pod) recycle unit.
+type recycleTask struct {
+	sandboxName string
+	podName     string
+}
+
 type recycleOutcome struct {
 	succeeded  map[string][]string
 	toDelete   []string
@@ -886,6 +892,7 @@ func (r *PoolReconciler) doRecycle(ctx context.Context, pool *sandboxv1alpha1.Po
 	}
 
 	eligible := make(map[string][]string, len(toRecycle))
+	identities := make(map[recycleTask]string, len(toRecycle))
 	var errs []error
 	for sandboxName, podNames := range toRecycle {
 		key := client.ObjectKey{Namespace: pool.Namespace, Name: sandboxName}
@@ -893,6 +900,12 @@ func (r *PoolReconciler) doRecycle(ctx context.Context, pool *sandboxv1alpha1.Po
 		err := r.APIReader.Get(ctx, key, latestSandbox)
 		if errors.IsNotFound(err) {
 			eligible[sandboxName] = podNames
+			// The sandbox is gone, so its instance identity is unknown. Leave the
+			// identity empty so handlers continue any record already stored on the
+			// Pod instead of treating the orphan cleanup as a new sandbox.
+			for _, podName := range podNames {
+				identities[recycleTask{sandboxName: sandboxName, podName: podName}] = ""
+			}
 			continue
 		}
 		if err != nil {
@@ -913,6 +926,11 @@ func (r *PoolReconciler) doRecycle(ctx context.Context, pool *sandboxv1alpha1.Po
 			}
 			outcome.orphans[sandboxName] = sets.New(orphans...)
 			eligiblePods = append(eligiblePods, orphans...)
+			// Orphan pods were left behind by an earlier sandbox of the same name,
+			// so the live sandbox's identity does not describe their stored record.
+			for _, podName := range orphans {
+				identities[recycleTask{sandboxName: sandboxName, podName: podName}] = ""
+			}
 		}
 
 		var allowed []string
@@ -923,6 +941,10 @@ func (r *PoolReconciler) doRecycle(ctx context.Context, pool *sandboxv1alpha1.Po
 			} else {
 				outcome.deferred = outcome.deferred || len(allowed) < len(owned)
 				eligiblePods = append(eligiblePods, allowed...)
+				liveID := recycleRecordID(latestSandbox)
+				for _, podName := range allowed {
+					identities[recycleTask{sandboxName: sandboxName, podName: podName}] = liveID
+				}
 			}
 		}
 		if len(eligiblePods) == 0 {
@@ -942,10 +964,23 @@ func (r *PoolReconciler) doRecycle(ctx context.Context, pool *sandboxv1alpha1.Po
 		return outcome, gerrors.Join(append(errs, fmt.Errorf("failed to get recycle handler for pool %s: %w", pool.Name, err))...)
 	}
 
-	results := r.runRecycleTasks(ctx, pool, pods, eligible, handler, completedPods)
+	results := r.runRecycleTasks(ctx, pool, pods, eligible, identities, handler, completedPods)
 	outcome.succeeded, outcome.toDelete, err = collectRecycleResults(ctx, results)
 	outcome.inProgress = hasInProgressRecycle(results)
 	return outcome, gerrors.Join(append(errs, err)...)
+}
+
+// recycleRecordID returns the identity the sandbox uses to drive pod recycling.
+// The BatchSandbox UID distinguishes a recreated sandbox that reuses the name and
+// Pod of an earlier sandbox: with only the name, a restart record that already
+// completed for the earlier sandbox would mark the recreated sandbox's release as
+// recycled without restarting the containers again. Falls back to the name when
+// the sandbox has no UID (e.g. an unsaved object) or is already gone.
+func recycleRecordID(sandbox *sandboxv1alpha1.BatchSandbox) string {
+	if sandbox.UID != "" {
+		return string(sandbox.UID)
+	}
+	return sandbox.Name
 }
 
 // partitionRecyclePodsByOwnership splits queued recycle pods between entries
@@ -1004,22 +1039,21 @@ type recycleResult struct {
 }
 
 // runRecycleTasks executes TryRecycle concurrently for each (sandbox, pod) pair and
-// returns one result per task.
-func (r *PoolReconciler) runRecycleTasks(ctx context.Context, pool *sandboxv1alpha1.Pool, pods []*corev1.Pod, toRecycle map[string][]string, handler recycle.Handler, completedPods sets.Set[string]) []recycleResult {
+// returns one result per task. identities maps each task to the sandbox instance
+// recorded by handlers: the live BatchSandbox UID (or its name when it has no UID)
+// for pods owned by that sandbox, and empty for orphan pods or a sandbox that is
+// already gone, so handlers continue the record already stored on the Pod.
+func (r *PoolReconciler) runRecycleTasks(ctx context.Context, pool *sandboxv1alpha1.Pool, pods []*corev1.Pod, toRecycle map[string][]string, identities map[recycleTask]string, handler recycle.Handler, completedPods sets.Set[string]) []recycleResult {
 	podByName := make(map[string]*corev1.Pod, len(pods))
 	for _, p := range pods {
 		podByName[p.Name] = p
 	}
 
 	// Flatten the map into an ordered slice so goroutines can write by index.
-	type task struct {
-		sandboxName string
-		podName     string
-	}
-	var tasks []task
+	var tasks []recycleTask
 	for sandboxName, podNames := range toRecycle {
 		for _, podName := range podNames {
-			tasks = append(tasks, task{sandboxName: sandboxName, podName: podName})
+			tasks = append(tasks, recycleTask{sandboxName: sandboxName, podName: podName})
 		}
 	}
 
@@ -1056,7 +1090,7 @@ func (r *PoolReconciler) runRecycleTasks(ctx context.Context, pool *sandboxv1alp
 					pod = nil
 				}
 			}
-			status, err := handler.TryRecycle(ctx, pool, pod, &recycle.Spec{ID: localTask.sandboxName})
+			status, err := handler.TryRecycle(ctx, pool, pod, &recycle.Spec{ID: identities[localTask]})
 			results[localIdx] = recycleResult{sandboxName: localTask.sandboxName, podName: localTask.podName, status: status, err: err}
 		}()
 	}
@@ -1386,13 +1420,14 @@ func (r *PoolReconciler) updatePool(ctx context.Context, pool *sandboxv1alpha1.P
 }
 
 type scaleArgs struct {
-	updateRevision string
-	pods           []*corev1.Pod
-	totalPodCnt    int32 // all pods including evicting ones; see scalePool for how PoolMax applies to it
-	allocatedCnt   int32
-	supplyCnt      int32 // to create
-	idlePods       []string
-	toDeletePods   []string
+	updateRevision   string
+	pods             []*corev1.Pod
+	totalPodCnt      int32 // all pods including evicting ones; see scalePool for how PoolMax applies to it
+	allocatedCnt     int32
+	supplyCnt        int32 // to create
+	idlePods         []string
+	toDeletePods     []string
+	updateDeletePods []string
 }
 
 type scheduleResult struct {
@@ -1441,7 +1476,6 @@ func (r *PoolReconciler) scalePool(ctx context.Context, pool *sandboxv1alpha1.Po
 	// allocation until the sandbox hands it back, and one the update already
 	// retired is replaced through its own supply, so both stay out of this loop.
 	idlePods := sets.New(args.idlePods...)
-	toDeletePods := args.toDeletePods
 	var finishedPods []*corev1.Pod
 	schedulablePods := make([]*corev1.Pod, 0, len(pods))
 	for _, pod := range pods {
@@ -1473,7 +1507,7 @@ func (r *PoolReconciler) scalePool(ctx context.Context, pool *sandboxv1alpha1.Po
 		"allocatedCnt", allocatedCnt, "bufferCnt", bufferCnt,
 		"desiredBufferCnt", desiredBufferCnt, "supplyCnt", supplyCnt,
 		"desiredSchedulableCnt", desiredSchedulableCnt, "maxNewPods", maxNewPods,
-		"toDeletePods", len(toDeletePods), "idlePods", len(args.idlePods),
+		"toDeletePods", len(args.toDeletePods)+len(args.updateDeletePods), "idlePods", len(args.idlePods),
 		"finishedPods", len(finishedPods))
 
 	if desiredSchedulableCnt > schedulableCnt && maxNewPods > 0 {
@@ -1493,6 +1527,18 @@ func (r *PoolReconciler) scalePool(ctx context.Context, pool *sandboxv1alpha1.Po
 		}
 	}
 
+	// If creation failed, keep serving old-revision Pods. Recycling and
+	// removal of unavailable Pods must still make progress.
+	updateDeletes := args.updateDeletePods
+	if len(errs) > 0 && len(updateDeletes) > 0 {
+		updateDeletes = nil
+		for _, pod := range plannedDeletions(podsByName(pods), args.updateDeletePods) {
+			if !utils.IsPodReady(pod) {
+				updateDeletes = append(updateDeletes, pod.Name)
+			}
+		}
+	}
+	toDeletePods := append(updateDeletes, args.toDeletePods...)
 	scaleIn := int32(0)
 	if desiredSchedulableCnt < schedulableCnt {
 		scaleIn = schedulableCnt - desiredSchedulableCnt

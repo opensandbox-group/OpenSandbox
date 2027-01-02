@@ -210,7 +210,7 @@ func buildMitmdumpChildEnv(base []string, home string, cfg Config) []string {
 	clean := make([]string, 0, len(env)+12)
 	for _, value := range env {
 		name, _, _ := strings.Cut(value, "=")
-		if strings.HasPrefix(name, subjectRevisionEnvPrefix) || (s.TLSAdmission && name == "PYTHONUNBUFFERED") {
+		if strings.HasPrefix(name, subjectRevisionEnvPrefix) {
 			continue
 		}
 		clean = append(clean, value)
@@ -225,8 +225,7 @@ func buildMitmdumpChildEnv(base []string, home string, cfg Config) []string {
 		subjectRevisionEnvPrefix+"RETAINED_PAYLOAD_BUDGET="+strconv.FormatInt(s.RetainedPayloadBudget, 10),
 	)
 	if s.TLSAdmission {
-		// mitmdump writes gauge samples to a pipe while the child is running.
-		clean = append(clean, "PYTHONUNBUFFERED=1", subjectRevisionEnvPrefix+"TLS_ADMISSION=true",
+		clean = append(clean, subjectRevisionEnvPrefix+"TLS_ADMISSION=true",
 			subjectRevisionEnvPrefix+"TLS_CAPACITY="+strconv.Itoa(s.TLSCapacity),
 			subjectRevisionEnvPrefix+"PROCESS_TLS_CAPACITY="+strconv.Itoa(s.ProcessTLSCapacity),
 			subjectRevisionEnvPrefix+"DRAIN_TIMEOUT_SECONDS="+strconv.Itoa(s.DrainTimeoutSeconds),
@@ -410,13 +409,15 @@ func buildMitmdumpArgs(cfg Config) []string {
 }
 
 func buildMitmdumpEnv(base []string, home string, revisionIPC *RevisionIPCConfig) []string {
-	blocked := make(map[string]struct{}, len(revisionIPCEnvNames)+1)
+	blocked := make(map[string]struct{}, len(revisionIPCEnvNames)+2)
 	for _, name := range revisionIPCEnvNames {
 		blocked[name] = struct{}{}
 	}
 	// Control-plane API authentication token is never needed by the unprivileged mitmproxy child.
 	blocked[constants.EnvEgressToken] = struct{}{}
-	env := make([]string, 0, len(base)+1+len(revisionIPCEnvNames))
+	// Always force unbuffered stdout/stderr so piped credential proxy logs flush immediately.
+	blocked["PYTHONUNBUFFERED"] = struct{}{}
+	env := make([]string, 0, len(base)+2+len(revisionIPCEnvNames))
 	for _, value := range base {
 		name, _, found := strings.Cut(value, "=")
 		if _, remove := blocked[name]; found && remove {
@@ -424,7 +425,7 @@ func buildMitmdumpEnv(base []string, home string, revisionIPC *RevisionIPCConfig
 		}
 		env = append(env, value)
 	}
-	env = append(env, "HOME="+home)
+	env = append(env, "HOME="+home, "PYTHONUNBUFFERED=1")
 	if revisionIPC != nil {
 		env = append(env,
 			revisionIPCSocketEnv+"="+revisionIPC.SocketPath,

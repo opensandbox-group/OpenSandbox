@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import codecs
 import os
 import stat
 import sys
@@ -91,7 +92,11 @@ def file_cat(
 @click.argument("sandbox_id")
 @click.argument("path")
 @click.option("--content", "-c", default=None, help="Content to write. Reads from stdin if not provided.")
-@click.option("--encoding", default="utf-8", help="File encoding.")
+@click.option(
+    "--encoding",
+    default="utf-8",
+    help="Encoding for --content or typed input. Piped input is written unchanged.",
+)
 @_mode_option()
 @click.option("--owner", default=None, help="File owner.")
 @click.option("--group", default=None, help="File group.")
@@ -111,11 +116,18 @@ def file_write(
 ) -> None:
     """Write content to a file in the sandbox."""
     prepare_output(obj, output_format, allowed=("table", "json", "yaml"), fallback="table")
-    file_content = content
-    if file_content is None:
-        if sys.stdin.isatty():
-            click.echo("Reading from stdin (Ctrl+D to finish):", err=True)
+    file_content: str | bytes
+    if content is not None:
+        file_content = content
+    elif sys.stdin.isatty():
+        click.echo("Reading from stdin (Ctrl+D to finish):", err=True)
         file_content = sys.stdin.read()
+    else:
+        # Text mode would decode the pipe with the ANSI code page on Windows
+        # and rewrite line endings, so keep the bytes.
+        if codecs.lookup(encoding).name != "utf-8":
+            obj.output.warning("--encoding does not convert piped input")
+        file_content = click.get_binary_stream("stdin").read()
 
     sandbox = obj.connect_sandbox(sandbox_id)
     try:

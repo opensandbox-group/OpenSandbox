@@ -111,7 +111,7 @@ func (s *policyServer) applyRevisionPolicyLocked(ctx context.Context, m *mitmTra
 	}
 	base := &effectivePolicyBase{inputs: candidate.inputs, epoch: candidate.PolicyEpoch()}
 	snapshot := candidate.Snapshot()
-	nftPolicy := candidate.EffectivePolicy().WithExtraAllowIPs(s.nameserverIPs)
+	nftPolicy := candidate.EffectivePolicy().WithResolverAllow(s.resolvers)
 	session := m.revisionSession
 	config, err := session.MitmproxyConfig()
 	if err != nil || !validRevisionMutationConfig(config) {

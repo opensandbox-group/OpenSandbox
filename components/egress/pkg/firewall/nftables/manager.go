@@ -940,6 +940,10 @@ func writeEstablishedPortRule(b *strings.Builder, pd EstablishedPortDrop, verb s
 		}
 		fmt.Fprintf(b, "add rule inet %s %s %s %s tcp dport { %s } %s\n",
 			tableName, chainName, daddr, addr, portsClause, clause)
+		if pd.UDP {
+			fmt.Fprintf(b, "add rule inet %s %s %s %s udp dport { %s } %s\n",
+				tableName, chainName, daddr, addr, portsClause, clause)
+		}
 	case pd.Prefix.IsValid():
 		pfx := pd.Prefix.Masked()
 		daddr := "ip daddr"
@@ -964,7 +968,8 @@ func writeElements(b *strings.Builder, setName string, elems []string) {
 // writePortScopedRules emits one "add rule" line per rule, preserving
 // declaration order. A rule with no Target applies to all destinations
 // (bare "tcp dport { ... }" covers both address families); the dport set
-// mixes ports and lo-hi intervals. TCP only.
+// mixes ports and lo-hi intervals. TCP only, except that a rule for a DNS
+// resolver endpoint (UDP set) also covers UDP.
 func writePortScopedRules(b *strings.Builder, chain string, rules []policy.PortScopedRule, verb string) {
 	for _, r := range rules {
 		members := make([]string, 0, len(r.Ports)+len(r.Ranges))
@@ -984,6 +989,9 @@ func writePortScopedRules(b *strings.Builder, chain string, rules []policy.PortS
 			daddr = "ip6 daddr"
 		}
 		fmt.Fprintf(b, "add rule inet %s %s %s %s tcp dport { %s } %s\n", tableName, chain, daddr, r.Target, portsClause, verb)
+		if r.UDP {
+			fmt.Fprintf(b, "add rule inet %s %s %s %s udp dport { %s } %s\n", tableName, chain, daddr, r.Target, portsClause, verb)
+		}
 	}
 }
 

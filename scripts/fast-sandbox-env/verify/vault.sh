@@ -228,6 +228,12 @@ vault_template_snapshot_bundle() { # <snapshot-id> -> vault.json bytes from S3 t
 	rc cat "chain/$RUSTFS_BUCKET/$key" 2>/dev/null
 }
 
+vault_bundle_uploaded() { # <reader> <id> -> true once vault.json bytes are readable
+	local bundle
+	bundle="$("$1" "$2")" || return 1
+	[[ -n "$bundle" ]]
+}
+
 vault_egress_restart_total() {
 	local pods pod count total=0
 	pods="$(pool_pods)" || return 1
@@ -356,6 +362,10 @@ vault_lifecycle_verify() {
 		vault_log_contains "subject s-$sandbox_uid: vault exported to snapshot bundle"
 	checkpoint_ref="$(kubectl -n "$RESOURCE_NS" get sandbox "$VERIFY_ID" -o jsonpath='{.status.runtime.checkpoint.manifestRef}' 2>/dev/null || true)"
 	if [[ "$checkpoint_ref" == "s3://$RUSTFS_BUCKET/"* ]]; then
+		# Paused means the checkpoint is resumable, not that its upload has
+		# finished; wait for vault.json with a bound before reading it (#4351).
+		wait_for "checkpoint vault.json uploaded to $checkpoint_ref" 120 \
+			vault_bundle_uploaded vault_checkpoint_bundle "$VERIFY_ID"
 		checkpoint_bundle="$(vault_checkpoint_bundle "$VERIFY_ID")" \
 			|| fail "vault verify: failed to read checkpoint vault.json from $checkpoint_ref"
 		vault_assert_sealed_envelope "$checkpoint_bundle" "checkpoint" "$initial_kid" "$vault_secret" \
@@ -424,14 +434,18 @@ vault_lifecycle_verify() {
 		wait_for "vault reloaded from sealed file after egress restart (kid=$next_kid)" 120 \
 			vault_log_contains "subject s-$sandbox_uid: vault reloaded from file (sealed, kid=$next_kid,"
 		wait_for "vault revision preserved after egress restart" 240 vault_revision_is "$rev"
+		# Killing egress transiently clears the Sandbox CR Ready condition until
+		# the controller re-observes the replayed binding; wait for the server's
+		# Running view before snapshot create (which returns 409 otherwise).
+		wait_for "vault sandbox Running after egress restart" 120 sandbox_running
 		pass "vault reloaded from sealed file after egress restart (kid=$next_kid, revision $rev preserved)"
 	fi
 
 	# 5) template snapshot carry (OSEP-0040 scope=template): seal-free export
 	#    keeps source live, S3 vault.json is sealed with scope=template, and a
 	#    clone sandbox with a distinct UID inherits the sealed vault.
-	snap_out="$(osb_api snapshot create "$source_id" --name env-vault-seal -o json 2>/dev/null)" \
-		|| fail "vault verify: template snapshot create failed for $source_id"
+	snap_out="$(osb_api snapshot create "$source_id" --name env-vault-seal -o json 2>"$LOGS_DIR/vault-snapshot-create.err")" \
+		|| fail "vault verify: template snapshot create failed for $source_id: $(tr '\n' ' ' < "$LOGS_DIR/vault-snapshot-create.err" 2>/dev/null | head -c 300)"
 	vault_snap_id="$(printf '%s' "$snap_out" | jq -r '.id // empty')"
 	[[ -n "$vault_snap_id" && "$vault_snap_id" != "null" ]] \
 		|| fail "vault verify: template snapshot create carried no id"
@@ -446,6 +460,10 @@ vault_lifecycle_verify() {
 	snap_cr="osb-snap-$(printf '%s' "$vault_snap_id" | tr -d '-')"
 	snap_ref="$(kubectl -n "$RESOURCE_NS" get sandboxsnapshot "$snap_cr" -o jsonpath='{.status.manifestRef}' 2>/dev/null || true)"
 	if [[ "$snap_ref" == "s3://$RUSTFS_BUCKET/"* ]]; then
+		# Snapshot publication can be reported before every object has landed;
+		# wait for vault.json with a bound before reading it (#4351).
+		wait_for "template snapshot vault.json uploaded to $snap_ref" 120 \
+			vault_bundle_uploaded vault_template_snapshot_bundle "$vault_snap_id"
 		snap_bundle="$(vault_template_snapshot_bundle "$vault_snap_id")" \
 			|| fail "vault verify: failed to read template snapshot vault.json from $snap_ref"
 		vault_assert_sealed_envelope "$snap_bundle" "template" "$next_kid" "$vault_secret" \

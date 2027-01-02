@@ -387,8 +387,36 @@ def test_idle_pause_defaults():
     assert ip.sweep_interval_seconds == 15
     assert ip.sweep_concurrency == 16
     assert ip.activity_ttl_seconds == 1800
+    assert ip.probe_gateway_address is None
     assert ip.redis.dsn is None
     assert ip.redis.lock_ttl_seconds == 30
+
+
+def test_idle_pause_probe_gateway_address_validation():
+    from opensandbox_server.config import IdlePauseConfig
+
+    assert IdlePauseConfig(probe_gateway_address="   ").probe_gateway_address is None
+    assert (
+        IdlePauseConfig(
+            probe_gateway_address="opensandbox-ingress-gateway.opensandbox-system.svc.cluster.local:80/"
+        ).probe_gateway_address
+        == "opensandbox-ingress-gateway.opensandbox-system.svc.cluster.local:80"
+    )
+    assert (
+        IdlePauseConfig(
+            probe_gateway_address="https://internal-gw.opensandbox.svc:8443/"
+        ).probe_gateway_address
+        == "https://internal-gw.opensandbox.svc:8443"
+    )
+    for invalid in (
+        "ftp://internal-gw:80",
+        "http://",
+        "gw.example.com?foo=1",
+        "gw.example.com#frag",
+        "gw.example.com:80 extra",
+    ):
+        with pytest.raises(ValidationError):
+            IdlePauseConfig(probe_gateway_address=invalid)
 
 
 def test_idle_pause_sweep_concurrency_validation():

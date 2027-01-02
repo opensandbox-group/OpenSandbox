@@ -23,6 +23,7 @@ import math
 import time
 from collections.abc import Awaitable, Callable
 from datetime import timedelta
+from typing import TypeVar
 
 from opensandbox._async_pool_reconciler import run_async_reconcile_tick
 from opensandbox._async_pool_store import InMemoryAsyncPoolStateStore
@@ -78,6 +79,8 @@ _WARMUP_TERMINATION_TIMEOUT_SECONDS = 5.0
 _RELEASE_ALL_IDLE_CONCURRENCY = 50
 _RECONCILE_INTERVAL_SECONDS = 1.0
 _CREATE_EXECUTOR_HEADROOM = 1.5
+
+_CleanupResult = TypeVar("_CleanupResult")
 
 
 class SandboxPoolAsync:
@@ -417,22 +420,29 @@ class SandboxPoolAsync:
         pool_name = self._config.pool_name
         count = 0
         temporary_manager: SandboxManager | None = None
+
+        async def release_one() -> bool:
+            nonlocal temporary_manager
+            sandbox_id = await self._state_store.try_take_idle(pool_name)
+            if sandbox_id is None:
+                return False
+            try:
+                manager = self._sandbox_manager or temporary_manager
+                if manager is None:
+                    manager = await self._create_sandbox_manager()
+                    temporary_manager = manager
+                await manager.kill_sandbox(sandbox_id)
+            except Exception as exc:
+                logger.warning(
+                    f"release_all_idle: failed to kill sandbox: pool_name={pool_name} sandbox_id={sandbox_id} error={exc}"
+                )
+            return True
+
         try:
-            while True:
-                sandbox_id = await self._state_store.try_take_idle(pool_name)
-                if sandbox_id is None:
-                    break
+            # A remote store can commit the pop before returning the ID. Shield
+            # just that claim and its kill, never the next iteration.
+            while await self._finish_idle_release(asyncio.create_task(release_one())):
                 count += 1
-                try:
-                    manager = self._sandbox_manager or temporary_manager
-                    if manager is None:
-                        manager = await self._create_sandbox_manager()
-                        temporary_manager = manager
-                    await manager.kill_sandbox(sandbox_id)
-                except Exception as exc:
-                    logger.warning(
-                        f"release_all_idle: failed to kill sandbox: pool_name={pool_name} sandbox_id={sandbox_id} error={exc}"
-                    )
         finally:
             if temporary_manager is not None:
                 await temporary_manager.close()
@@ -445,28 +455,36 @@ class SandboxPoolAsync:
             raise ValueError("max_workers must be positive")
 
         cleanup_task = asyncio.create_task(self._release_all_idle_parallel(max_workers))
+        return await self._finish_idle_release(cleanup_task)
+
+    @staticmethod
+    async def _finish_idle_release(
+        cleanup_task: asyncio.Task[_CleanupResult],
+    ) -> _CleanupResult:
         cancellation: asyncio.CancelledError | None = None
-        cleanup_failure: BaseException | None = None
         while not cleanup_task.done():
             try:
                 await asyncio.shield(cleanup_task)
             except asyncio.CancelledError as exc:
+                if cleanup_task.cancelled():
+                    break
                 cancellation = cancellation or exc
-            except BaseException as exc:
-                cleanup_failure = exc
+            except BaseException:
+                # Inspect the original exception via result() below.
+                break
 
+        try:
+            result = cleanup_task.result()
+        except BaseException as exc:
+            if cancellation is not None:
+                raise cancellation from exc
+            if isinstance(exc, asyncio.CancelledError):
+                # A cancelled child must not mark its caller as cancelled.
+                raise RuntimeError("Idle release task was cancelled") from exc
+            raise
         if cancellation is not None:
-            if cleanup_failure is None and cleanup_task.done():
-                try:
-                    cleanup_failure = cleanup_task.exception()
-                except asyncio.CancelledError:
-                    pass
-            if cleanup_failure is not None:
-                raise cancellation from cleanup_failure
             raise cancellation
-        if cleanup_failure is not None:
-            raise cleanup_failure
-        return cleanup_task.result()
+        return result
 
     async def _release_all_idle_parallel(self, max_workers: int) -> int:
         pool_name = self._config.pool_name
@@ -558,7 +576,9 @@ class SandboxPoolAsync:
                 await self._close_provider()
                 return
             self._lifecycle_state = PoolLifecycleState.DRAINING
-            await self._stop_scheduler_only()
+            # DRAINING prevents new ticks. The current tick counts as in-flight:
+            # Redis may already have removed IDs whose reply is still pending.
+            # Drain the whole tick, including its deletes, under the same deadline.
         drained = await self._await_in_flight_drain(self._config.drain_timeout)
         if not drained:
             logger.warning(
@@ -569,6 +589,7 @@ class SandboxPoolAsync:
                 # A start() installed a newer run while this shutdown was
                 # draining; the new run owns the tasks and the terminal state.
                 return
+            await self._stop_scheduler_only()
             self._accept_warmup_commits = False
             await self._stop_reconcile(
                 wait_for_warmup=False, run_generation=run_generation
@@ -596,7 +617,7 @@ class SandboxPoolAsync:
                 return
             except (asyncio.TimeoutError, TimeoutError):
                 pass
-        while not stop_event.is_set():
+        while not stop_event.is_set() and stop_event is self._stop_event:
             await self._run_reconcile_tick()
             try:
                 await asyncio.wait_for(
@@ -643,6 +664,8 @@ class SandboxPoolAsync:
                 await self._end_operation()
 
     def _submit_warmups(self, count: int) -> None:
+        if self._lifecycle_state != PoolLifecycleState.RUNNING:
+            return
         generation = self._run_generation
         leader_epoch = self._leader_epoch
         for _ in range(count):

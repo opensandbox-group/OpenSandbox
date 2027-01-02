@@ -17,9 +17,14 @@ import {
   DEFAULT_HEALTH_CHECK_POLLING_INTERVAL_MILLIS,
   DEFAULT_READY_TIMEOUT_SECONDS,
   InvalidArgumentException,
+  SandboxApiException,
   SandboxReadyTimeoutException,
 } from "@alibaba-group/opensandbox";
-import { createDataPlaneHeaders, createExecdClient } from "@alibaba-group/opensandbox/internal";
+import {
+  createDataPlaneHeaders,
+  createExecdClient,
+  throwOnOpenApiFetchError,
+} from "@alibaba-group/opensandbox/internal";
 import { createRedirectSafeExecdFetch } from "./transport.js";
 import type { Sandbox } from "@alibaba-group/opensandbox";
 
@@ -64,6 +69,10 @@ function throwIfAborted(signal?: AbortSignal): void {
   signal?.throwIfAborted();
 }
 
+function isReadinessAuthError(error: unknown): boolean {
+  return error instanceof SandboxApiException && (error.statusCode === 401 || error.statusCode === 403);
+}
+
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   if (!signal) return new Promise((resolve) => setTimeout(resolve, ms));
   throwIfAborted(signal);
@@ -101,6 +110,14 @@ export class CodeInterpreter {
     private readonly execdHeaders: Record<string, string>,
   ) {}
 
+  /**
+   * Create a code interpreter attached to an existing sandbox.
+   *
+   * Runs the strict readiness check unless `skipHealthCheck` is set.
+   *
+   * @throws {SandboxApiException} When the built-in readiness probe receives HTTP 401 or 403.
+   * @throws {SandboxReadyTimeoutException} When the readiness check times out.
+   */
   static async create(sandbox: Sandbox, opts: CodeInterpreterCreateOptions = {}): Promise<CodeInterpreter> {
     const endpoint = await sandbox.getEndpoint(DEFAULT_EXECD_PORT);
     const execdBaseUrl = `${sandbox.connectionConfig.protocol}://${endpoint.endpoint}`;
@@ -160,10 +177,13 @@ export class CodeInterpreter {
     if (typeof this.codes.ping === "function") {
       return await this.codes.ping(signal);
     }
-    const { response } = await this.execdPingClient().GET("/ping", {
+    const { error, response } = await this.execdPingClient().GET("/ping", {
       parseAs: "text",
       signal,
     });
+    if (response.status === 401 || response.status === 403) {
+      throwOnOpenApiFetchError({ error, response }, "Execd ping failed");
+    }
     return response.ok;
   }
 
@@ -249,6 +269,8 @@ export class CodeInterpreter {
    * Poll the strict health check (execd `GET /ping` + runtime process alive)
    * until it passes, or throw {@link SandboxReadyTimeoutException} when the
    * deadline expires.
+   *
+   * @throws {SandboxApiException} When the built-in readiness probe receives HTTP 401 or 403.
    */
   async waitUntilReady(opts: {
     readyTimeoutSeconds: number;
@@ -277,6 +299,7 @@ export class CodeInterpreter {
         errorDetail = "Health check returned false continuously.";
       } catch (err) {
         throwIfAborted(opts.signal);
+        if (isReadinessAuthError(err)) throw err;
         const message = err instanceof Error ? err.message : String(err);
         errorDetail = `Last health check error: ${message}`;
       }

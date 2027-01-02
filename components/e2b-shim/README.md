@@ -21,6 +21,17 @@ The caller supplies the native client, envd initializer and admission controller
 
 With envd `0.4.0` or later, the pinned SDK names no user unless the caller does. envd would then run commands and file operations as `root`, so every template needs an explicit `default_user`. This is a default, not a restriction: a client with the access token can still name another user, including `root`. The initializer does not check that the user exists in the guest image. If it does not, envd rejects requests that name no user. Sandboxes resumed from a pause need separate handling.
 
+[`pkg/router`](pkg/router) forwards E2B data-plane requests to envd and implements the adapter's admission controller. Neither subcommand uses it.
+
+- **Request checks.** The sandbox ID and port come from the host name `<port>-<sandbox-id>.<domain>`, from the `E2b-Sandbox-Id` and `E2b-Sandbox-Port` headers, or from both if they agree. Only port `49983` is allowed. `X-Access-Token` must match the token derived for that sandbox, and a request that fails this check causes no native request. Signed file URLs without the token are therefore rejected. `/init`, `/upgrade` and envd's freeze operations return `403`. All other envd methods pass, including those the shim has not tested.
+- **Forwarding.** The path, query, body and response are not changed. The router removes native routing headers sent by the client and `X-API-KEY`, then adds the headers of the native endpoint. It uses HTTP/1.1, ignores proxy environment variables and opens a connection for each request, so `net/http` never resends one. It does not forward connection upgrades.
+- **Admission.** A request is forwarded only while native state shows a `Running` sandbox that this adapter owns and that has not expired. A successful read is valid for two seconds from its start, or until the expiration that it reported if that is earlier. While requests are active, the router reads the state and route again halfway through this period, which is normally after one second (`GetSandbox` and `GetEndpoint`, about two native reads per second for each sandbox with active requests, and none while a sandbox is idle). It repeats a failed read at shorter and shorter intervals. Native changes take effect at the next read, for new requests as well: a deletion, a pause or a changed route then ends all active requests to that sandbox, and an earlier expiration observed by `GetSandbox` immediately caps the admission, endpoint lookup and retries even if `GetEndpoint` stalls or fails. If no further read succeeds before the period ends, active requests end too, even if a native read is still in progress. This also happens when native reads are slow: sequential reads that keep taking more than one second interrupt long requests. Per-sandbox polling and the two-second validity window are a Gate 1a implementation over the `/v1` API, not a long-term scale design. No request is replayed.
+- **Restart.** The adapter returns a token only after envd is initialized, so a verified token also admits sandboxes created before the router started. No admission records need to be restored.
+- **Close.** `Close` rejects new requests, interrupts active ones and waits up to five seconds for them to end. Access then stays closed in memory until a successful `Open`. Once active requests have ended, the router checks native state after `timeout_max_seconds` and drops the closed record only if the sandbox is absent (`404`) or `Terminated`; if a deletion failed or native renewal extended the lifetime beyond `timeout_max_seconds`, access stays denied and the router checks again later. At most eight of these checks run at once and the rest wait, so after a bulk deletion, records can be kept for longer while access stays denied. This state is lost on restart: if a native deletion failed and the router restarts, the token holder can reach the sandbox again until it is deleted or expires. `Close` covers only requests handled by the same `Handler` and is not shared across replicas. It does not stop commands that envd has already started.
+- **Errors.** A sandbox that is closed, expired, terminated or not found returns `502` with a message that the pinned SDK reports as not running. An unconfirmed state returns `503`.
+
+The router does not detect an envd restart in a running sandbox. envd then has no token until it is initialized again. The router still checks the token, but other network paths to envd are not protected.
+
 Development commands and dependency guidelines: [DEVELOPMENT.md](DEVELOPMENT.md)
 
 ## What the scaffold does
@@ -152,7 +163,7 @@ Precedence, highest first: `--listen` flag, environment variable, configuration 
 
 ## Limitations
 
-- The binary exposes no E2B routes. The handler and initializer tests use local fixtures and do not exercise the pinned SDK candidate `e2b==2.62.1`, envd `0.8.0`, or a Fast Sandbox backend.
+- The binary exposes no E2B routes. The handler, initializer and router tests use local fixtures and do not exercise the pinned SDK candidate `e2b==2.62.1`, envd `0.8.0`, or a Fast Sandbox backend.
 - `/healthz` is liveness only.
 - `timeout_max_seconds` is not checked against the native server.
 - Template mappings are not checked against native templates.

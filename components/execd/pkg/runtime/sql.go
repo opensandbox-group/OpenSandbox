@@ -23,9 +23,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/go-sql-driver/mysql"
 	"github.com/google/uuid"
-
-	_ "github.com/go-sql-driver/mysql"
 
 	"github.com/alibaba/opensandbox/execd/pkg/jupyter/execute"
 	"github.com/alibaba/opensandbox/execd/pkg/log"
@@ -243,6 +242,9 @@ func startsSQLDashComment(query string) bool {
 // port; production keeps the historical default.
 var sandboxMySQLDSN = "root:@tcp(127.0.0.1:3306)/"
 
+// sandboxDatabase is the database every SQL run uses.
+const sandboxDatabase = "sandbox"
+
 // initDB lazily opens the local sandbox database.
 // A failed attempt closes the pool and leaves c.db nil, so a later call can
 // try again. sync.Once made the first dial error permanent.
@@ -253,7 +255,18 @@ func (c *Controller) initDB() error {
 		return nil
 	}
 
-	db, err := sql.Open("mysql", sandboxMySQLDSN)
+	if err := createSandboxDatabase(sandboxMySQLDSN); err != nil {
+		return err
+	}
+
+	cfg, err := mysql.ParseDSN(sandboxMySQLDSN)
+	if err != nil {
+		return err
+	}
+	// Name the database in the DSN rather than running USE, which would only
+	// apply to the one pooled connection it ran on.
+	cfg.DBName = sandboxDatabase
+	db, err := sql.Open("mysql", cfg.FormatDSN())
 	if err != nil {
 		return err
 	}
@@ -261,14 +274,19 @@ func (c *Controller) initDB() error {
 		_ = db.Close()
 		return err
 	}
-	if _, err = db.Exec("CREATE DATABASE IF NOT EXISTS sandbox"); err != nil {
-		_ = db.Close()
-		return err
-	}
-	if _, err = db.Exec("USE sandbox"); err != nil {
-		_ = db.Close()
-		return err
-	}
 	c.db = db
 	return nil
+}
+
+// createSandboxDatabase creates the sandbox database if it is missing. It
+// connects without a default database, since the one it creates may not
+// exist yet.
+func createSandboxDatabase(dsn string) error {
+	db, err := sql.Open("mysql", dsn)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	_, err = db.Exec("CREATE DATABASE IF NOT EXISTS " + sandboxDatabase)
+	return err
 }

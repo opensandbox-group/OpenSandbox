@@ -163,6 +163,10 @@ internal sealed class CodesAdapter : ICodes, IExecdHealth
             await _client.GetAsync("/ping", cancellationToken: cancellationToken).ConfigureAwait(false);
             return true;
         }
+        catch (SandboxApiException ex) when (ReadinessBudget.IsReadinessAuthError(ex))
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             _logger.LogDebug(ex, "Code interpreter ping failed");
@@ -246,6 +250,14 @@ internal sealed class CodesAdapter : ICodes, IExecdHealth
         await foreach (var ev in RunStreamAsync(request, cancellationToken).ConfigureAwait(false))
         {
             await dispatcher.DispatchAsync(ev).ConfigureAwait(false);
+        }
+
+        var isBackground = string.Equals(context.Language, "background-command", StringComparison.Ordinal);
+        if (!isBackground && execution.Complete == null && execution.Error == null)
+        {
+            throw new SandboxException(
+                "Code execution stream ended without a terminal event",
+                error: new SandboxError(SandboxErrorCodes.CommandStreamIncomplete));
         }
 
         // Infer the exit code the same way CommandsAdapter does.

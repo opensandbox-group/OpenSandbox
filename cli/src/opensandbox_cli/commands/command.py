@@ -24,7 +24,7 @@ from datetime import timedelta
 from time import monotonic, sleep
 
 import click
-from opensandbox.exceptions import SandboxInternalException, SandboxTimeoutException
+from opensandbox.exceptions import SandboxException, SandboxInternalException
 from opensandbox.models.execd import Execution, OutputMessage, RunCommandOpts
 from opensandbox.models.execd_sync import ExecutionHandlersSync
 from opensandbox.sync.sandbox import SandboxSync
@@ -139,16 +139,24 @@ def _run_command(
         sandbox.close()
 
 
+def _local_exit_code(remote: int | None, *, failed: bool) -> int:
+    """Return the remote exit code, or 1 when it is missing, not 0-255, or 0 despite a failure."""
+    # execd reports -1 for a command killed by a signal or its timeout (specs/execd-api.yaml).
+    if remote is None or not 0 <= remote <= 255 or (failed and remote == 0):
+        return 1
+    return remote
+
+
 def _handle_execution_error(
     obj: ClientContext, execution: Execution | None, *, background: bool = False
 ) -> None:
-    """Exit non-zero on execution errors or missing completion/startup confirmation."""
+    """Exit with the remote code on execution errors, or 1 without completion/startup confirmation."""
     if execution is not None and execution.error:
         obj.output.error_panel(
             f"{execution.error.name}: {execution.error.value}",
             title="Execution Error",
         )
-        sys.exit(1)
+        sys.exit(_local_exit_code(execution.exit_code, failed=True))
     if execution is None or execution.complete is None:
         confirmation = (
             "background command startup was confirmed" if background else "the command finished"
@@ -162,7 +170,10 @@ def _handle_execution_error(
 
 @command_group.command(
     "run",
-    help="Run a command in a sandbox. Use `--` before the sandbox command payload.",
+    help=(
+        "Run a command in a sandbox. Use `--` before the sandbox command payload.\n\n"
+        "Foreground runs exit with the command's exit code, or 1 when there is none."
+    ),
     epilog=(
         "Separator rule: use `--` before the sandbox command payload.\n\n"
         "By default each payload word is quoted as a single shell token and "
@@ -381,14 +392,14 @@ def command_wait(
     status = None
     completed = None
     try:
-        sandbox = obj.connect_sandbox(sandbox_id)
+        sandbox = obj.connect_sandbox(sandbox_id, deadline=deadline)
         while deadline is None or monotonic() < deadline:
             if status is None or status.running:
                 status = sandbox.commands.get_command_status(execution_id)
-                if status.running is None:
-                    raise click.ClickException("Command running state is unknown.")
                 if deadline is not None and monotonic() >= deadline:
                     break
+                if status.running is None:
+                    raise click.ClickException("Command running state is unknown.")
 
             page = sandbox.commands.get_background_command_logs(execution_id, cursor=cursor)
             if deadline is not None and monotonic() >= deadline:
@@ -415,7 +426,7 @@ def command_wait(
                 delay = 0.5 if deadline is None else min(0.5, deadline - monotonic())
                 if delay > 0:
                     sleep(delay)
-    except SandboxTimeoutException:
+    except SandboxException:
         if deadline is None or monotonic() < deadline:
             raise
     except KeyboardInterrupt:
@@ -445,9 +456,7 @@ def command_wait(
         })
     if completed is None:
         sys.exit(124)
-    if exit_code is None or not 0 <= exit_code <= 255 or (error and exit_code == 0):
-        sys.exit(1)
-    sys.exit(exit_code)
+    sys.exit(_local_exit_code(exit_code, failed=bool(error)))
 
 
 @command_group.command("interrupt")
@@ -511,7 +520,10 @@ def session_create(
 
 @session_group.command(
     "run",
-    help="Run a command in an existing bash session. Use `--` before the sandbox command payload.",
+    help=(
+        "Run a command in an existing bash session. Use `--` before the sandbox command payload.\n\n"
+        "Exits with the command's exit code, or 1 when there is none."
+    ),
     epilog="Separator rule: use `--` before the sandbox command payload.",
 )
 @click.argument("sandbox_id")

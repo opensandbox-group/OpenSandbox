@@ -35,6 +35,7 @@ import (
 
 	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/controller/eviction"
 	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/controller/recycle"
+	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/utils"
 	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/utils/fieldindex"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -301,6 +302,105 @@ var _ = Describe("Pool update", func() {
 		timeout  = 10 * time.Second
 		interval = 1 * time.Second
 	)
+	DescribeTable("preserves ready capacity across rollout retries", func(capacity sandboxv1alpha1.CapacitySpec) {
+		api := k8sManager.GetAPIReader()
+		one := intstr.FromInt(1)
+		pool := &sandboxv1alpha1.Pool{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "default", GenerateName: "rollout-"},
+			Spec: sandboxv1alpha1.PoolSpec{
+				CapacitySpec:   capacity,
+				ScaleStrategy:  &sandboxv1alpha1.ScaleStrategy{MaxUnavailable: &one},
+				UpdateStrategy: &sandboxv1alpha1.UpdateStrategy{MaxUnavailable: &one},
+				Template: &v1.PodTemplateSpec{Spec: v1.PodSpec{
+					Containers: []v1.Container{{Name: "main", Image: "busybox:old"}},
+				}},
+			},
+		}
+		Expect(k8sClient.Create(ctx, pool)).To(Succeed())
+		DeferCleanup(func() { Expect(k8sClient.Delete(ctx, pool)).To(Succeed()) })
+		key := kclient.ObjectKeyFromObject(pool)
+		pods := func(g Gomega) []v1.Pod {
+			var list v1.PodList
+			g.Expect(api.List(ctx, &list, kclient.InNamespace(pool.Namespace),
+				kclient.MatchingLabels{labelPoolName: pool.Name})).To(Succeed())
+			return list.Items
+		}
+		markReady := func(g Gomega, pod *v1.Pod) {
+			pod.Status.Phase = v1.PodRunning
+			pod.Status.Conditions = []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}}
+			g.Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
+		}
+		setImage := func(image string) {
+			base := pool.DeepCopy()
+			pool.Spec.Template.Spec.Containers[0].Image = image
+			Expect(k8sClient.Patch(ctx, pool, kclient.MergeFrom(base))).To(Succeed())
+		}
+		const poll = 50 * time.Millisecond
+		By("filling the pool through the controller's Pod watch")
+		Eventually(func(g Gomega) {
+			for _, pod := range pods(g) {
+				if !utils.IsPodReady(&pod) {
+					markReady(g, &pod)
+				}
+			}
+			g.Expect(api.Get(ctx, key, pool)).To(Succeed())
+			g.Expect(pool.Status.Available).To(Equal(int32(4)))
+		}, timeout, poll).Should(Succeed())
+
+		// The Pool CRD accepts an omitted image, but the API server rejects
+		// each Pod created from that template.
+		By("keeping three ready Pods across repeated replacement failures")
+		setImage("")
+		Eventually(func(g Gomega) {
+			var events v1.EventList
+			g.Expect(api.List(ctx, &events, kclient.InNamespace(pool.Namespace),
+				kclient.MatchingFields{"involvedObject.uid": string(pool.UID), "reason": eventReasonFailedCreate})).To(Succeed())
+			var failures int32
+			for _, event := range events.Items {
+				failures += event.Count
+			}
+			g.Expect(failures).To(BeNumerically(">=", 3))
+			remaining := pods(g)
+			g.Expect(remaining).To(HaveLen(3))
+			for _, pod := range remaining {
+				g.Expect(pod.DeletionTimestamp).To(BeNil())
+				g.Expect(utils.IsPodReady(&pod)).To(BeTrue())
+			}
+		}, timeout, poll).Should(Succeed())
+
+		By("waiting for the controller to observe each pending replacement before marking it ready")
+		setImage("busybox:new")
+		for updated := int32(1); updated <= 4; updated++ {
+			Eventually(func(g Gomega) {
+				g.Expect(api.Get(ctx, key, pool)).To(Succeed())
+				g.Expect(pool.Status.ObservedGeneration).To(Equal(pool.Generation))
+				g.Expect(pool.Status.Updated).To(Equal(updated))
+				g.Expect(pool.Status.Available).To(Equal(int32(3)))
+				current := pods(g)
+				g.Expect(current).To(HaveLen(4))
+				var pending *v1.Pod
+				for i := range current {
+					g.Expect(current[i].DeletionTimestamp).To(BeNil())
+					if !utils.IsPodReady(&current[i]) {
+						g.Expect(pending).To(BeNil())
+						pending = &current[i]
+					}
+				}
+				g.Expect(pending).NotTo(BeNil())
+				g.Expect(pending.Spec.Containers[0].Image).To(Equal("busybox:new"))
+				markReady(g, pending)
+			}, timeout, poll).Should(Succeed())
+		}
+		Eventually(func(g Gomega) {
+			g.Expect(api.Get(ctx, key, pool)).To(Succeed())
+			g.Expect(pool.Status.Updated).To(Equal(int32(4)))
+			g.Expect(pool.Status.Available).To(Equal(int32(4)))
+		}, timeout, poll).Should(Succeed())
+	},
+		Entry("pool minimum", sandboxv1alpha1.CapacitySpec{PoolMin: 4, PoolMax: 4, BufferMax: 4}),
+		Entry("buffer minimum", sandboxv1alpha1.CapacitySpec{BufferMin: 4, BufferMax: 4, PoolMax: 4}),
+	)
+
 	Context("When reconciling a resource", func() {
 		const resourceName = "pool-update-test"
 
@@ -646,6 +746,43 @@ var _ = Describe("Pool allocate", func() {
 				g.Expect(len(allocation.PodAllocation)).To(Equal(0))
 			}, timeout, interval).Should(Succeed())
 			Expect(k8sClient.Delete(ctx, batchSandbox)).To(Succeed())
+		})
+
+		It("should allocate a pod to a BatchSandbox that auto-assigns the Pool with a template", func() {
+			bsbxNamespaceName := types.NamespacedName{
+				Name:      "batch-sandbox-auto-assign-" + rand.String(8),
+				Namespace: typeNamespacedName.Namespace,
+			}
+			batchSandbox := &sandboxv1alpha1.BatchSandbox{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      bsbxNamespaceName.Name,
+					Namespace: bsbxNamespaceName.Namespace,
+				},
+				Spec: sandboxv1alpha1.BatchSandboxSpec{
+					Replicas: ptr.To(int32(1)),
+					PoolRef:  "*",
+					Template: &v1.PodTemplateSpec{
+						Spec: v1.PodSpec{
+							Containers: []v1.Container{{Name: "main", Image: "example.com"}},
+						},
+					},
+				},
+			}
+			Expect(k8sClient.Create(ctx, batchSandbox)).To(Succeed())
+			DeferCleanup(func() { Expect(k8sClient.Delete(ctx, batchSandbox)).To(Succeed()) })
+
+			Eventually(func(g Gomega) {
+				g.Expect(k8sClient.Get(ctx, bsbxNamespaceName, batchSandbox)).To(Succeed())
+				g.Expect(batchSandbox.Spec.PoolRef).To(Equal(typeNamespacedName.Name))
+				g.Expect(batchSandbox.Spec.Template).To(BeNil())
+			}, timeout, interval).Should(Succeed())
+
+			Eventually(func(g Gomega) {
+				g.Expect(k8sClient.Get(ctx, bsbxNamespaceName, batchSandbox)).To(Succeed())
+				alloc, err := getSandboxAllocation(batchSandbox)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(alloc.Pods).To(HaveLen(1))
+			}, timeout, interval).Should(Succeed())
 		})
 
 		It("should keep the idle buffer within BufferMax after an allocated pod is deleted", func() {

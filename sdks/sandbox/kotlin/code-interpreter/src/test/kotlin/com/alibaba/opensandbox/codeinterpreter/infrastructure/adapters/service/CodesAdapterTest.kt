@@ -20,6 +20,8 @@ import com.alibaba.opensandbox.codeinterpreter.domain.models.execd.executions.Ru
 import com.alibaba.opensandbox.sandbox.HttpClientProvider
 import com.alibaba.opensandbox.sandbox.config.ConnectionConfig
 import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxApiException
+import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxError
+import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxException
 import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxInternalException
 import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxRateLimitException
 import com.alibaba.opensandbox.sandbox.domain.models.execd.executions.ExecutionHandlers
@@ -29,6 +31,7 @@ import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -65,6 +68,27 @@ class CodesAdapterTest {
     fun tearDown() {
         mockWebServer.shutdown()
         httpClientProvider.close()
+    }
+
+    @Test
+    fun `ping should rethrow auth rejection`() {
+        listOf(401, 403).forEach { status ->
+            mockWebServer.enqueue(MockResponse().setResponseCode(status))
+
+            val error =
+                assertThrows(SandboxApiException::class.java) {
+                    codesAdapter.ping()
+                }
+
+            assertEquals(status, error.statusCode)
+        }
+    }
+
+    @Test
+    fun `ping should report non-auth failures as false`() {
+        mockWebServer.enqueue(MockResponse().setResponseCode(503))
+
+        assertFalse(codesAdapter.ping())
     }
 
     @Test
@@ -343,5 +367,41 @@ class CodesAdapterTest {
         assertEquals("framed", execution.logs.stdout.firstOrNull()?.text)
         assertEquals("oops", execution.logs.stderr.firstOrNull()?.text)
         assertEquals(0, execution.exitCode)
+    }
+
+    @Test
+    fun `run rejects foreground stream ending without terminal event`() {
+        val cutOffCases =
+            listOf(
+                "" to emptyList(),
+                ("""data: {"type":"init","text":"exec-cut","timestamp":1}""" + "\n\n") to emptyList(),
+                (
+                    """data: {"type":"init","text":"exec-cut","timestamp":1}""" +
+                        "\n\n" +
+                        """data: {"type":"stdout","text":"step 1\n","timestamp":2}""" +
+                        "\n\n"
+                ) to listOf("step 1\n"),
+            )
+
+        for ((body, expectedStdout) in cutOffCases) {
+            mockWebServer.enqueue(MockResponse().setResponseCode(200).setBody(body))
+            val seenStdout = mutableListOf<String>()
+            val handlers =
+                ExecutionHandlers.builder()
+                    .onStdout { msg -> seenStdout.add(msg.text) }
+                    .build()
+
+            val ex =
+                assertThrows(SandboxException::class.java) {
+                    codesAdapter.run(
+                        RunCodeRequest.builder()
+                            .code("long_job()")
+                            .handlers(handlers)
+                            .build(),
+                    )
+                }
+            assertEquals(SandboxError.COMMAND_STREAM_INCOMPLETE, ex.error.code)
+            assertEquals(expectedStdout, seenStdout)
+        }
     }
 }

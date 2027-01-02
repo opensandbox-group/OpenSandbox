@@ -169,6 +169,7 @@ func TestBuildMitmdumpEnvSetsMitmproxyHome(t *testing.T) {
 	env := buildMitmdumpEnv(
 		[]string{
 			"PATH=/usr/bin",
+			"PYTHONUNBUFFERED=0",
 		},
 		"/home/mitmproxy",
 		nil,
@@ -176,6 +177,8 @@ func TestBuildMitmdumpEnvSetsMitmproxyHome(t *testing.T) {
 
 	require.Contains(t, env, "PATH=/usr/bin")
 	require.Contains(t, env, "HOME=/home/mitmproxy")
+	require.Contains(t, env, "PYTHONUNBUFFERED=1")
+	require.NotContains(t, env, "PYTHONUNBUFFERED=0")
 }
 
 func TestBuildMitmdumpEnvHandsOffRevisionIPC(t *testing.T) {

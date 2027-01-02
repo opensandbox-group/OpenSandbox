@@ -433,9 +433,12 @@ func buildBackendRequestHeader(r *http.Request) http.Header {
 		requestHeader.Set(xForwardedFor, clientIP)
 	}
 
-	requestHeader.Set(xForwardedProto, "http")
+	// TLS normally ends at the proxy in front of ingress, so on a cleartext
+	// connection only that proxy knows the scheme the client used.
 	if r.TLS != nil {
 		requestHeader.Set(xForwardedProto, "https")
+	} else if requestHeader.Get(xForwardedProto) == "" {
+		requestHeader.Set(xForwardedProto, "http")
 	}
 	return requestHeader
 }

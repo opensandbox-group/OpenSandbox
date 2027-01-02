@@ -30,6 +30,7 @@ from weakref import WeakValueDictionary
 import docker
 from docker.errors import APIError, DockerException, NotFound as DockerNotFound
 from fastapi import HTTPException, status
+from requests.exceptions import ConnectionError as RequestsConnectionError, Timeout as RequestsTimeout
 
 from opensandbox_server.extensions import (
     ACCESS_RENEW_EXTEND_SECONDS_METADATA_KEY,
@@ -427,6 +428,30 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         with self._sandbox_lifecycle_lock(sandbox_id):
             self._expire_sandbox_locked(sandbox_id, fallback_mount_keys)
 
+    def _retry_expiration_lookup(
+        self,
+        sandbox_id: str,
+        exc: Exception,
+        fallback_mount_keys: Optional[list[str]],
+    ) -> None:
+        with self._expiration_lock:
+            current_expires = self._sandbox_expirations.get(sandbox_id)
+        now = datetime.now(timezone.utc)
+        if current_expires and current_expires > now:
+            logger.info(f"Sandbox {sandbox_id} expiration was renewed; skipping retry.")
+            return
+
+        logger.warning(
+            f"Failed to fetch sandbox {sandbox_id} for expiration: {exc} - "
+            "scheduling retry in 30s"
+        )
+        self._schedule_expiration(
+            sandbox_id,
+            now + timedelta(seconds=30),
+            update_expiration=False,
+            fallback_mount_keys=fallback_mount_keys,
+        )
+
     def _expire_sandbox_locked(
         self,
         sandbox_id: str,
@@ -446,25 +471,10 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                     self._release_ossfs_mounts(fallback_mount_keys)
                 self._metadata_store.delete(sandbox_id)
             else:
-                with self._expiration_lock:
-                    current_expires = self._sandbox_expirations.get(sandbox_id)
-                now = datetime.now(timezone.utc)
-                if current_expires and current_expires > now:
-                    logger.info(
-                        f"Sandbox {sandbox_id} expiration was renewed; skipping retry."
-                    )
-                else:
-                    logger.warning(
-                        f"Failed to fetch sandbox {sandbox_id} for expiration: {exc.detail} — "
-                        "scheduling retry in 30s"
-                    )
-                    retry_at = now + timedelta(seconds=30)
-                    self._schedule_expiration(
-                        sandbox_id,
-                        retry_at,
-                        update_expiration=False,
-                        fallback_mount_keys=fallback_mount_keys,
-                    )
+                self._retry_expiration_lookup(sandbox_id, exc, fallback_mount_keys)
+            return
+        except (RequestsTimeout, RequestsConnectionError) as exc:
+            self._retry_expiration_lookup(sandbox_id, exc, fallback_mount_keys)
             return
 
         labels = container.attrs.get("Config", {}).get("Labels") or {}
@@ -780,12 +790,13 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         def _run() -> None:
             nonlocal provisioned
             auto_created_volumes: list[str] = []
+            rollback_volumes: list[str] = []
             should_rollback = False
             try:
                 # Volume validation calls the Docker API and may create
                 # volumes, so it runs here, off the event loop, where a failed
                 # create removes them below.
-                auto_created_volumes = self._validate_volumes(request, sandbox_id)
+                auto_created_volumes = self._validate_volumes(request, sandbox_id, rollback_volumes)
                 # The sandbox is visible to GET and list as soon as its
                 # container exists. Hold its lifecycle lock until provisioning
                 # ends, so a delete, renew or pause sent meanwhile runs after
@@ -805,6 +816,14 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                             lambda: future.set_result(result) if not future.done() else None
                         )
             except BaseException as exc:
+                # Docker resolves subPath during runtime injection or container
+                # start, after the server has validated the volume definitions.
+                if (
+                    isinstance(exc, HTTPException)
+                    and isinstance(exc.detail, dict)
+                    and exc.detail.get("code") == SandboxErrorCodes.INVALID_SUB_PATH
+                ):
+                    auto_created_volumes = rollback_volumes
                 # _provision_sandbox only removes these when it fails inside its
                 # main try block. Earlier failures (the image pull, request
                 # checks) would leak them, and delete_sandbox never runs for a

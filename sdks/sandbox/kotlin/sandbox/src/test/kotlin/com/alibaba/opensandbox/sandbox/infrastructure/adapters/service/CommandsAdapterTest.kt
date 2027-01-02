@@ -22,6 +22,7 @@ import com.alibaba.opensandbox.sandbox.api.execd.infrastructure.ClientException
 import com.alibaba.opensandbox.sandbox.config.ConnectionConfig
 import com.alibaba.opensandbox.sandbox.domain.exceptions.InvalidArgumentException
 import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxApiException
+import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxError
 import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxException
 import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxInternalException
 import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxRateLimitException
@@ -872,5 +873,34 @@ data: {"type":"execution_complete","execution_time":100,"timestamp":167253120100
         )
 
         assertThrows(SandboxInternalException::class.java) { commandsAdapter.setEnv("MY_TOKEN", "value") }
+    }
+
+    @Test
+    fun `run and runInSession reject foreground stream ending without terminal event`() {
+        val cutOffStreams =
+            listOf(
+                "",
+                """data: {"type":"init","text":"cmd-cut","timestamp":1}""" + "\n\n",
+                """data: {"type":"init","text":"cmd-cut","timestamp":1}""" +
+                    "\n\n" +
+                    """data: {"type":"stdout","text":"partial\n","timestamp":2}""" +
+                    "\n\n",
+            )
+
+        for (body in cutOffStreams) {
+            mockWebServer.enqueue(MockResponse().setResponseCode(200).setBody(body))
+            val runEx =
+                assertThrows(SandboxException::class.java) {
+                    commandsAdapter.run(RunCommandRequest.builder().command("echo cut").build())
+                }
+            assertEquals(SandboxError.COMMAND_STREAM_INCOMPLETE, runEx.error.code)
+
+            mockWebServer.enqueue(MockResponse().setResponseCode(200).setBody(body))
+            val sessionEx =
+                assertThrows(SandboxException::class.java) {
+                    commandsAdapter.runInSession("sess-1", RunInSessionRequest.builder().command("echo cut").build())
+                }
+            assertEquals(SandboxError.COMMAND_STREAM_INCOMPLETE, sessionEx.error.code)
+        }
     }
 }

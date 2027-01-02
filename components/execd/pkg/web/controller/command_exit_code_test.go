@@ -19,11 +19,14 @@ package controller
 import (
 	"encoding/json"
 	"net/http"
+	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/alibaba/opensandbox/execd/pkg/flag"
+	"github.com/alibaba/opensandbox/execd/pkg/jupyter/execute"
 	"github.com/alibaba/opensandbox/execd/pkg/runtime"
 	"github.com/stretchr/testify/require"
 )
@@ -86,6 +89,86 @@ func TestRunCommandSuccessfulExitCode(t *testing.T) {
 				}
 			}
 			require.True(t, found, w.Body.String())
+		})
+	}
+}
+
+func TestRunCommandFinalOutputFailure(t *testing.T) {
+	previousRunner, previousDir, previousTimeout := codeRunner, flag.CommandOutputDir, flag.ApiGracefulShutdownTimeout
+	flag.ApiGracefulShutdownTimeout = 0
+	t.Cleanup(func() {
+		codeRunner, flag.CommandOutputDir, flag.ApiGracefulShutdownTimeout = previousRunner, previousDir, previousTimeout
+	})
+
+	// Moving a file keeps the child's descriptor writable but makes the final open fail.
+	const moveStdout = "mv ./*.stdout saved-out || exit 99; "
+	const moveStderr = "mv ./*.stderr saved-err || exit 99; "
+	const writeBoth = "printf out; printf err >&2; "
+	for _, tc := range []struct {
+		name      string
+		script    string
+		timeoutMS int
+		exitCode  int
+		outputErr string
+	}{
+		{"stdout", moveStdout + writeBoth, 0, 0, "failed to open stdout"},
+		{"both", moveStdout + moveStderr + writeBoth, 0, 0, "failed to open stdout; failed to open stderr"},
+		{"stderr", moveStderr + writeBoth + "exit 7", 0, 7, "failed to open stderr"},
+		{"timeout", moveStderr + writeBoth + "exec sleep 30", 500, -1, "failed to open stderr"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			flag.CommandOutputDir = t.TempDir()
+			require.NoError(t, os.Chmod(flag.CommandOutputDir, 0o700))
+			codeRunner = runtime.NewController("", "")
+			body, err := json.Marshal(map[string]any{
+				"cwd":     flag.CommandOutputDir,
+				"argv":    []string{"/bin/sh", "-c", tc.script},
+				"timeout": tc.timeoutMS,
+			})
+			require.NoError(t, err)
+			ctx, w := newTestContext(http.MethodPost, "/command", body)
+			NewCodeInterpretingController(ctx).RunCommand()
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			require.NotContains(t, w.Body.String(), flag.CommandOutputDir)
+
+			var id string
+			var failure *execute.ErrorOutput
+			for _, event := range commandWireEvents(t, w.Body.String()) {
+				switch string(event["type"]) {
+				case `"init"`:
+					require.NoError(t, json.Unmarshal(event["text"], &id))
+				case `"execution_complete"`:
+					t.Fatal("incomplete output reported as success")
+				case `"error"`:
+					require.Nil(t, failure)
+					require.NoError(t, json.Unmarshal(event["error"], &failure))
+				}
+			}
+			require.NotNil(t, failure)
+			status, err := codeRunner.GetCommandStatus(id)
+			require.NoError(t, err)
+			require.Equal(t, &tc.exitCode, status.ExitCode)
+			require.False(t, status.Running)
+			require.NotContains(t, status.Error, flag.CommandOutputDir)
+			if tc.exitCode == 0 {
+				require.Equal(t, "RuntimeError", failure.EName)
+				require.Nil(t, failure.ExitCode)
+				require.Contains(t, failure.EValue, tc.outputErr)
+				require.Equal(t, tc.outputErr, status.Error)
+				return
+			}
+
+			require.Equal(t, strconv.Itoa(tc.exitCode), failure.EValue)
+			require.Equal(t, &tc.exitCode, failure.ExitCode)
+			require.Len(t, failure.Traceback, 2)
+			require.Equal(t, tc.outputErr, failure.Traceback[1])
+			if tc.timeoutMS > 0 {
+				require.Equal(t, "CommandTimeout", failure.EName)
+				require.Contains(t, failure.Traceback[0], "command timed out")
+			} else {
+				require.Equal(t, "CommandExecError", failure.EName)
+				require.Equal(t, "exit status 7", failure.Traceback[0])
+			}
 		})
 	}
 }

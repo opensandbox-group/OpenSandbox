@@ -135,6 +135,90 @@ func TestFilesystemControllerRenameFilesReturnsBadRequestForExistingDest(t *test
 	require.FileExists(t, src)
 }
 
+// A directory cannot move below itself. The request is refused as a bad one
+// before anything is created, so no empty directory is left inside the source.
+func TestFilesystemControllerRenameFilesRejectsMoveIntoItself(t *testing.T) {
+	tmpDir := t.TempDir()
+	src := filepath.Join(tmpDir, "src")
+	require.NoError(t, os.Mkdir(src, 0o755))
+	payload, err := json.Marshal([]model.RenameFileItem{{Src: src, Dest: filepath.Join(src, "sub", "moved")}})
+	require.NoError(t, err)
+	ctrl, rec := newFilesystemController(t, http.MethodPost, "/files/mv", payload)
+
+	ctrl.RenameFiles()
+
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	var resp model.ErrorResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.Equal(t, model.ErrorCodeInvalidRequest, resp.Code)
+	entries, err := os.ReadDir(src)
+	require.NoError(t, err)
+	require.Empty(t, entries, "the failed move created a directory inside the source")
+}
+
+// The check follows symbolic links: a destination reached through a link that
+// leaves the source is a valid move, and so is moving a link into its target.
+func TestFilesystemControllerRenameFilesAllowsMovesThroughSymlinks(t *testing.T) {
+	t.Run("destination through a link out of the source", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		src := filepath.Join(tmpDir, "src")
+		target := filepath.Join(tmpDir, "target")
+		require.NoError(t, os.Mkdir(src, 0o755))
+		require.NoError(t, os.Mkdir(target, 0o755))
+		if err := os.Symlink(target, filepath.Join(src, "out")); err != nil {
+			t.Skipf("symlink not supported: %v", err)
+		}
+		payload, err := json.Marshal([]model.RenameFileItem{{Src: src, Dest: filepath.Join(src, "out", "moved")}})
+		require.NoError(t, err)
+		ctrl, rec := newFilesystemController(t, http.MethodPost, "/files/mv", payload)
+
+		ctrl.RenameFiles()
+
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		require.DirExists(t, filepath.Join(target, "moved"))
+	})
+
+	t.Run("link moved into its target", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		target := filepath.Join(tmpDir, "target")
+		link := filepath.Join(tmpDir, "link")
+		require.NoError(t, os.Mkdir(target, 0o755))
+		if err := os.Symlink(target, link); err != nil {
+			t.Skipf("symlink not supported: %v", err)
+		}
+		payload, err := json.Marshal([]model.RenameFileItem{{Src: link, Dest: filepath.Join(link, "moved")}})
+		require.NoError(t, err)
+		ctrl, rec := newFilesystemController(t, http.MethodPost, "/files/mv", payload)
+
+		ctrl.RenameFiles()
+
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		info, err := os.Lstat(filepath.Join(target, "moved"))
+		require.NoError(t, err)
+		require.NotZero(t, info.Mode()&os.ModeSymlink, "the link itself should have moved")
+	})
+
+	t.Run("destination through a link back into the source", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		src := filepath.Join(tmpDir, "src")
+		require.NoError(t, os.Mkdir(src, 0o755))
+		back := filepath.Join(tmpDir, "back")
+		if err := os.Symlink(src, back); err != nil {
+			t.Skipf("symlink not supported: %v", err)
+		}
+		payload, err := json.Marshal([]model.RenameFileItem{{Src: src, Dest: filepath.Join(back, "sub", "moved")}})
+		require.NoError(t, err)
+		ctrl, rec := newFilesystemController(t, http.MethodPost, "/files/mv", payload)
+
+		ctrl.RenameFiles()
+
+		require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+		entries, err := os.ReadDir(src)
+		require.NoError(t, err)
+		require.Empty(t, entries, "the failed move created a directory inside the source")
+	})
+}
+
 func TestFilesystemControllerRemoveFilesReturnsBadRequestForDirectory(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "subdir")
 	require.NoError(t, os.Mkdir(dir, 0o755))

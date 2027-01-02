@@ -105,7 +105,8 @@ claude mcp add opensandbox-sandbox --transport http http://localhost:8000/mcp
 Notes:
 
 - All tools operate on a `sandbox_id` returned by `sandbox_create`, `sandbox_connect`, or `sandbox_resume`.
-- `file_read`/`file_write` are text-only; use `encoding` and `range_header` for large files.
+- `file_read` and `file_write` accept text encodings such as `utf-8` and `latin-1`. Both reject unknown or non-text codecs such as `hex` before connecting.
+- Use `range_header` on `file_read` to read part of a large file.
 
 ### Sandbox
 

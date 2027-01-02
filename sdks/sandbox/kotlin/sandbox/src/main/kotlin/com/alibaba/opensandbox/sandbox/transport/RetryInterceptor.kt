@@ -16,6 +16,7 @@
 
 package com.alibaba.opensandbox.sandbox.transport
 
+import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxError
 import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxWakeTimeoutException
 import okhttp3.Interceptor
 import okhttp3.Response
@@ -167,14 +168,18 @@ class RetryInterceptor
                                     null
                                 }
                             }
+                        val wakeMessage =
+                            "sandbox wake timeout: restore did not finish within the wake retry budget; " +
+                                "the request was never forwarded and is safe to retry"
                         throw SandboxWakeTimeoutException(
-                            message =
-                                "sandbox wake timeout: restore did not finish within the wake retry budget; " +
-                                    "the request was never forwarded and is safe to retry",
+                            message = wakeMessage,
+                            cause = null,
                             attempts = wakeAttemptsUsed,
                             waited = elapsedNow,
+                            error = SandboxError(SandboxError.WAKE_TIMEOUT, wakeMessage),
                             requestId = requestId,
                             responseBody = rawBody,
+                            statusCode = response.code,
                         )
                     }
                     // Clamp the wake sleep to the remaining generic
@@ -206,11 +211,12 @@ class RetryInterceptor
                             exception = null,
                         )
                     logger.warn(
-                        "wake retrying {} {}: attempt={} cause={} status=503 backoff={}ms request_id={}",
+                        "wake retrying {} {}: attempt={} cause={} status={} backoff={}ms request_id={}",
                         wakeEvent.method,
                         wakeEvent.url,
                         wakeEvent.attempt,
                         wakeEvent.cause.value,
+                        wakeEvent.statusCode,
                         wakeEvent.backoff.toMillis(),
                         wakeEvent.requestId,
                     )

@@ -25,6 +25,9 @@ import com.alibaba.opensandbox.sandbox.HttpClientProvider
 import com.alibaba.opensandbox.sandbox.api.execd.CodeInterpretingApi
 import com.alibaba.opensandbox.sandbox.api.execd.HealthApi
 import com.alibaba.opensandbox.sandbox.domain.exceptions.InvalidArgumentException
+import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxApiException
+import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxError
+import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxException
 import com.alibaba.opensandbox.sandbox.domain.models.execd.executions.Execution
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.SandboxEndpoint
 import com.alibaba.opensandbox.sandbox.infrastructure.adapters.converter.ExecutionEventDispatcher
@@ -156,6 +159,14 @@ class CodesAdapter(
                 }
             }
 
+            val isBackground = request.context?.language == "background-command"
+            if (!isBackground && execution.complete == null && execution.error == null) {
+                throw SandboxException(
+                    message = "Code execution stream ended without a terminal event",
+                    error = SandboxError(SandboxError.COMMAND_STREAM_INCOMPLETE),
+                )
+            }
+
             // Same exit-code inference as the commands adapter.
             execution.exitCode = ExecdEventSupport.inferForegroundExitCode(execution)
             return execution
@@ -178,7 +189,12 @@ class CodesAdapter(
         return try {
             healthApi.ping()
             true
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw e
         } catch (e: Exception) {
+            val error = e.toSandboxException()
+            if (error is SandboxApiException && (error.statusCode == 401 || error.statusCode == 403)) throw error
             logger.debug("Code interpreter ping failed: {}", e.message)
             false
         }
