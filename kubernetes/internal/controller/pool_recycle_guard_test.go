@@ -35,6 +35,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	sandboxv1alpha1 "github.com/alibaba/OpenSandbox/sandbox-k8s/apis/sandbox/v1alpha1"
+	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/utils/fieldindex"
 )
 
 func TestPoolRecycleGuardDefersRestartUntilTaskCleanup(t *testing.T) {
@@ -328,6 +329,7 @@ func recycleGuardTestPod(t *testing.T, pool *sandboxv1alpha1.Pool, name string) 
 
 func newRecycleGuardTestReconciler(objects ...client.Object) *PoolReconciler {
 	c := fake.NewClientBuilder().WithScheme(testscheme).
+		WithIndex(&sandboxv1alpha1.BatchSandbox{}, fieldindex.IndexNameForPoolRef, fieldindex.PoolRefIndexFunc).
 		WithStatusSubresource(&sandboxv1alpha1.Pool{}).WithObjects(objects...).Build()
 	return &PoolReconciler{
 		Client:    c,

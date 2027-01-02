@@ -66,18 +66,18 @@ func (mr *MockallocationStoreMockRecorder) GetAllocation(ctx, pool interface{}) 
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetAllocation", reflect.TypeOf((*MockallocationStore)(nil).GetAllocation), ctx, pool)
 }
 
-// Recover mocks base method.
-func (m *MockallocationStore) Recover(ctx context.Context, c client.Client) error {
+// RecoverPool mocks base method.
+func (m *MockallocationStore) RecoverPool(ctx context.Context, c client.Client, ns, poolName string) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "Recover", ctx, c)
+	ret := m.ctrl.Call(m, "RecoverPool", ctx, c, ns, poolName)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
-// Recover indicates an expected call of Recover.
-func (mr *MockallocationStoreMockRecorder) Recover(ctx, c interface{}) *gomock.Call {
+// RecoverPool indicates an expected call of RecoverPool.
+func (mr *MockallocationStoreMockRecorder) RecoverPool(ctx, c, ns, poolName interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Recover", reflect.TypeOf((*MockallocationStore)(nil).Recover), ctx, c)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RecoverPool", reflect.TypeOf((*MockallocationStore)(nil).RecoverPool), ctx, c, ns, poolName)
 }
 
 // ReleaseAllocation mocks base method.

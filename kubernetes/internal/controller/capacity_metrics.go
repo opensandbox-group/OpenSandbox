@@ -25,6 +25,7 @@ import (
 	"k8s.io/apimachinery/pkg/fields"
 	resourcehelper "k8s.io/component-helpers/resource"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	sandboxv1alpha1 "github.com/alibaba/OpenSandbox/sandbox-k8s/apis/sandbox/v1alpha1"
 	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/utils"
@@ -207,7 +208,8 @@ func collectCapacitySnapshot(ctx context.Context, reader client.Reader, allocati
 		}
 		capacity, err := collectPoolCapacity(ctx, reader, allocations, pool)
 		if err != nil {
-			return capacitySnapshot{}, err
+			logf.FromContext(ctx).Error(err, "Failed to collect pool capacity; skipping pool", "pool", pool.Namespace+"/"+pool.Name)
+			continue
 		}
 		snapshot.pools = append(snapshot.pools, capacity)
 	}

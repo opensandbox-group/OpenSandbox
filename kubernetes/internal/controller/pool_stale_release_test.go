@@ -36,6 +36,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
 	sandboxv1alpha1 "github.com/alibaba/OpenSandbox/sandbox-k8s/apis/sandbox/v1alpha1"
+	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/utils/fieldindex"
 )
 
 type staleReleaseFixture struct {
@@ -319,9 +320,36 @@ func runStaleReleaseEnvtest(t *testing.T, deleting bool) {
 	config, err := environment.Start()
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, environment.Stop()) })
-	c, err := client.New(config, client.Options{Scheme: testscheme})
+	c, err := client.NewWithWatch(config, client.Options{Scheme: testscheme})
 	require.NoError(t, err)
-	runStaleCompletedRelease(t, newStaleReleaseFixture(t, c), deleting)
+	runStaleCompletedRelease(t, newStaleReleaseFixture(t, poolRefIndexClient(c)), deleting)
+}
+
+// poolRefIndexClient emulates the manager cache's poolRef field index for the
+// uncached envtest client, since the API server cannot evaluate CRD field selectors.
+func poolRefIndexClient(c client.Client) client.Client {
+	return interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{
+		List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			var listOpts client.ListOptions
+			listOpts.ApplyOptions(opts)
+			if bsList, ok := list.(*sandboxv1alpha1.BatchSandboxList); ok {
+				if poolName, found := listOpts.FieldSelector.RequiresExactMatch(fieldindex.IndexNameForPoolRef); found {
+					if err := cl.List(ctx, bsList, client.InNamespace(listOpts.Namespace)); err != nil {
+						return err
+					}
+					items := bsList.Items[:0]
+					for i := range bsList.Items {
+						if bsList.Items[i].Spec.PoolRef == poolName {
+							items = append(items, bsList.Items[i])
+						}
+					}
+					bsList.Items = items
+					return nil
+				}
+			}
+			return cl.List(ctx, list, opts...)
+		},
+	})
 }
 
 func TestPoolReleaseUnreservedForeignPodIgnoresCachedPod(t *testing.T) {

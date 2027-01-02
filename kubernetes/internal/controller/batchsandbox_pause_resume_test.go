@@ -50,6 +50,7 @@ func newTestReconciler(objs ...client.Object) *BatchSandboxReconciler {
 	fakeClient := fake.NewClientBuilder().
 		WithScheme(testscheme).
 		WithIndex(&corev1.Pod{}, fieldindex.IndexNameForOwnerRefUID, fieldindex.OwnerIndexFunc).
+		WithIndex(&sandboxv1alpha1.BatchSandbox{}, fieldindex.IndexNameForPoolRef, fieldindex.PoolRefIndexFunc).
 		WithStatusSubresource(
 			&sandboxv1alpha1.BatchSandbox{},
 			&sandboxv1alpha1.SandboxSnapshot{},
