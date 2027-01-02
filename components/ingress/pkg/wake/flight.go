@@ -233,7 +233,17 @@ func (f *flight) establishResume(ctx context.Context, backoff *backoff, checkpoi
 				f.finish(phaseOutcome(probe))
 				return false
 			case probeErr == nil:
+				fresh := probe.CheckpointID != "" && probe.CheckpointID != *checkpointID
 				*checkpointID = probe.CheckpointID
+				if fresh {
+					if probe.RuntimeState == fastpathv2.RuntimeState_RUNTIME_STATE_RESUMING {
+						return true
+					}
+					if !f.waitForRestart(ctx, backoff) {
+						return false
+					}
+					continue
+				}
 			case errors.Is(probeErr, sandbox.ErrSandboxNotFound),
 				errors.Is(probeErr, sandbox.ErrSandboxLifecycleRejected):
 				f.finish(probeErr)
@@ -248,6 +258,28 @@ func (f *flight) establishResume(ctx context.Context, backoff *backoff, checkpoi
 			return false
 		}
 	}
+}
+
+// A new checkpoint needs a new resume, even when discovered by a fence conflict.
+func (f *flight) waitForRestart(ctx context.Context, backoff *backoff) bool {
+	if !f.now().Before(f.deadline) {
+		f.finish(ErrBudgetExhausted)
+		return false
+	}
+	if !f.waker.policy.WakeAllowed(ctx, f.target.Namespace, f.target.SandboxID) {
+		f.finish(fmt.Errorf("%w: sandbox is paused without a wake-on-access policy", sandbox.ErrSandboxNotReady))
+		return false
+	}
+	if !sleepBackoff(ctx, backoff) {
+		f.finish(ctx.Err())
+		return false
+	}
+	// The policy lookup and backoff may have consumed the park budget.
+	if !f.now().Before(f.deadline) {
+		f.finish(ErrBudgetExhausted)
+		return false
+	}
+	return true
 }
 
 // pollUntilReady polls until Ready, terminal, or a newer wakeable checkpoint;
@@ -271,20 +303,8 @@ func (f *flight) pollUntilReady(ctx context.Context, backoff *backoff, checkpoin
 						*checkpointID = probe.CheckpointID
 						break
 					}
-					if !f.now().Before(f.deadline) {
-						f.finish(ErrBudgetExhausted)
-						return false
-					}
-					if !w.policy.WakeAllowed(ctx, f.target.Namespace, f.target.SandboxID) {
-						f.finish(fmt.Errorf("%w: sandbox is paused without a wake-on-access policy", sandbox.ErrSandboxNotReady))
-						return false
-					}
 					*checkpointID = probe.CheckpointID
-					if !sleepBackoff(ctx, backoff) {
-						f.finish(ctx.Err())
-						return false
-					}
-					return true
+					return f.waitForRestart(ctx, backoff)
 				}
 			}
 		} else if errors.Is(err, sandbox.ErrSandboxNotFound) || errors.Is(err, sandbox.ErrSandboxLifecycleRejected) {
