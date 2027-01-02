@@ -297,6 +297,7 @@ class HttpClientProviderTest {
     }
 
     @Test
+    @Suppress("DEPRECATION")
     fun `cross-origin redirect strips every protected OpenSandbox header`() {
         MockWebServer().use { target ->
             MockWebServer().use { source ->
@@ -307,11 +308,17 @@ class HttpClientProviderTest {
                         .setHeader("Location", target.url("/final")),
                 )
 
-                HttpClientProvider(ConnectionConfig.builder().build()).use { provider ->
+                // The tenant key is attached in server-proxy mode only, so that is where
+                // its redirect handling is exercised.
+                HttpClientProvider(
+                    ConnectionConfig.builder()
+                        .apiKey("tenant-key")
+                        .useServerProxy(true)
+                        .build(),
+                ).use { provider ->
                     val request =
                         Request.Builder()
                             .url(source.url("/ping"))
-                            .header("OPEN-SANDBOX-API-KEY", "tenant-key")
                             .header("OpenSandbox-Secure-Access", "secure-token")
                             .header(EXECD_ACCESS_TOKEN_HEADER, "endpoint-secret")
                             .build()
@@ -335,16 +342,21 @@ class HttpClientProviderTest {
     }
 
     @Test
+    @Suppress("DEPRECATION")
     fun `same-origin redirect keeps every protected OpenSandbox header`() {
         MockWebServer().use { server ->
             server.enqueue(MockResponse().setResponseCode(302).setHeader("Location", "/final"))
             server.enqueue(MockResponse().setBody("ok"))
 
-            HttpClientProvider(ConnectionConfig.builder().build()).use { provider ->
+            HttpClientProvider(
+                ConnectionConfig.builder()
+                    .apiKey("tenant-key")
+                    .useServerProxy(true)
+                    .build(),
+            ).use { provider ->
                 val request =
                     Request.Builder()
                         .url(server.url("/ping"))
-                        .header("OPEN-SANDBOX-API-KEY", "tenant-key")
                         .header("OpenSandbox-Secure-Access", "secure-token")
                         .header(EXECD_ACCESS_TOKEN_HEADER, "endpoint-secret")
                         .build()

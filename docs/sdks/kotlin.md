@@ -380,6 +380,8 @@ When creating many `Sandbox` instances in one JVM, inject a shared OkHttp `Conne
 | `enableTracing` | `false` | — | Emit OpenTelemetry spans + SLF4J MDC during [pool warmup](/sdks/observability#pool-warmup-tracing) |
 | `disableMetrics` | `false` | `OPENSANDBOX_DISABLE_METRICS` | Opt out of [create-latency reporting](/sdks/observability#creation-metrics) |
 
+The tenant API key is never sent to a sandbox that the client connects to directly: requests to a sandbox's own services (commands, files, metrics, network policy) drop `OPEN-SANDBOX-API-KEY`, including a key supplied through `headers`. Only the deprecated server-proxy mode attaches the key to those requests, and there a key supplied through `headers` or by the endpoint still wins over `apiKey`, whatever its casing. A credential that belongs to the sandbox rather than to the server, such as the `X-EXECD-ACCESS-TOKEN` carried by the resolved endpoint, is not affected: only `OPEN-SANDBOX-API-KEY` is dropped.
+
 ### `Sandbox.builder()` Options
 
 | Parameter | Default | Description |
