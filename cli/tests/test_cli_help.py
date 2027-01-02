@@ -56,6 +56,12 @@ class TestRootCLI:
 
 
 class TestSandboxHelp:
+    def test_patch_metadata_help(self, runner: CliRunner) -> None:
+        result = runner.invoke(cli, ["sandbox", "patch-metadata", "--help"])
+        assert result.exit_code == 0
+        assert "--set KEY=VALUE" in result.output
+        assert "--remove KEY" in result.output
+
     def test_create_help_describes_minimum_lifetime(self, runner: CliRunner) -> None:
         result = runner.invoke(cli, ["sandbox", "create", "--help"])
         assert result.exit_code == 0

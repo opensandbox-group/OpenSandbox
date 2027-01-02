@@ -19,6 +19,7 @@ from __future__ import annotations
 import inspect
 import json
 from datetime import datetime, timedelta, timezone
+from itertools import chain
 from typing import Any
 
 import click
@@ -918,6 +919,40 @@ def sandbox_get(obj: ClientContext, sandbox_id: str, output_format: str | None) 
     if isinstance(image_val, dict):
         d["image"] = image_val.get("image", str(image_val))
     obj.output.print_dict(d, title="Sandbox Info")
+
+
+@sandbox_group.command("patch-metadata")
+@click.argument("sandbox_id")
+@click.option("--set", "updates", multiple=True, type=KEY_VALUE, help="Add or replace a metadata key. Repeatable.")
+@click.option("--remove", "removals", multiple=True, metavar="KEY", help="Remove a metadata key. Repeatable.")
+@output_option("table", "json", "yaml")
+@click.pass_obj
+@handle_errors
+def sandbox_patch_metadata(
+    obj: ClientContext,
+    sandbox_id: str,
+    updates: tuple[tuple[str, str], ...],
+    removals: tuple[str, ...],
+    output_format: str | None,
+) -> None:
+    """Update metadata and show the resulting sandbox.
+
+    Supply at least one --set or --remove. Specify each key only once.
+    """
+    output = prepare_output(obj, output_format, allowed=("table", "json", "yaml"), fallback="table")
+    patch: dict[str, str | None] = {}
+    for key, value in chain(updates, ((name, None) for name in removals)):
+        if not key or key != key.strip() or "=" in key:
+            raise click.UsageError("Expected a non-empty metadata key without '=' or surrounding whitespace.")
+        if key in patch:
+            raise click.UsageError(f"Specify metadata key {key!r} only once.")
+        patch[key] = value
+    if not patch:
+        raise click.UsageError("Provide at least one --set KEY=VALUE or --remove KEY.")
+
+    with output.spinner("Updating sandbox metadata..."):
+        info = obj.get_manager().patch_sandbox_metadata(sandbox_id, patch)
+    output.print_model(info, title="Sandbox Info")
 
 
 @sandbox_group.command("kill")

@@ -35,6 +35,7 @@ from click.testing import CliRunner, Result
 from opensandbox.adapters.converter.event_node import EventNode
 from opensandbox.config import ConnectionConfigSync
 from opensandbox.exceptions import (
+    SandboxApiException,
     SandboxError,
     SandboxInternalException,
     SandboxTimeoutException,
@@ -1594,6 +1595,79 @@ class TestSnapshotCommands:
         assert result.exit_code != 0
         assert "Invalid snapshot state 'redy'" in result.output
         mock_mgr.list_snapshots.assert_not_called()
+
+
+class TestSandboxPatchMetadata:
+    @pytest.mark.parametrize(
+        ("args", "expected_patch", "fmt"),
+        [
+            (["--set", "team=demo", "--remove", "old"], {"team": "demo", "old": None}, "json"),
+            (["--set", "note=", "--remove", "old"], {"note": "", "old": None}, "json"),
+            (["--set", "team=demo", "--set", "note=null"], {"team": "demo", "note": "null"}, "yaml"),
+            (["--remove", "old", "--remove", "other"], {"old": None, "other": None}, "table"),
+        ],
+    )
+    def test_patch_returns_updated_sandbox(
+        self, runner: CliRunner, args: list[str], expected_patch: dict[str, str | None], fmt: str
+    ) -> None:
+        manager = MagicMock()
+        updated = {"id": "sb-1", "metadata": {"team": "demo", "kept": "yes", "note": "null"}}
+        manager.patch_sandbox_metadata.return_value.model_dump.return_value = updated
+        result = _invoke(
+            runner,
+            ["sandbox", "patch-metadata", "sb-1", *args, "-o", fmt],
+            manager=manager,
+        )
+        assert result.exit_code == 0
+        manager.patch_sandbox_metadata.assert_called_once_with("sb-1", expected_patch)
+        if fmt == "table":
+            assert "sb-1" in result.output and "kept" in result.output
+        else:
+            data = json.loads(result.output) if fmt == "json" else yaml.safe_load(result.output)
+            assert data == updated
+
+    @pytest.mark.parametrize(
+        "args",
+        [
+            [],
+            ["--set", "team"],
+            ["--set", " =demo"],
+            ["--set", " team=demo"],
+            ["--remove", " "],
+            ["--remove", "team "],
+            ["--remove", "team=demo"],
+            ["--set", "team=a", "--set", "team=b"],
+            ["--remove", "team", "--remove", "team"],
+            ["--remove", "team", "--set", "team=a"],
+        ],
+    )
+    def test_rejects_invalid_patch_before_sending(self, runner: CliRunner, args: list[str]) -> None:
+        manager = MagicMock()
+        result = _invoke(runner, ["sandbox", "patch-metadata", "sb-1", *args], manager=manager)
+        assert result.exit_code == 2
+        manager.patch_sandbox_metadata.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("assignment", "expected_patch", "message"),
+        [
+            ("opensandbox.io/key=x", {"opensandbox.io/key": "x"}, "Reserved metadata key"),
+            ("url=a=b", {"url": "a=b"}, "Invalid metadata value"),
+        ],
+    )
+    def test_reports_server_rejection(
+        self, runner: CliRunner, assignment: str, expected_patch: dict[str, str], message: str
+    ) -> None:
+        manager = MagicMock()
+        manager.patch_sandbox_metadata.side_effect = SandboxApiException(message, status_code=400)
+        result = _invoke(
+            runner,
+            ["sandbox", "patch-metadata", "sb-1", "--set", assignment, "-o", "json"],
+            manager=manager,
+        )
+        manager.patch_sandbox_metadata.assert_called_once_with("sb-1", expected_patch)
+        assert result.exit_code == 1
+        assert message in result.output
+        assert not result.stdout
 
 
 class TestSandboxKill:

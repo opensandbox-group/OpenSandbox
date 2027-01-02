@@ -272,6 +272,14 @@ osb sandbox metrics <sandbox-id> --watch -o raw
 
 With `-o raw`, a snapshot and each `--watch` sample print the same one-line CPU/memory summary. Use `-o json` for every metrics field.
 
+### Update sandbox metadata
+
+Set or remove keys in one request without restarting the sandbox. Repeat `--set KEY=VALUE` or `--remove KEY` for distinct keys. The command prints the updated sandbox.
+
+```bash
+osb sandbox patch-metadata <sandbox-id> --set team=demo --remove old -o json
+```
+
 ### Pause a sandbox
 
 Pause is asynchronous. `Pause request accepted` confirms that the server accepted the request, not that the sandbox has reached the `Paused` state. Poll the sandbox until the transition finishes:

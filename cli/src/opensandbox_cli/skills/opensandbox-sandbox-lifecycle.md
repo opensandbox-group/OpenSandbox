@@ -13,6 +13,7 @@ Use OpenSandbox lifecycle commands directly instead of giving generic container 
 - the user wants to create a sandbox from a template (golden image) or restore a snapshot
 - the user wants to build, inspect, list, or delete templates
 - the user needs to inspect sandbox state or health
+- the user wants to update metadata on an existing sandbox
 - the user wants to expose a service port through an OpenSandbox endpoint
 - the user wants to renew, pause, resume, or terminate a sandbox
 - the user is unsure which create flags or file-based inputs to use
@@ -266,6 +267,7 @@ Use these commands for ongoing lifecycle management:
 ```bash
 osb sandbox list -o json
 osb sandbox list --state running --state paused -o json
+osb sandbox patch-metadata <sandbox-id> --set team=demo --remove old -o json
 osb sandbox renew <sandbox-id> --timeout 30m -o json
 osb sandbox pause <sandbox-id> -o json
 osb sandbox resume <sandbox-id> -o json
@@ -276,6 +278,7 @@ Rules:
 
 - use `sandbox list` for discovery or filtering, not single-sandbox verification
 - `sandbox list --state` accepts known lifecycle states case-insensitively
+- use `patch-metadata` for selected keys only. Repeat `--set` or `--remove` for distinct keys and verify the returned metadata
 - use `renew` before long-running work instead of waiting for expiry
 - use `pause` only when the workload can tolerate suspension
 - treat the pause result as request acceptance and poll `sandbox get` until the state is `Paused` or `Failed`

@@ -55,7 +55,7 @@ BUILTIN_SKILLS: dict[str, SkillSpec] = {
         title="OpenSandbox Sandbox Lifecycle",
         summary=(
             "Create, inspect, renew, pause, resume, and terminate sandboxes, "
-            "manage template (golden-image) builds and snapshots, with the "
+            "update metadata, and manage template (golden-image) builds and snapshots with the "
             "right defaults and follow-up checks."
         ),
         trigger_hint=(

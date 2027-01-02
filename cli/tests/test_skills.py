@@ -739,6 +739,7 @@ class TestSkillContentQuality:
     def test_lifecycle_skill_keeps_json_shapes_and_health_guidance(self) -> None:
         content = _read_builtin_skill("opensandbox-sandbox-lifecycle.md")
 
+        assert "osb sandbox patch-metadata <sandbox-id> --set team=demo --remove old -o json" in content
         assert "`kill` returns `deletion_requested` when accepted" in content
         assert "Pool `Noop` preserves processes" in content
         assert "## JSON Shapes" in content
@@ -781,6 +782,7 @@ class TestSkillCliAlignment:
         content = _read_builtin_skill("opensandbox-sandbox-lifecycle.md")
         assert "`osb sandbox create -o json`" in content
         create_cmd = _command(["sandbox", "create"])
+        patch_cmd = _command(["sandbox", "patch-metadata"])
         resume_cmd = _command(["sandbox", "resume"])
         endpoint_cmd = _command(["sandbox", "endpoint"])
         metrics_cmd = _command(["sandbox", "metrics"])
@@ -793,6 +795,7 @@ class TestSkillCliAlignment:
             "--credential-proxy", "--secure-access", "--volumes-file", "--skip-health-check",
             "--ready-timeout", "--template", "--snapshot-id", "--inherit-snapshot-resources", "-o", "--output",
         } <= _option_names(create_cmd)
+        assert {"--set", "--remove", "-o", "--output"} <= _option_names(patch_cmd)
         assert {"--skip-health-check", "--resume-timeout", "-o", "--output"} <= _option_names(resume_cmd)
         assert {"-p", "--port", "-o", "--output"} <= _option_names(endpoint_cmd)
         assert {"--watch", "-o", "--output"} <= _option_names(metrics_cmd)

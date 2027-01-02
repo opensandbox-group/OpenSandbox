@@ -55,7 +55,7 @@ osb sandbox kill <sandbox-id> -o json
 
 | Group | Purpose |
 | --- | --- |
-| `osb sandbox` | Create, list, inspect, pause, resume, renew, resolve port endpoints, watch metrics, and kill sandboxes |
+| `osb sandbox` | Create, list, inspect, update metadata, pause, resume, renew, resolve port endpoints, watch metrics, and kill sandboxes |
 | `osb template` | Build, inspect, list, and delete Fast Sandbox golden-image templates |
 | `osb snapshot` | Create, inspect, list, and delete sandbox snapshots |
 | `osb command` | Run foreground/background commands and manage persistent Bash sessions |
@@ -105,6 +105,12 @@ osb sandbox resume <sandbox-id> --resume-timeout 60s -o json
 # Fast Sandbox only, with a new one-hour lifetime
 osb sandbox resume <sandbox-id> --timeout 1h -o json
 osb sandbox renew <sandbox-id> --timeout 30m -o json
+```
+
+Use `patch-metadata` to change selected keys without restarting the sandbox. Supply at least one `--set KEY=VALUE` or `--remove KEY`. Both options are repeatable, but each key can appear only once. Values are strings, so `--set note=null` stores the text `null`. Only `--remove` deletes a key. The command returns the updated sandbox.
+
+```bash
+osb sandbox patch-metadata <sandbox-id> --set team=demo --remove old -o json
 ```
 
 Template mode fixes the workload shape on the server: `--image`, `--resource`, `--entrypoint`, `--volumes-file`, and `--credential-proxy` cannot be combined with `--template`. Only `--timeout` (required), `--env`, `--metadata`, `--extension`, `--network-policy-file`, and `--secure-access` may accompany it. `--env KEY=VALUE` sets runtime environment overrides for new commands and sessions; it does not restart the template entrypoint. Only templates in the `Succeeded` phase can be used. See [Manage templates](#manage-templates).
