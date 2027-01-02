@@ -17,6 +17,8 @@ package credentialvault
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/url"
@@ -28,7 +30,8 @@ import (
 // from the endpoint's resolver. Resolve fails closed — exchange credentials
 // surface only as snapshot markers, never rendered values.
 type exchangeSource struct {
-	endpoint string
+	endpoint    string
+	resolverKey string
 }
 
 func (s *exchangeSource) Type() string { return "exchange" }
@@ -55,7 +58,21 @@ func exchangeSourceFactory(raw json.RawMessage) (CredentialSource, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &exchangeSource{endpoint: endpoint}, nil
+	parsed, err := parseResolverEndpoint(endpoint)
+	if err != nil {
+		return nil, err
+	}
+	identity := "unix://" + parsed.socketPath
+	if parsed.network == "tcp" {
+		prefix := strings.TrimSuffix(parsed.resolvePath, "/resolve")
+		target := url.URL{Scheme: parsed.scheme, Host: parsed.authority, Path: prefix}
+		identity, err = CanonicalResolverAudience(target.String())
+		if err != nil {
+			return nil, err
+		}
+	}
+	digest := sha256.Sum256([]byte(identity))
+	return &exchangeSource{endpoint: endpoint, resolverKey: hex.EncodeToString(digest[:])}, nil
 }
 
 func validateResolverEndpoint(endpoint string) (string, error) {

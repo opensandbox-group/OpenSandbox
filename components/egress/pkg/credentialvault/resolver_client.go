@@ -26,7 +26,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"path/filepath"
+	"path"
 	"sort"
 	"strings"
 	"time"
@@ -260,12 +260,12 @@ func parseResolverEndpoint(endpoint string) (*parsedResolverEndpoint, error) {
 		if raw.Host != "" || raw.User != nil || raw.RawQuery != "" || raw.ForceQuery || raw.Fragment != "" {
 			return nil, resolverErrorf(ResolverInvalidRequest, "uds_endpoint_requires_empty_authority")
 		}
-		if !filepath.IsAbs(raw.Path) || raw.Path == "/" {
+		if !path.IsAbs(raw.Path) || raw.Path == "/" {
 			return nil, resolverErrorf(ResolverInvalidRequest, "uds_endpoint_requires_absolute_path")
 		}
 		return &parsedResolverEndpoint{
 			network:     "unix",
-			socketPath:  filepath.Clean(raw.Path),
+			socketPath:  path.Clean(raw.Path),
 			resolvePath: "/resolve",
 		}, nil
 	case "https", "http":

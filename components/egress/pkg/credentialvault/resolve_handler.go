@@ -75,24 +75,13 @@ type ResolveHandler struct {
 	access    ResolveAccessFunc
 	newClient func(endpoint string) (ResolverClient, error)
 	audit     func(event ResolveAuditEvent)
-	// The handler semaphore is the process-wide resolve bound: past the
-	// client-cache cap each request builds its own client, and per-client
-	// semaphores would no longer bound anything. timeout bounds queueing
-	// and the call (T2a semantics).
-	timeout   time.Duration
-	semaphore chan struct{}
-
-	sandboxLimit int
-	sandboxMu    sync.Mutex
-	sandboxSlots map[string]*sandboxResolveSlots
+	// Admission is process-wide, including requests past the client-cache cap.
+	timeout       time.Duration
+	semaphore     chan struct{}
+	fastAdmission *fastSandboxResolveAdmission
 
 	mu      sync.Mutex
 	clients map[string]ResolverClient
-}
-
-type sandboxResolveSlots struct {
-	semaphore chan struct{}
-	refs      int // both waiters and holders keep this entry alive
 }
 
 // NewResolveHandler builds the resolve endpoint around one access derivation.
@@ -100,7 +89,7 @@ func NewResolveHandler(access ResolveAccessFunc) *ResolveHandler {
 	return newResolveHandler(access, false)
 }
 
-// NewFastSandboxResolveHandler builds the shared endpoint with a derived per-sandbox limit.
+// NewFastSandboxResolveHandler builds the shared endpoint with a per-sandbox limit and optional resolver isolation.
 func NewFastSandboxResolveHandler(access ResolveAccessFunc) *ResolveHandler {
 	return newResolveHandler(access, true)
 }
@@ -112,67 +101,30 @@ func newResolveHandler(access ResolveAccessFunc, fastSandbox bool) *ResolveHandl
 		newClient: NewResolverClientFromEnv,
 		audit:     defaultResolveAudit,
 		timeout:   ResolverTimeoutFromEnv(),
-		semaphore: make(chan struct{}, globalLimit),
 		clients:   make(map[string]ResolverClient),
 	}
-	if fastSandbox && globalLimit > 1 {
-		h.sandboxLimit = max(1, globalLimit/4)
-		h.sandboxSlots = make(map[string]*sandboxResolveSlots)
+	if fastSandbox {
+		h.fastAdmission = newFastSandboxResolveAdmission(globalLimit, config.EnvBool(constants.EnvCredentialResolverIsolation))
+	} else {
+		h.semaphore = make(chan struct{}, globalLimit)
 	}
 	return h
 }
 
 // acquireResolve returns a release function when admitted, or nil on cancellation.
-func (h *ResolveHandler) acquireResolve(ctx context.Context, sandboxID string) func() {
-	var releaseSandbox func()
-	if h.sandboxLimit > 0 {
-		h.sandboxMu.Lock()
-		slots := h.sandboxSlots[sandboxID]
-		if slots == nil {
-			slots = &sandboxResolveSlots{semaphore: make(chan struct{}, h.sandboxLimit)}
-			h.sandboxSlots[sandboxID] = slots
-		}
-		slots.refs++
-		h.sandboxMu.Unlock()
-
-		unref := func() {
-			h.sandboxMu.Lock()
-			defer h.sandboxMu.Unlock()
-			slots.refs--
-			if slots.refs == 0 {
-				delete(h.sandboxSlots, sandboxID)
-			}
-		}
-		select {
-		case slots.semaphore <- struct{}{}:
-			releaseSandbox = func() {
-				<-slots.semaphore
-				unref()
-			}
-		case <-ctx.Done():
-			unref()
-			return nil
-		}
+func (h *ResolveHandler) acquireResolve(ctx context.Context, sandboxID, resolverKey string) func() {
+	if h.fastAdmission != nil {
+		return h.fastAdmission.acquire(ctx, resolveSlots{sandbox: sandboxID, resolver: resolverKey})
 	}
-
-	// A send can win the select even when the context is already canceled.
 	if ctx.Err() == nil {
 		select {
 		case h.semaphore <- struct{}{}:
 			if ctx.Err() == nil {
-				return func() {
-					<-h.semaphore
-					if releaseSandbox != nil {
-						releaseSandbox()
-					}
-				}
+				return func() { <-h.semaphore }
 			}
 			<-h.semaphore
 		case <-ctx.Done():
 		}
-	}
-	if releaseSandbox != nil {
-		releaseSandbox()
 	}
 	return nil
 }
@@ -292,7 +244,7 @@ func (h *ResolveHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	resolveCtx, cancelResolve := context.WithTimeout(r.Context(), h.timeout)
 	defer cancelResolve()
-	release := h.acquireResolve(resolveCtx, access.SandboxID)
+	release := h.acquireResolve(resolveCtx, access.SandboxID, capture.resolverKey)
 	if release == nil {
 		outcome = telemetry.ResolutionOutcomeTimeout
 		writeResolveError(w, http.StatusGatewayTimeout, "resolver timeout")
@@ -450,7 +402,7 @@ func (h *ResolveHandler) serveGroup(w http.ResponseWriter, r *http.Request, docu
 		go func(idx int, capItem ResolveCapture, bindingName string, client ResolverClient) {
 			defer wg.Done()
 			itemStart := time.Now()
-			release := h.acquireResolve(resolveCtx, access.SandboxID)
+			release := h.acquireResolve(resolveCtx, access.SandboxID, capItem.resolverKey)
 			if release == nil {
 				durations[idx] = time.Since(itemStart)
 				recordFailure(idx, &ResolverError{Kind: ResolverTimeout, err: resolveCtx.Err()})
@@ -521,7 +473,7 @@ func (h *ResolveHandler) serveGroup(w http.ResponseWriter, r *http.Request, docu
 
 // maxCachedResolverClients bounds the never-evicted per-endpoint cache; past
 // the cap, one-shot clients are built per request and close idle pooled
-// connections on return. The handler semaphore keeps the process-wide
+// connections on return. Handler admission keeps the process-wide
 // concurrency bound either way.
 const maxCachedResolverClients = 64
 
@@ -962,6 +914,7 @@ type ResolveCapture struct {
 	Revision    int64
 	Fingerprint [sha256.Size]byte
 	BodyDigest  string
+	resolverKey string
 }
 
 func (capture ResolveCapture) requestFrame(frame ResolveRequestFrame) (ResolveRequestFrame, error) {
@@ -998,6 +951,7 @@ func (v *Store) CaptureResolve(bindingName string) (ResolveCapture, error) {
 	return ResolveCapture{
 		Credential:  credential.Name,
 		Endpoint:    exchange.endpoint,
+		resolverKey: exchange.resolverKey,
 		Revision:    v.revision,
 		Fingerprint: resolveFingerprint(binding, credential.raw),
 		BodyDigest:  binding.Auth.BodyDigest,
@@ -1055,6 +1009,7 @@ func (v *Store) CaptureResolveGroup(exchangeBindings, siblingBindings []string) 
 		exchanges = append(exchanges, ResolveCapture{
 			Credential:  credential.Name,
 			Endpoint:    exchange.endpoint,
+			resolverKey: exchange.resolverKey,
 			Revision:    v.revision,
 			Fingerprint: resolveFingerprint(binding, credential.raw),
 			BodyDigest:  binding.Auth.BodyDigest,
@@ -1167,6 +1122,7 @@ func ResolverConfigFromEnv() (ResolverConfig, error) {
 // gate derived from env, so reloaded exchange vaults face the same gate.
 func NewSubjectStore() *Store {
 	store := NewStore(nil, func() bool { return true })
+	store.resolverKeys = config.EnvBool(constants.EnvCredentialResolverIsolation)
 	config, err := ResolverConfigFromEnv()
 	if err != nil {
 		log.Warnf("credential resolver operator configuration not ready: %v", err)

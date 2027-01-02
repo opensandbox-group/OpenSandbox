@@ -43,6 +43,7 @@ _FIELDS = {
     "redactions",
 }
 _MATCH_FIELDS = {"schemes", "hosts", "methods", "paths"}
+_RESOLVER_KEY = re.compile(r"[0-9a-f]{64}")
 _HEADER = re.compile(r"[A-Za-z0-9!#$%&'*+\-.^_`|~]+")
 _PERCENT_ESCAPE = re.compile(r"%([0-9A-Fa-f]{2})")
 _RESERVED_HEADERS = {
@@ -195,11 +196,19 @@ def _binding(value: Any, redactions: set[str]) -> tuple[str, set[str]]:
         marker = value["exchange"]
         if (
             type(marker) is not dict
-            or set(marker) not in ({"credential"}, {"credential", "bodyDigest"})
+            or "credential" not in marker
+            or marker.keys() - {"credential", "bodyDigest", "resolverKey"}
             or type(marker["credential"]) is not str
             or not marker["credential"]
             or marker["credential"] != marker["credential"].strip()
             or ("bodyDigest" in marker and marker["bodyDigest"] != "sha256")
+            or (
+                "resolverKey" in marker
+                and (
+                    type(marker["resolverKey"]) is not str
+                    or _RESOLVER_KEY.fullmatch(marker["resolverKey"]) is None
+                )
+            )
             or value["headers"] != [] or value["substitutions"] != []
         ):
             raise _Invalid

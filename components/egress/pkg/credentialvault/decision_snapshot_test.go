@@ -228,6 +228,12 @@ func TestMarshalDecisionSnapshotAcceptsExchangeMarkers(t *testing.T) {
 	}, 5)
 	require.NoError(t, err)
 	require.Equal(t, payload, again)
+
+	exchangeBinding.Exchange.ResolverKey = strings.Repeat("a", 64)
+	payload, err = MarshalDecisionSnapshot(snapshot, 5)
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(payload, &redecoded))
+	require.Equal(t, exchangeBinding.Exchange, redecoded.FullRenderedBindings[0].Exchange)
 }
 
 func TestMarshalDecisionSnapshotRejectsNonCanonicalExchangeMarkers(t *testing.T) {
@@ -238,6 +244,9 @@ func TestMarshalDecisionSnapshotRejectsNonCanonicalExchangeMarkers(t *testing.T)
 		mutate func(*ActiveBinding)
 	}{
 		{"blank credential", func(b *ActiveBinding) { b.Exchange.Credential = "" }},
+		{"short resolver key", func(b *ActiveBinding) { b.Exchange.ResolverKey = strings.Repeat("a", 63) }},
+		{"uppercase resolver key", func(b *ActiveBinding) { b.Exchange.ResolverKey = strings.Repeat("A", 64) }},
+		{"non-hex resolver key", func(b *ActiveBinding) { b.Exchange.ResolverKey = strings.Repeat("g", 64) }},
 		{"padded credential", func(b *ActiveBinding) { b.Exchange.Credential = " spi-signer " }},
 		{"rendered header", func(b *ActiveBinding) { b.Headers = []InjectionHeader{{Name: "Authorization", Value: "never-log-me"}} }},
 		{"rendered substitution", func(b *ActiveBinding) {
@@ -248,6 +257,8 @@ func TestMarshalDecisionSnapshotRejectsNonCanonicalExchangeMarkers(t *testing.T)
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			candidate := valid
+			marker := *valid.Exchange
+			candidate.Exchange = &marker
 			tc.mutate(&candidate)
 			_, err := MarshalDecisionSnapshot(ActiveSnapshot{Revision: 1, Bindings: []ActiveBinding{candidate}}, 1)
 			require.ErrorIs(t, err, ErrInvalidDecisionSnapshot)

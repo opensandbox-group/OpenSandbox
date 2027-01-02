@@ -303,6 +303,16 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         except _BadRequest:
             self._reply(400, {"error": "malformed_request"})
             return
+        if options.received_file:
+            with open(options.received_file, "a", encoding="utf-8") as received:
+                print(parts["path"], file=received)
+        if options.release_file:
+            deadline = time.monotonic() + self.server.request_timeout
+            while not os.path.exists(options.release_file):
+                if time.monotonic() >= deadline:
+                    self._reply(503, {"error": "resolution_refused"})
+                    return
+                time.sleep(0.01)
         self._reply(
             200, resolve_response(parts, options.incomplete_redactions)
         )
@@ -400,6 +410,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="return redactions for only one header (R9 auto-derivation tests)",
     )
+    parser.add_argument("--received-file", metavar="PATH", help="append each received request path")
+    parser.add_argument("--release-file", metavar="PATH", help="wait for this file before responding")
     args = parser.parse_args(argv)
     if args.https and (not args.tls_cert or not args.tls_key):
         parser.error("--https requires --tls-cert and --tls-key")

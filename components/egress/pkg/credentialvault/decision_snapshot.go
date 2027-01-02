@@ -148,6 +148,9 @@ func validRenderedBinding(binding *ActiveBinding, redactions map[string]struct{}
 		if digest := binding.Exchange.BodyDigest; digest != "" && digest != "sha256" {
 			return false
 		}
+		if key := binding.Exchange.ResolverKey; key != "" && !validResolveDigest(key) {
+			return false
+		}
 		if len(binding.Headers) != 0 {
 			return false
 		}

@@ -93,6 +93,7 @@ type Store struct {
 	sources           *SourceRegistry
 	strictMatch       bool
 	liveAdmission     bool
+	resolverKeys      bool
 	staticPassthrough passthrough.Config
 	resolverConfig    ResolverConfig
 }
@@ -246,8 +247,9 @@ type ActiveSnapshot struct {
 // is rendered locally, only the credential the per-request resolve path
 // consults (always exchange-sourced, per the cross-lock).
 type ExchangeRef struct {
-	Credential string `json:"credential"`
-	BodyDigest string `json:"bodyDigest,omitempty"`
+	Credential  string `json:"credential"`
+	BodyDigest  string `json:"bodyDigest,omitempty"`
+	ResolverKey string `json:"resolverKey,omitempty"`
 }
 
 type ActiveBinding struct {
@@ -491,7 +493,7 @@ func (v *Store) ActiveSnapshotIfChanged(
 	if v.activeSnapshot != nil {
 		return cloneActiveSnapshot(*v.activeSnapshot), v.activeTag, true, nil
 	}
-	snapshot, err := renderActiveSnapshot(ctx, v.revision, v.credentials, v.bindings)
+	snapshot, err := renderActiveSnapshot(ctx, v.revision, v.credentials, v.bindings, v.resolverKeys)
 	if err != nil {
 		return ActiveSnapshot{}, "", false, err
 	}

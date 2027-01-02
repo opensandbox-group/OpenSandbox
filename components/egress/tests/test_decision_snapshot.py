@@ -181,6 +181,12 @@ class DecisionSnapshotTest(unittest.TestCase):
         candidate["redactions"] = []
         snapshot = self.snapshot(candidate)
         self.assertIsNone(decision.validate(snapshot))
+        item["exchange"].update(bodyDigest="sha256", resolverKey="ab" * 32)
+        self.assertIsNone(decision.validate(self.snapshot(candidate)))
+        for key in (None, "", "a" * 63, "A" * 64, "g" * 64, 1):
+            with self.subTest(resolver_key=key):
+                item["exchange"]["resolverKey"] = key
+                self.assert_rejected(candidate)
         load("static_passthrough")
         tls = load("tls_decision")
         view = tls.compile_view(snapshot)

@@ -58,6 +58,9 @@ EXT_PID=""
 PROXY_PID=""
 RESOLVER_PID=""
 RESOLVER_HTTPS_PID=""
+RESOLVER_Y_PID=""
+RESOLVER_ISOLATION_DIR=""
+RESOLVER_PROBE_PIDS=()
 EGRESS_PID=""
 HOSTS_BACKUP=""
 
@@ -91,6 +94,9 @@ cleanup() {
   [ -n "${UPSTREAM_PID}" ] && kill "${UPSTREAM_PID}" 2>/dev/null
   [ -n "${EXT_PID}" ] && kill "${EXT_PID}" 2>/dev/null
   [ -n "${PROXY_PID}" ] && kill "${PROXY_PID}" 2>/dev/null
+  for pid in "${RESOLVER_PROBE_PIDS[@]}"; do
+    kill "${pid}" 2>/dev/null
+  done
   # Test 13 maps proxy.test in /etc/hosts (the Pod-resolver-only authority);
   # restore the original file even on failure.
   if [ -n "${HOSTS_BACKUP}" ] && [ -f "${HOSTS_BACKUP}" ]; then
@@ -116,6 +122,8 @@ cleanup() {
   [ -n "${VAULT_BODY}" ] && rm -f "${VAULT_BODY}" 2>/dev/null
   [ -n "${RESOLVER_PID}" ] && kill "${RESOLVER_PID}" 2>/dev/null
   [ -n "${RESOLVER_HTTPS_PID}" ] && kill "${RESOLVER_HTTPS_PID}" 2>/dev/null
+  [ -n "${RESOLVER_Y_PID}" ] && kill "${RESOLVER_Y_PID}" 2>/dev/null
+  [ -n "${RESOLVER_ISOLATION_DIR}" ] && rm -rf "${RESOLVER_ISOLATION_DIR}" 2>/dev/null
   rm -f /tmp/osb-t7-resolver.sock /tmp/osb-t7-resolver.log /tmp/osb-t7-resolver-https.log 2>/dev/null
   rm -rf /tmp/osb-t7-signing 2>/dev/null
   nft delete table inet opensandbox-fast-sandbox 2>/dev/null
@@ -1329,7 +1337,7 @@ PY
   # canonical form the addon parser fails closed on when degraded to null.
   snapshot="$(curl -s --unix-socket "${ACTIVE_SOCK}" "http://localhost/credential-vault/_active?clientIp=10.10.0.5")"
   echo "${snapshot}" | grep -qF '"exchange":{"credential":"spi-signer"}' \
-    || fail "active snapshot must carry the exchange marker, got: ${snapshot}"
+    || fail "default active snapshot must carry the exchange marker, got: ${snapshot}"
   echo "${snapshot}" | grep -qF '"headers":[]' \
     || fail "exchange binding snapshot must carry an explicit empty headers array, got: ${snapshot}"
   if echo "${snapshot}" | grep -qF '"headers":null'; then
@@ -1469,6 +1477,141 @@ PY
     --resolve "api.test:443:10.99.0.2" "https://api.test/v1/foo?x=1" || true)"
   [ "${code}" = "407" ] || fail "https resolver down must fail closed with 407, got ${code}"
   pass "https transport fail-closed (407)"
+
+  info "Test 15c: a saturated resolver leaves capacity for another sandbox"
+  code="$(vault_relay a DELETE "" runtime-a-2)"
+  [ "${code}" = "204" ] || fail "HTTPS vault cleanup returned ${code}: $(cat "${VAULT_BODY}")"
+  kill "${RESOLVER_PID}" "${EGRESS_PID}" 2>/dev/null
+  wait "${RESOLVER_PID}" "${EGRESS_PID}" 2>/dev/null || true
+  RESOLVER_PID=""
+  EGRESS_PID=""
+  RESOLVER_ISOLATION_DIR="$(mktemp -d /tmp/osb-resolver-isolation.XXXXXX)"
+  isolation_dir="${RESOLVER_ISOLATION_DIR}"
+  python3 "${SCRIPT_DIR}/resolver/resolver.py" --uds "${isolation_dir}/x.sock" \
+    --received-file "${isolation_dir}/x.received" --release-file "${isolation_dir}/release" \
+    >"${isolation_dir}/x.log" 2>&1 &
+  RESOLVER_PID=$!
+  python3 "${SCRIPT_DIR}/resolver/resolver.py" --uds "${isolation_dir}/y.sock" --delay 1200 \
+    --received-file "${isolation_dir}/y.received" >"${isolation_dir}/y.log" 2>&1 &
+  RESOLVER_Y_PID=$!
+  wait_for 10 "resolver X" test -S "${isolation_dir}/x.sock"
+  wait_for 10 "resolver Y" test -S "${isolation_dir}/y.sock"
+
+  OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_MAX_CONCURRENCY=2 \
+  OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_ISOLATION=true \
+  OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_TIMEOUT=15 \
+  EGRESS_SSL_INSECURE=false EGRESS_MITM=1 start_egress
+  set_binding_named a "${FSB_NAME}" 10.10.0.5 18 runtime-a-2 att-a "${VAULT_POLICY_A}"
+  lifecycle_hook a runtime-a-2 att-a sandbox.runtime-ready
+  lifecycle_hook a runtime-a-2 att-a sandbox.data-plane-ready
+  set_binding_named b fsb-smoke-b 10.10.0.6 4 runtime-b att-b "${VAULT_POLICY_A}"
+  lifecycle_hook b runtime-b att-b sandbox.runtime-ready
+  lifecycle_hook b runtime-b att-b sandbox.data-plane-ready
+
+  isolated_vault() {
+    printf '{"credentials":[{"name":"%s","source":{"type":"exchange","endpoint":"unix://%s"}}],"bindings":[{"name":"internal-api","match":{"hosts":["api.test"],"methods":["GET"],"paths":["/v1/*"]},"auth":{"credential":"%s"}}]}' \
+      "$1" "$2" "$1"
+  }
+  code="$(vault_relay a PUT "$(isolated_vault slow-x "${isolation_dir}/x.sock")" runtime-a-2)"
+  [ "${code}" = "201" ] || fail "resolver X vault create returned ${code}: $(cat "${VAULT_BODY}")"
+  code="$(vault_relay b PUT "$(isolated_vault healthy-y "${isolation_dir}/y.sock")" runtime-b)"
+  [ "${code}" = "201" ] || fail "resolver Y vault create returned ${code}: $(cat "${VAULT_BODY}")"
+  resolver_key="$(printf '%s' "unix://${isolation_dir}/y.sock" | openssl dgst -sha256 | awk '{print $NF}')"
+  snapshot="$(curl -s --unix-socket "${ACTIVE_SOCK}" "http://localhost/credential-vault/_active?clientIp=10.10.0.6")"
+  grep -qF "\"exchange\":{\"credential\":\"healthy-y\",\"resolverKey\":\"${resolver_key}\"}" <<<"${snapshot}" \
+    || fail "opt-in must include the resolver key in the active snapshot"
+
+  ip netns exec osb-sandbox-a curl -skf --http1.1 -m 20 --resolve "api.test:443:10.99.0.2" \
+    "https://api.test/v1/first-x" >"${isolation_dir}/x-first.out" &
+  RESOLVER_PROBE_PIDS+=("$!")
+  wait_for 5 "first X request at its resolver" grep -qxF '/v1/first-x' "${isolation_dir}/x.received"
+
+  ip netns exec osb-sandbox-a curl -skf --http1.1 -m 20 --resolve "api.test:443:10.99.0.2" \
+    --trace-ascii "${isolation_dir}/x-second.trace" "https://api.test/v1/second-x" \
+    >"${isolation_dir}/x-second.out" &
+  RESOLVER_PROBE_PIDS+=("$!")
+  wait_for 5 "second X request sent" grep -qF 'GET /v1/second-x HTTP/1.1' "${isolation_dir}/x-second.trace"
+
+  out="$(ip netns exec osb-sandbox-b curl -skf --http1.1 -m 5 --resolve "api.test:443:10.99.0.2" \
+    "https://api.test/v1/healthy-y")" || fail "Y must complete before resolver X is released"
+  grep -qxF '/v1/healthy-y' "${isolation_dir}/y.received" || fail "Y did not reach its resolver"
+  grep -qi 'x-test-subject: fsb-smoke-b' <<<"${out}" || fail "Y lookup used the wrong sandbox: ${out}"
+  grep -qi 'authorization: bearer test-healthy-y' <<<"${out}" \
+    || fail "Y must inject the credential upstream before resolver X is released: ${out}"
+  [ "$(cat "${isolation_dir}/x.received")" = "/v1/first-x" ] \
+    || fail "the second X request reached its resolver before the first was released"
+  [ ! -s "${isolation_dir}/x-first.out" ] || fail "the first X response was not held at the barrier"
+
+  touch "${isolation_dir}/release"
+  for pid in "${RESOLVER_PROBE_PIDS[@]}"; do
+    wait "${pid}" || fail "X request failed after resolver X was released"
+  done
+  RESOLVER_PROBE_PIDS=()
+  grep -qxF '/v1/second-x' "${isolation_dir}/x.received" || fail "the queued X request never reached its resolver"
+  for out_file in "${isolation_dir}/x-first.out" "${isolation_dir}/x-second.out"; do
+    grep -qi 'authorization: bearer test-slow-x' "${out_file}" || fail "X credential missing after release"
+  done
+  pass "Y injected its credential while X remained blocked, then both X requests completed"
+
+  info "Test 15d: a mixed group cannot block an independent resolve"
+  rm -f "${isolation_dir}/release"
+  mixed_vault="$(printf '{"credentials":[{"name":"slow-x","source":{"type":"exchange","endpoint":"unix://%s"}},{"name":"healthy-y","source":{"type":"exchange","endpoint":"unix://%s"}}],"bindings":[{"name":"slow-api","match":{"hosts":["api.test"],"methods":["GET"],"paths":["/v1/*"]},"auth":{"credential":"slow-x"}},{"name":"healthy-api","match":{"hosts":["api.test"],"methods":["GET"],"paths":["/v1/mixed"]},"auth":{"credential":"healthy-y"}}]}' \
+    "${isolation_dir}/x.sock" "${isolation_dir}/y.sock")"
+  code="$(vault_relay a PUT "${mixed_vault}" runtime-a-2)"
+  [ "${code}" = "200" ] || fail "mixed vault replace returned ${code}: $(cat "${VAULT_BODY}")"
+  ip netns exec osb-sandbox-a curl -sk --http1.1 -m 20 -w '%{http_code}' \
+    -o "${isolation_dir}/mixed.body" --resolve "api.test:443:10.99.0.2" "https://api.test/v1/mixed" \
+    >"${isolation_dir}/mixed.status" &
+  RESOLVER_PROBE_PIDS+=("$!")
+  wait_for 5 "mixed group at resolver X" grep -qxF '/v1/mixed' "${isolation_dir}/x.received"
+  out="$(ip netns exec osb-sandbox-b curl -skf --http1.1 -m 5 --resolve "api.test:443:10.99.0.2" \
+    "https://api.test/v1/independent-y")" || fail "independent Y must complete before the mixed group"
+  grep -qi 'authorization: bearer test-healthy-y' <<<"${out}" \
+    || fail "independent Y must inject its credential before the group completes"
+  [ ! -s "${isolation_dir}/mixed.status" ] || fail "mixed request completed before X was released"
+  touch "${isolation_dir}/release"
+  wait "${RESOLVER_PROBE_PIDS[0]}" || fail "mixed request did not complete"
+  RESOLVER_PROBE_PIDS=()
+  [ "$(cat "${isolation_dir}/mixed.status")" = "403" ] \
+    || fail "the mixed group must reject the two colliding resolver responses"
+  grep -qxF '/v1/mixed' "${isolation_dir}/y.received" || fail "mixed request did not reach resolver Y"
+  grep -qxF 'credential binding ambiguous' "${isolation_dir}/mixed.body" \
+    || fail "the mixed request must fail closed before reaching upstream"
+  pass "Y succeeded while the mixed group waited, then the group rejected colliding headers"
+
+  info "Test 15e: default config permits two concurrent requests to the same resolver"
+  kill "${EGRESS_PID}"
+  wait "${EGRESS_PID}" 2>/dev/null || true
+  EGRESS_PID=""
+  unset OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_ISOLATION
+  OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_MAX_CONCURRENCY=2 \
+  OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_TIMEOUT=2 \
+  EGRESS_SSL_INSECURE=false EGRESS_MITM=1 start_egress
+  set_binding_named a "${FSB_NAME}" 10.10.0.5 19 runtime-a-2 att-a "${VAULT_POLICY_A}"
+  lifecycle_hook a runtime-a-2 att-a sandbox.runtime-ready
+  lifecycle_hook a runtime-a-2 att-a sandbox.data-plane-ready
+  set_binding_named b fsb-smoke-b 10.10.0.6 5 runtime-b att-b "${VAULT_POLICY_A}"
+  lifecycle_hook b runtime-b att-b sandbox.runtime-ready
+  lifecycle_hook b runtime-b att-b sandbox.data-plane-ready
+  same_resolver_vault="$(isolated_vault healthy-y "${isolation_dir}/y.sock")"
+  code="$(vault_relay a PUT "${same_resolver_vault}" runtime-a-2)"
+  [[ "${code}" == "200" || "${code}" == "201" ]] || fail "default vault A write returned ${code}"
+  code="$(vault_relay b PUT "${same_resolver_vault}" runtime-b)"
+  [[ "${code}" == "200" || "${code}" == "201" ]] || fail "default vault B write returned ${code}"
+  for sb in a b; do
+    ip netns exec "osb-sandbox-${sb}" curl -skf --http1.1 -m 5 --resolve "api.test:443:10.99.0.2" \
+      "https://api.test/v1/default-${sb}" >"${isolation_dir}/default-${sb}.out" &
+    RESOLVER_PROBE_PIDS+=("$!")
+  done
+  for pid in "${RESOLVER_PROBE_PIDS[@]}"; do
+    wait "${pid}" || fail "same-resolver calls from both sandboxes must finish within the default budget"
+  done
+  RESOLVER_PROBE_PIDS=()
+  for sb in a b; do
+    grep -qi 'authorization: bearer test-healthy-y' "${isolation_dir}/default-${sb}.out" \
+      || fail "missing credential for sandbox ${sb} under the default config"
+  done
+  pass "both 1.2-second calls injected credentials within the 2-second resolver budget"
 fi
 
 ###############################################################################

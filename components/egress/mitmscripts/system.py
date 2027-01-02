@@ -105,11 +105,15 @@ CREDENTIAL_RESOLVER_TIMEOUT_ENV = "OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_TIMEOU
 CREDENTIAL_RESOLVER_MAX_CONCURRENCY_ENV = (
     "OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_MAX_CONCURRENCY"
 )
+CREDENTIAL_RESOLVER_ISOLATION_ENV = (
+    "OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_ISOLATION"
+)
 CREDENTIAL_RESOLVE_TIMEOUT_MARGIN_SECONDS = 0.25
 DEFAULT_CREDENTIAL_RESOLVER_TIMEOUT_SECONDS = 2
 CREDENTIAL_RESOLVER_TIMEOUT_BOUNDS = (1, 120)
 DEFAULT_CREDENTIAL_RESOLVER_CONCURRENCY = 32
 CREDENTIAL_RESOLVER_CONCURRENCY_BOUNDS = (1, 1024)
+_RESOLVER_KEY = re.compile(r"[0-9a-f]{64}")
 MAX_RESOLVE_RESPONSE_BYTES = 256 * 1024
 # Forwarded request headers for exchange resolves: structural/hop-by-hop
 # fields are excluded, and the caps mirror the Go `_resolve` endpoint — the
@@ -1613,8 +1617,10 @@ def _parse_active_vault_exchange(binding: dict[str, Any], index: int) -> dict[st
     if "exchange" not in binding:
         return None
     raw_exchange = binding["exchange"]
-    if not isinstance(raw_exchange, dict) or set(raw_exchange) not in (
-        {"credential"}, {"credential", "bodyDigest"},
+    if (
+        not isinstance(raw_exchange, dict)
+        or "credential" not in raw_exchange
+        or raw_exchange.keys() - {"credential", "bodyDigest", "resolverKey"}
     ):
         raise ActiveVaultLookupError(
             f"active vault binding {index} exchange has invalid fields"
@@ -1626,6 +1632,10 @@ def _parse_active_vault_exchange(binding: dict[str, Any], index: int) -> dict[st
         )
     if "bodyDigest" in raw_exchange and raw_exchange["bodyDigest"] != "sha256":
         raise ActiveVaultLookupError(f"active vault binding {index} has invalid bodyDigest")
+    if "resolverKey" in raw_exchange:
+        key = raw_exchange["resolverKey"]
+        if not isinstance(key, str) or _RESOLVER_KEY.fullmatch(key) is None:
+            raise ActiveVaultLookupError(f"active vault binding {index} has invalid resolverKey")
     for field in ("headers", "substitutions"):
         if binding.get(field) != []:
             raise ActiveVaultLookupError(
@@ -1758,43 +1768,155 @@ def _resolve_budget_seconds() -> float:
     )
 
 
-# Concurrency aligned with the Go endpoint's semaphore; keyed by loop
-# because tests and script reloads swap event loops.
-_resolve_limiter_state: tuple[asyncio.AbstractEventLoop, asyncio.Semaphore] | None = None
+class _ResolveAdmission:
+    """Bound RPCs and optionally reserve capacity for other resolvers."""
+
+    def __init__(self, limit: int, *, isolate_resolvers: bool = False) -> None:
+        self.limit = limit
+        self.resolver_limit = limit - 1 if isolate_resolvers else limit
+        self.active = 0
+        self.resolvers: dict[str, int] = {}
+        self.waiters: dict[asyncio.Future[None], str | None] = {}
+
+    async def acquire(self, key: str | None, deadline: float) -> None:
+        remaining = _resolve_remaining(deadline)
+        if self._can_grant(key):
+            self._reserve(key)
+            return
+        ready = asyncio.get_running_loop().create_future()
+        self.waiters[ready] = key
+        try:
+            done, _ = await asyncio.wait((ready,), timeout=remaining)
+            if not done:
+                raise CredentialResolveError("deadline")
+            _resolve_remaining(deadline)
+        except (asyncio.CancelledError, CredentialResolveError):
+            if ready.done():
+                self.release(key)
+            else:
+                # An ungranted waiter never owned a slot.
+                del self.waiters[ready]
+            raise
+
+    def release(self, key: str | None) -> None:
+        self.active -= 1
+        if key is not None:
+            self.resolvers[key] -= 1
+            if self.resolvers[key] == 0:
+                del self.resolvers[key]
+        self._dispatch()
+
+    def _can_grant(self, key: str | None) -> bool:
+        return self.active < self.limit and (
+            key is None or self.resolvers.get(key, 0) < self.resolver_limit
+        )
+
+    def _reserve(self, key: str | None) -> None:
+        self.active += 1
+        if key is not None:
+            self.resolvers[key] = self.resolvers.get(key, 0) + 1
+
+    def _dispatch(self) -> None:
+        # Releasing a single slot allows at most one new grant.
+        for ready, key in self.waiters.items():
+            if self._can_grant(key):
+                del self.waiters[ready]
+                self._reserve(key)
+                ready.set_result(None)
+                break
+
+
+_resolve_limiter_state: (
+    tuple[asyncio.AbstractEventLoop, _ResolveAdmission, _ResolveAdmission] | None
+) = None
 _resolve_executor: ThreadPoolExecutor | None = None
+
+
+def _resolve_concurrency() -> int:
+    return _env_int_range(
+        CREDENTIAL_RESOLVER_MAX_CONCURRENCY_ENV,
+        DEFAULT_CREDENTIAL_RESOLVER_CONCURRENCY,
+        CREDENTIAL_RESOLVER_CONCURRENCY_BOUNDS,
+    )
+
+
+def _resolve_isolation_enabled(limit: int) -> bool:
+    return (
+        _fast_sandbox_mode_enabled
+        and limit > 1
+        and os.environ.get(CREDENTIAL_RESOLVER_ISOLATION_ENV, "").strip().lower()
+        in {"1", "true", "yes", "y", "on"}
+    )
 
 
 def _get_resolve_executor() -> ThreadPoolExecutor:
     global _resolve_executor
     if _resolve_executor is None:
-        workers = _env_int_range(
-            CREDENTIAL_RESOLVER_MAX_CONCURRENCY_ENV,
-            DEFAULT_CREDENTIAL_RESOLVER_CONCURRENCY,
-            CREDENTIAL_RESOLVER_CONCURRENCY_BOUNDS,
-        )
+        limit = _resolve_concurrency()
         _resolve_executor = ThreadPoolExecutor(
-            max_workers=workers, thread_name_prefix="exchange-resolve"
+            max_workers=2 * limit if _resolve_isolation_enabled(limit) else limit,
+            thread_name_prefix="exchange-resolve",
         )
     return _resolve_executor
 
 
-def _resolve_limiter() -> asyncio.Semaphore:
+def _resolve_limiter(*, unclassified: bool = False) -> _ResolveAdmission:
     global _resolve_limiter_state
     loop = asyncio.get_running_loop()
     state = _resolve_limiter_state
     if state is None or state[0] is not loop:
-        state = (
-            loop,
-            asyncio.Semaphore(
-                _env_int_range(
-                    CREDENTIAL_RESOLVER_MAX_CONCURRENCY_ENV,
-                    DEFAULT_CREDENTIAL_RESOLVER_CONCURRENCY,
-                    CREDENTIAL_RESOLVER_CONCURRENCY_BOUNDS,
-                )
-            ),
-        )
+        limit = _resolve_concurrency()
+        isolated = _resolve_isolation_enabled(limit)
+        keyed = _ResolveAdmission(limit, isolate_resolvers=isolated)
+        # Go counts the individual bindings in mixed groups. Bound their
+        # transport separately so a stalled group cannot occupy keyed workers.
+        state = (loop, keyed, _ResolveAdmission(limit) if isolated else keyed)
         _resolve_limiter_state = state
-    return state[1]
+    return state[2] if unclassified else state[1]
+
+
+def _resolve_remaining(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise CredentialResolveError("deadline")
+    return remaining
+
+
+async def _call_resolve(
+    socket_path: str, path: str, payload: dict[str, Any],
+    resolver_key: str | None, deadline: float,
+) -> dict[str, Any]:
+    limiter = _resolve_limiter(unclassified=resolver_key is None)
+    await limiter.acquire(resolver_key, deadline)
+
+    def call_in_worker() -> dict[str, Any]:
+        return _resolve_exchange_http(
+            socket_path, _resolve_remaining(deadline), path, payload
+        )
+
+    try:
+        _resolve_remaining(deadline)
+        worker = _get_resolve_executor().submit(call_in_worker)
+    except BaseException:
+        limiter.release(resolver_key)
+        raise
+
+    def release_on_completion(future: asyncio.Future) -> None:
+        limiter.release(resolver_key)
+        if not future.cancelled():
+            future.exception()
+
+    # The caller can leave immediately, but a running RPC keeps its slots.
+    result = asyncio.wrap_future(worker)
+    result.add_done_callback(release_on_completion)
+    try:
+        done, _ = await asyncio.wait((result,), timeout=_resolve_remaining(deadline))
+        if not done:
+            raise CredentialResolveError("deadline")
+        _resolve_remaining(deadline)
+        return result.result()
+    finally:
+        worker.cancel()
 
 
 def _parse_resolve_decision(document: Any, binding_name: str) -> dict[str, Any]:
@@ -3220,7 +3342,7 @@ async def _resolve_exchange_bindings(
 
     Resolvers see only the original unmutated client request (never secrets
     from sibling static or exchange bindings). I/O runs in worker threads
-    behind the semaphore so slow resolvers never block the loop; any failure
+    behind bounded admission so slow resolvers never block the loop; any failure
     fails closed (407/kill) and any header collision across composed bindings
     fails closed (403/kill) before mutating the request."""
     identity_suffix = _flow_identity_suffix(flow)
@@ -3338,33 +3460,14 @@ async def _resolve_exchange_bindings(
         )
         return
 
-    async def _call_resolve(req_payload: dict[str, Any]) -> dict[str, Any]:
-        async with _resolve_limiter():
-            # The deadline covers semaphore and executor queueing too, not
-            # just the socket: a queued resolve fails within the budget
-            # instead of stacking timeout batches behind a slow resolver.
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise CredentialResolveError("deadline")
-            loop = asyncio.get_running_loop()
-            exec_fut = loop.run_in_executor(
-                _get_resolve_executor(),
-                _resolve_exchange_http,
-                socket_path,
-                remaining,
-                path,
-                req_payload,
-            )
-            exec_fut.add_done_callback(
-                lambda f: None if f.cancelled() else f.exception()
-            )
-            return await asyncio.wait_for(
-                asyncio.shield(exec_fut),
-                timeout=remaining,
-            )
+    resolver_key = None
+    if _resolve_isolation_enabled(_resolve_concurrency()):
+        keys = {bindings[index]["exchange"].get("resolverKey") for index in exchange_indices}
+        if len(keys) == 1:
+            resolver_key = keys.pop()
 
     try:
-        response = await _call_resolve(payload)
+        response = await _call_resolve(socket_path, path, payload, resolver_key, deadline)
         if is_group:
             raw_decisions = response.get("decisions") if isinstance(response, dict) else None
             if not isinstance(raw_decisions, list) or len(raw_decisions) != len(exchange_indices):
