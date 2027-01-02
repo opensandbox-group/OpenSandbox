@@ -305,6 +305,7 @@ func listDirectoryEntries(root string, maxDepth int, readDir func(string) ([]os.
 		return entries, nil
 	}
 
+	builder := newFileInfoBuilder()
 	var walk func(string, int) error
 	walk = func(dir string, currentDepth int) error {
 		dirEntries, err := readDir(dir)
@@ -330,7 +331,7 @@ func listDirectoryEntries(root string, maxDepth int, readDir func(string) ([]os.
 				return err
 			}
 
-			entryInfo, err := buildFileInfo(entryPath, info)
+			entryInfo, err := builder.buildFileInfo(entryPath, info)
 			if err != nil {
 				return err
 			}
@@ -389,6 +390,7 @@ func (c *FilesystemController) SearchFiles() {
 	}
 
 	files := make([]model.FileInfo, 0, 16)
+	builder := newFileInfoBuilder()
 	err = filepath.WalkDir(path, func(filePath string, entry fs.DirEntry, err error) error {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil
@@ -422,7 +424,7 @@ func (c *FilesystemController) SearchFiles() {
 		if info.IsDir() {
 			return nil
 		}
-		fileInfo, err := buildFileInfo(filePath, info)
+		fileInfo, err := builder.buildFileInfo(filePath, info)
 		if err != nil {
 			return err
 		}

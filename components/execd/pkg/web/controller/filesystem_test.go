@@ -658,6 +658,9 @@ func TestFilesystemControllerListDirectoryReturnsLexicalOrder(t *testing.T) {
 	paths := make([]string, 0, len(entries))
 	for _, e := range entries {
 		paths = append(paths, e.Path)
+		info, err := GetFileInfo(e.Path)
+		require.NoError(t, err)
+		require.Equal(t, info.Permission, e.Permission)
 	}
 	require.Equal(t, []string{
 		filepath.Join(tmpDir, "alpha"),

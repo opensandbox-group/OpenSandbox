@@ -247,19 +247,48 @@ func fileType(fileInfo os.FileInfo) string {
 	return "other"
 }
 
-func buildFileInfo(absPath string, fileInfo os.FileInfo) (model.FileInfo, error) {
+type fileInfoBuilder struct {
+	users, groups ownershipNames
+}
+
+// Each walk gets its own names. Single-file lookups use the zero value.
+func newFileInfoBuilder() fileInfoBuilder {
+	return fileInfoBuilder{users: make(ownershipNames), groups: make(ownershipNames)}
+}
+
+type ownershipNames map[uint32]string
+
+func (names ownershipNames) lookup(id uint32, resolve func(string) (string, error)) string {
+	if name, ok := names[id]; ok {
+		return name
+	}
+	number := strconv.FormatUint(uint64(id), 10)
+	name, err := resolve(number)
+	if err != nil {
+		return number
+	}
+	if names != nil {
+		names[id] = name
+	}
+	return name
+}
+
+func (b fileInfoBuilder) buildFileInfo(absPath string, fileInfo os.FileInfo) (model.FileInfo, error) {
 	stat := fileInfo.Sys().(*syscall.Stat_t)
-
-	owner := strconv.FormatUint(uint64(stat.Uid), 10)
-	if ownerUser, err := user.LookupId(owner); err == nil {
-		owner = ownerUser.Username
-	}
-
-	group := strconv.FormatUint(uint64(stat.Gid), 10)
-	if groupInfo, err := user.LookupGroupId(group); err == nil {
-		group = groupInfo.Name
-	}
-
+	owner := b.users.lookup(stat.Uid, func(id string) (string, error) {
+		account, err := user.LookupId(id)
+		if err != nil {
+			return "", err
+		}
+		return account.Username, nil
+	})
+	group := b.groups.lookup(stat.Gid, func(id string) (string, error) {
+		group, err := user.LookupGroupId(id)
+		if err != nil {
+			return "", err
+		}
+		return group.Name, nil
+	})
 	mode := strconv.FormatInt(int64(fileInfo.Mode().Perm()), 8)
 
 	return model.FileInfo{
@@ -290,5 +319,5 @@ func GetFileInfo(filePath string) (model.FileInfo, error) {
 		return model.FileInfo{}, fmt.Errorf("error accessing file %s: %w", filePath, err)
 	}
 
-	return buildFileInfo(absPath, fileInfo)
+	return fileInfoBuilder{}.buildFileInfo(absPath, fileInfo)
 }

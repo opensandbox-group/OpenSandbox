@@ -64,3 +64,22 @@ func TestRenameFileMovesSymlinkItself(t *testing.T) {
 	_, err = os.Stat(other)
 	require.NoError(t, err)
 }
+
+func TestOwnershipNamesPerWalk(t *testing.T) {
+	user := func(id string) (string, error) { return "owner-" + id, nil }
+	group := func(id string) (string, error) { return "group-" + id, nil }
+	unavailable := func(string) (string, error) { return "", os.ErrPermission }
+	renamed := func(id string) (string, error) { return "new-" + id, nil }
+
+	walk := newFileInfoBuilder()
+	require.Equal(t, "owner-42", walk.users.lookup(42, user))
+	require.Equal(t, "42", walk.groups.lookup(42, unavailable))
+	require.Equal(t, "owner-43", walk.users.lookup(43, user))
+	require.Equal(t, "group-42", walk.groups.lookup(42, group))
+	require.Equal(t, "owner-42", walk.users.lookup(42, renamed))
+	require.Equal(t, "group-42", walk.groups.lookup(42, unavailable))
+
+	next := newFileInfoBuilder()
+	require.Equal(t, "new-42", next.users.lookup(42, renamed))
+	require.Equal(t, "42", next.groups.lookup(42, unavailable))
+}
