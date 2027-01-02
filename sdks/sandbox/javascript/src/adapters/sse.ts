@@ -22,6 +22,16 @@ function tryParseJson(line: string): unknown | undefined {
   }
 }
 
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim().length > 0 ? value : undefined;
+}
+
+function toErrorRecord(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
 function requireJsonObject(text: string, parsed: unknown): object {
   if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
   // Parse again for the SyntaxError, which says what is wrong with the text.
@@ -77,17 +87,35 @@ export async function* parseJsonEventStream<T>(
   opts?: { fallbackErrorMessage?: string; strict?: boolean },
 ): AsyncIterable<T> {
   if (!res.ok) {
-    const text = await res.text().catch(() => "");
+    let text = "";
+    let readError: unknown;
+    try {
+      text = await res.text();
+    } catch (err) {
+      readError = err;
+    }
     const parsed = tryParseJson(text);
-    const err = parsed && typeof parsed === "object" ? (parsed as any) : undefined;
+    const err = toErrorRecord(parsed);
+    const nested = toErrorRecord(err?.error);
     const requestId = res.headers.get("x-request-id") ?? undefined;
-    const message = err?.message ?? opts?.fallbackErrorMessage ?? `Stream request failed (status=${res.status})`;
-    const code = err?.code ? String(err.code) : SandboxError.UNEXPECTED_RESPONSE;
+    const fallback = opts?.fallbackErrorMessage ?? `Stream request failed (status=${res.status})`;
+    const message =
+      nonEmptyString(err?.message) ??
+      nonEmptyString(nested?.message) ??
+      nonEmptyString(err?.error) ??
+      (text.trim().length > 0 ? text : undefined) ??
+      fallback;
+    const rawCode = err?.code ?? nested?.code;
+    const code =
+      rawCode != null && String(rawCode).trim().length > 0
+        ? String(rawCode)
+        : SandboxError.UNEXPECTED_RESPONSE;
     throw new SandboxApiException({
       message,
       statusCode: res.status,
       requestId,
-      error: new SandboxError(code, err?.message ? String(err.message) : message),
+      cause: readError,
+      error: new SandboxError(code, message),
       rawBody: parsed ?? text,
     });
   }
