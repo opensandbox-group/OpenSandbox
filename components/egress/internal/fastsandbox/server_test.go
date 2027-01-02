@@ -52,6 +52,9 @@ type fakeNft struct {
 	policyErr     error
 	removeErr     error
 
+	quarantineErr   error
+	quarantineCalls int
+
 	// always-reload recording: the port floor and per-subject merged
 	// policies the reload transaction carried.
 	reloadErr   error
@@ -138,6 +141,19 @@ func (f *fakeNft) ApplyAlwaysRulesReload(_ context.Context, floor []policy.PortR
 	f.reloadFloor = floor
 	f.reloadPols = pols
 	return nil
+}
+
+func (f *fakeNft) Quarantine(context.Context, subject.Subject) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.quarantineCalls++
+	return f.quarantineErr
+}
+
+func (f *fakeNft) ClearQuarantine(context.Context, subject.Subject) error { return nil }
+
+func (f *fakeNft) RemoveKeepingQuarantine(ctx context.Context, s subject.Subject) error {
+	return f.Remove(ctx, s)
 }
 
 func (f *fakeNft) Remove(_ context.Context, s subject.Subject) error {

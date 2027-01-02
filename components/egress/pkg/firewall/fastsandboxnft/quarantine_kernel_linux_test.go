@@ -303,6 +303,8 @@ func TestSubjectQuarantineKernelPrivateNS(t *testing.T) {
 				require.Error(t, err)
 				check(0, false)
 				check(1, true)
+				require.NoError(t, a.RemoveKeepingQuarantine(ctx, subjects[0]))
+				probe(pids[0], net.JoinHostPort(ip(1, 1), "53"), true, false)
 				// Reset is the real restart entry point: restored isolation precedes replay.
 				a = NewApplier(nil, Options{SubjectQuarantine: true, MitmRedirectPort: mitm, Quarantined: map[subject.Subject]netip.Addr{subjects[0]: netip.MustParseAddr(ip(1, 2))}})
 				require.NoError(t, a.ApplyReset(ctx))

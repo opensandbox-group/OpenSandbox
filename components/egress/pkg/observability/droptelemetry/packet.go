@@ -17,9 +17,20 @@ package droptelemetry
 import (
 	"encoding/binary"
 	"net/netip"
+	"time"
+)
+
+// Netfilter hook numbers carried by NFLOG, also used by offline consumers.
+const (
+	HookInput   = 1
+	HookForward = 2
+	HookOutput  = 3
 )
 
 type Packet struct {
+	SampledAt    time.Time // Kernel observation time; zero means unavailable.
+	Hook         uint8
+	HookKnown    bool
 	SrcIP, DstIP netip.Addr
 	DstPort      uint16
 	Proto        string

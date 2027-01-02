@@ -332,3 +332,47 @@ func TestSubjectQuarantineRefreshIgnoresRetiredBinding(t *testing.T) {
 		})
 	}
 }
+
+func TestSubjectQuarantineRetirementKeepsDropUntilMarkerConfirmed(t *testing.T) {
+	ctx := context.Background()
+	r := &fakeRunner{}
+	a := NewApplier(r.Run, Options{SubjectQuarantine: true})
+	s := subject.Subject("s-one")
+	require.NoError(t, a.ApplyDenyFirst(ctx, s, testSlot("one", "10.0.0.5")))
+	require.NoError(t, a.Quarantine(ctx, s))
+	require.NoError(t, a.RemoveKeepingQuarantine(ctx, s))
+	require.NotContains(t, a.subjects, s)
+	require.Contains(t, a.quarantined, s)
+	require.NotContains(t, r.last(), "delete element inet "+TableName+" quarantined")
+	before := r.count()
+	require.NoError(t, a.RemoveKeepingQuarantine(ctx, s))
+	require.Equal(t, before, r.count())
+	require.NoError(t, a.ApplyReset(ctx))
+	require.Contains(t, r.last(), "quarantined_v4 { 10.0.0.5 }")
+	r.fail = func(string) error { return errors.New("clear rejected") }
+	require.Error(t, a.ClearQuarantine(ctx, s))
+	require.Contains(t, a.quarantined, s)
+	r.fail = nil
+	require.NoError(t, a.ClearQuarantine(ctx, s))
+	require.NotContains(t, a.quarantined, s)
+}
+
+func TestSubjectQuarantineRetirementFallbackRetainsDrop(t *testing.T) {
+	ctx := context.Background()
+	r := &fakeRunner{}
+	a := NewApplier(r.Run, Options{SubjectQuarantine: true})
+	s := subject.FromSandboxUID("one")
+	require.NoError(t, a.ApplyDenyFirst(ctx, s, testSlot("one", "10.0.0.5")))
+	require.NoError(t, a.Quarantine(ctx, s))
+	r.fail = func(batch string) error {
+		if !strings.HasPrefix(batch, "delete table") {
+			return errors.New("incremental removal failed")
+		}
+		return nil
+	}
+	require.NoError(t, a.RemoveKeepingQuarantine(ctx, s))
+	require.Contains(t, r.last(), "add element inet "+TableName+" quarantined_v4 { 10.0.0.5 }")
+	require.NotContains(t, r.last(), "delete element")
+	require.Contains(t, a.quarantined, s)
+	require.NotContains(t, a.subjects, s)
+}

@@ -25,6 +25,12 @@ import (
 )
 
 func TestQuarantineMetricStateAndTrigger(t *testing.T) {
+	t.Setenv(constants.EnvEgressProfile, "")
+	checkQuarantineMetrics(t, constants.ProfileSidecar, "canary_cidr", 1, true)
+}
+
+func checkQuarantineMetrics(t *testing.T, profile, trigger string, count int64, enabled bool) {
+	t.Helper()
 	old := otel.GetMeterProvider()
 	defer otel.SetMeterProvider(old)
 	reader := sdkmetric.NewManualReader()
@@ -32,9 +38,15 @@ func TestQuarantineMetricStateAndTrigger(t *testing.T) {
 	defer provider.Shutdown(context.Background())
 	otel.SetMeterProvider(provider)
 	require.NoError(t, registerQuarantineMetrics())
-	SetQuarantineActive(true)
-	defer SetQuarantineActive(false)
-	RecordQuarantine("canary_cidr")
+	if profile == constants.ProfileFastSandbox {
+		SetSubjectQuarantineActive(count)
+		defer SetSubjectQuarantineActive(0)
+		RecordSubjectQuarantine(trigger)
+	} else {
+		SetQuarantineActive(true)
+		defer SetQuarantineActive(false)
+		RecordQuarantine(trigger)
+	}
 	var data metricdata.ResourceMetrics
 	require.NoError(t, reader.Collect(context.Background(), &data))
 	var active, total bool
@@ -42,7 +54,10 @@ func TestQuarantineMetricStateAndTrigger(t *testing.T) {
 		for _, m := range scope.Metrics {
 			if m.Name == "egress.quarantine.active" {
 				active = true
-				require.EqualValues(t, 1, m.Data.(metricdata.Gauge[int64]).DataPoints[0].Value)
+				p := m.Data.(metricdata.Gauge[int64]).DataPoints[0]
+				require.Equal(t, count, p.Value)
+				v, _ := p.Attributes.Value("profile")
+				require.Equal(t, profile, v.AsString())
 			}
 			if m.Name == "egress.quarantine.total" {
 				total = true
@@ -50,16 +65,22 @@ func TestQuarantineMetricStateAndTrigger(t *testing.T) {
 				require.EqualValues(t, 1, p.Value)
 				v, ok := p.Attributes.Value("trigger")
 				require.True(t, ok)
-				require.Equal(t, "canary_cidr", v.AsString())
+				require.Equal(t, trigger, v.AsString())
+				v, _ = p.Attributes.Value("profile")
+				require.Equal(t, profile, v.AsString())
+				_, hasSubject := p.Attributes.Value("subject_id")
+				require.False(t, hasSubject)
 			}
 		}
 	}
-	require.True(t, active)
-	require.True(t, total)
+	require.Equal(t, enabled, active, "egress.quarantine.active")
+	require.Equal(t, enabled, total, "egress.quarantine.total")
 }
 
 func TestFastSandboxDoesNotExportSidecarQuarantine(t *testing.T) {
 	t.Setenv(constants.EnvEgressProfile, constants.ProfileFastSandbox)
+	t.Setenv(constants.EnvScanConfig, "")
+	t.Setenv(constants.EnvScanDetection, "")
 	old := otel.GetMeterProvider()
 	defer otel.SetMeterProvider(old)
 	reader := sdkmetric.NewManualReader()
@@ -76,5 +97,26 @@ func TestFastSandboxDoesNotExportSidecarQuarantine(t *testing.T) {
 		for _, m := range scope.Metrics {
 			require.NotContains(t, m.Name, "egress.quarantine.")
 		}
+	}
+}
+
+func TestSubjectQuarantineMetricsAreProfileScoped(t *testing.T) {
+	t.Setenv(constants.EnvEgressProfile, constants.ProfileFastSandbox)
+	for _, tc := range []struct {
+		name, config, legacy string
+		enabled              bool
+	}{
+		{"legacy", "", "quarantine", true},
+		{"json-quarantine", `{"mode":"quarantine"}`, "", true},
+		{"json-detect", `{"mode":"detect"}`, "", true},
+		{"json-overrides-off", `{"mode":"quarantine"}`, "off", true},
+		{"json-off", `{"mode":"off"}`, "quarantine", false},
+		{"malformed-json", `{"mode":`, "quarantine", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(constants.EnvScanConfig, tc.config)
+			t.Setenv(constants.EnvScanDetection, tc.legacy)
+			checkQuarantineMetrics(t, constants.ProfileFastSandbox, "ip_fanout", 3, tc.enabled)
+		})
 	}
 }
