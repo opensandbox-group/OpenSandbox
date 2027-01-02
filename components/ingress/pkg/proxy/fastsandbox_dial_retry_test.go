@@ -230,7 +230,9 @@ func TestFastSandboxPreConnectDialRetryDoesNotReplayPostAfterConnect(t *testing.
 	require.Equal(t, int32(0), newHits.Load())
 }
 
-func TestFastSandboxPreConnectDialRetryDoesNotReplayPostOnStaleRouteResponse(t *testing.T) {
+// A stale-route refusal is answered before the sandbox sees the request, so a
+// buffered POST is replayed once on the re-resolved route.
+func TestFastSandboxReplaysKnownLengthPostOnStaleRouteResponse(t *testing.T) {
 	var oldHits atomic.Int32
 	oldBackend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		oldHits.Add(1)
@@ -240,8 +242,12 @@ func TestFastSandboxPreConnectDialRetryDoesNotReplayPostOnStaleRouteResponse(t *
 	defer oldBackend.Close()
 
 	var newHits atomic.Int32
-	newBackend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	newBackend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		newHits.Add(1)
+		body, err := io.ReadAll(r.Body)
+		require.NoError(t, err)
+		require.Equal(t, "mutate", string(body))
+		require.Equal(t, "cred-new", r.Header.Get(sandbox.FastSandboxCredential))
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer newBackend.Close()
@@ -259,9 +265,9 @@ func TestFastSandboxPreConnectDialRetryDoesNotReplayPostOnStaleRouteResponse(t *
 
 	p.ServeHTTP(rec, req)
 
-	require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+	require.Equal(t, http.StatusOK, rec.Code)
 	require.Equal(t, int32(1), oldHits.Load())
-	require.Equal(t, int32(0), newHits.Load())
+	require.Equal(t, int32(1), newHits.Load())
 }
 
 func TestFastSandboxPreConnectDialRetrySurfacesNotFoundOnReResolve(t *testing.T) {

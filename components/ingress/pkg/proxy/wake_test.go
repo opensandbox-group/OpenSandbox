@@ -307,9 +307,41 @@ func TestProxyStaleRouteReplaysReplayableRequestAfterWake(t *testing.T) {
 	require.Positive(t, provider.invalids) // stale route invalidated the cache
 }
 
-func TestProxyStaleRouteKeepsFiftyThreeForForwardedPost(t *testing.T) {
-	// A forwarded POST is never replayed: the stale-route 503 passes
-	// through untouched and no resume runs.
+func TestProxyStaleRouteReplaysKnownLengthPostAfterWake(t *testing.T) {
+	// The refusal happens before the sandbox sees the request, so a POST
+	// whose body was buffered is replayed like an idempotent method.
+	var hits hitCounter
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		require.NoError(t, err)
+		require.Equal(t, "hello", string(body))
+		if hits.add(1) == 1 {
+			w.Header().Set(sandbox.FastSandboxProxyError, "stale_route")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = w.Write([]byte("recovered"))
+	}))
+	defer backend.Close()
+
+	provider := &scriptedWakeProvider{responses: []resolveAttempt{{info: fsbInfo(backend.URL)}}}
+	lifecycle := &fakeLifecycle{probes: []sandbox.SandboxProbe{{Phase: sandbox.SandboxPhaseWakeable}, {Phase: sandbox.SandboxPhaseReady}}}
+	p := newWakeTestProxy(t, provider, lifecycle, &recordingActivity{}, wake.Config{ParkBudget: 5 * time.Second, ParkMax: 8, RetryInterval: time.Millisecond})
+
+	request := httptest.NewRequest(http.MethodPost, "http://ingress/exec", strings.NewReader("hello"))
+	request.Header.Set(SandboxIngress, fsbScopeVector)
+	response := httptest.NewRecorder()
+	p.ServeHTTP(response, request)
+
+	require.Equal(t, http.StatusOK, response.Code)
+	require.Equal(t, "recovered", response.Body.String())
+	require.Equal(t, 2, hits.load())
+	require.Equal(t, 1, lifecycle.resumeCount())
+}
+
+func TestProxyStaleRouteKeepsFiftyThreeForStreamingPost(t *testing.T) {
+	// An unknown-length POST is never buffered, so it cannot be replayed:
+	// the stale-route 503 passes through untouched and no resume runs.
 	var hits hitCounter
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		hits.add(1)
@@ -323,6 +355,7 @@ func TestProxyStaleRouteKeepsFiftyThreeForForwardedPost(t *testing.T) {
 	p := newWakeTestProxy(t, provider, lifecycle, &recordingActivity{}, wake.Config{ParkBudget: 5 * time.Second, ParkMax: 8, RetryInterval: time.Millisecond})
 
 	request := httptest.NewRequest(http.MethodPost, "http://ingress/exec", strings.NewReader("hello"))
+	request.ContentLength = -1
 	request.Header.Set(SandboxIngress, fsbScopeVector)
 	response := httptest.NewRecorder()
 	p.ServeHTTP(response, request)
@@ -443,14 +476,43 @@ func TestCaptureBodyForReplayShortCircuitsAndBuffers(t *testing.T) {
 	})
 }
 
-func TestWakeReplaySkipsCaptureForNonIdempotentMethods(t *testing.T) {
-	request := httptest.NewRequest(http.MethodPost, "http://ingress/exec", strings.NewReader("hello"))
-	replay := newWakeReplay(nil, &statusCapturingResponseWriter{ResponseWriter: httptest.NewRecorder()}, nil, request, sandbox.EndpointTarget{})
-	require.False(t, replay.replayable())
-	// The body was never consumed: it forwards untouched.
-	payload, err := io.ReadAll(request.Body)
-	require.NoError(t, err)
-	require.Equal(t, "hello", string(payload))
+func TestWakeReplaySkipsCaptureForStreamingNonIdempotentBodies(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		method  string
+		grpc    bool
+		unknown bool
+	}{
+		{name: "chunked POST", method: http.MethodPost, unknown: true},
+		{name: "chunked PATCH", method: http.MethodPatch, unknown: true},
+		{name: "gRPC POST", method: http.MethodPost, grpc: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			request := httptest.NewRequest(tc.method, "http://ingress/exec", strings.NewReader("hello"))
+			if tc.unknown {
+				request.ContentLength = -1
+			}
+			if tc.grpc {
+				request.ProtoMajor = 2
+				request.Header.Set("Content-Type", "application/grpc")
+			}
+			replay := newWakeReplay(nil, &statusCapturingResponseWriter{ResponseWriter: httptest.NewRecorder()}, nil, request, sandbox.EndpointTarget{})
+			require.False(t, replay.replayable())
+			// The body was never consumed: it forwards untouched.
+			payload, err := io.ReadAll(request.Body)
+			require.NoError(t, err)
+			require.Equal(t, "hello", string(payload))
+		})
+	}
+}
+
+func TestWakeReplayCapturesKnownLengthNonIdempotentBodies(t *testing.T) {
+	for _, method := range []string{http.MethodPost, http.MethodPatch} {
+		request := httptest.NewRequest(method, "http://ingress/exec", strings.NewReader("hello"))
+		replay := newWakeReplay(nil, &statusCapturingResponseWriter{ResponseWriter: httptest.NewRecorder()}, nil, request, sandbox.EndpointTarget{})
+		require.True(t, replay.replayable(), method)
+		require.Equal(t, "hello", string(replay.copied), method)
+	}
 }
 
 type failingReader struct{}

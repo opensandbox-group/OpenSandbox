@@ -30,8 +30,10 @@ import (
 // Oversized bodies keep streaming and cannot be replayed after a stale-route response.
 const wakeReplayBodyMax = 1 << 20 // 1 MiB
 
-// wakeReplayMethods gates post-forward (stale-route) replay to idempotent
-// methods — those bytes already reached the upstream chain.
+// wakeReplayMethods always buffer for replay. POST and PATCH buffer only with a
+// known length (see newWakeReplay): a stale-route refusal is answered by
+// Fastlet Proxy before the request reaches the sandbox application (fast-sandbox
+// internal/dataplane/contract/route.go), so replaying it cannot run it twice.
 var wakeReplayMethods = map[string]bool{
 	http.MethodGet:    true,
 	http.MethodHead:   true,
@@ -90,17 +92,18 @@ type wakeReplay struct {
 
 func newWakeReplay(proxy *Proxy, sw *statusCapturingResponseWriter, host *sandboxHost, r *http.Request, target sandbox.EndpointTarget) *wakeReplay {
 	c := &wakeReplay{statusCapturingResponseWriter: sw, proxy: proxy, host: host, r: r, target: target}
-	// Non-idempotent methods can never be replayed post-forward; skip the
-	// buffering and leave their body streaming untouched.
-	if wakeReplayMethods[r.Method] {
+	// Unknown-length POST/PATCH bodies (chunked uploads, gRPC streams) keep
+	// streaming untouched: buffering would hold the request until EOF.
+	if wakeReplayMethods[r.Method] ||
+		((r.Method == http.MethodPost || r.Method == http.MethodPatch) && r.ContentLength >= 0 && !isGRPCRequest(r)) {
 		c.copied = captureBodyForReplay(r)
 	}
 	return c
 }
 
-// replayable: idempotent method plus a body fully buffered within the cap.
+// replayable: a body fully buffered within the cap.
 func (c *wakeReplay) replayable() bool {
-	return c.copied != nil && wakeReplayMethods[c.r.Method]
+	return c.copied != nil
 }
 
 // Only EOF permits replay; oversized or failed reads retain consumed bytes ahead of the original body.
@@ -170,7 +173,9 @@ func (c *wakeReplay) WriteHeader(code int) {
 		c.replayable() && c.stale.Load() && c.intercepted.CompareAndSwap(false, true) {
 		// Discard stale-response headers before parking; no bytes have reached the client.
 		clear(c.Header())
-		c.wakeErr = c.proxy.waker.Wake(c.r.Context(), c.target)
+		if c.proxy.waker != nil {
+			c.wakeErr = c.proxy.waker.Wake(c.r.Context(), c.target)
+		}
 		return
 	}
 	c.statusCapturingResponseWriter.WriteHeader(code)

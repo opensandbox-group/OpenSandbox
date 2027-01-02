@@ -270,10 +270,12 @@ func (p *Proxy) handle(sw *statusCapturingResponseWriter, r *http.Request) {
 		slogger.Field{Key: "method", Value: r.Method},
 	).Infof("ingress requested")
 
-	// A cached route may be paused or migrated between resolution and forwarding.
+	// A cached route may be paused, migrated or superseded by a resume between
+	// resolution and forwarding; a stale-route refusal is replayed once on a
+	// fresh route even without wake-on-access.
 	isWS := p.isWebSocketRequest(r)
 	var replay *wakeReplay
-	if p.waker != nil && host.routeKind == sandbox.RouteKindFastSandbox && !isWS {
+	if host.routeKind == sandbox.RouteKindFastSandbox && !isWS && (p.waker != nil || (host.info != nil && host.info.FromCache)) {
 		replay = newWakeReplay(p, sw, host, r, target)
 	}
 	if !p.serveWithDialRetry(sw, replay, r, host, target, originalURL, originalHost, targetURL, isWS) {
@@ -355,6 +357,15 @@ func (p *Proxy) finishWakeReplay(
 		writeIngressError(sw, r, err, providerErrHTTPStatus(err))
 		return
 	}
+	if !sameSandboxAuthorization(host.info, endpoint) {
+		// Authorized for the instance behind the old route only: answer as
+		// an unreplayed refusal so the retry is authorized afresh.
+		sw.outcome = outcomeRoutingError
+		sw.Header().Set("Retry-After", "1")
+		sw.Header().Set(RouteRefusedHeader, RouteRefusedPreForward)
+		sw.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
 	clearUpstreamHeaders(r.Header, host.info)
 	host.info = endpoint
 	host.endpoint = endpoint.Endpoint
@@ -392,6 +403,22 @@ func clearUpstreamHeaders(header http.Header, info *sandbox.EndpointInfo) {
 	for name := range info.UpstreamHeaders {
 		header.Del(name)
 	}
+}
+
+// sameSandboxAuthorization reports whether a re-resolved endpoint still
+// belongs to the sandbox instance and access policy the request was authorized
+// against in getSandboxHostDefinition. A recreated sandbox (new UID) or changed
+// secure-access settings must not receive a replay of that request.
+func sameSandboxAuthorization(a, b *sandbox.EndpointInfo) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return a.SandboxUID == b.SandboxUID &&
+		a.SandboxNamespace == b.SandboxNamespace &&
+		a.SandboxName == b.SandboxName &&
+		a.SecureAccessToken == b.SecureAccessToken &&
+		a.SecureAccessKeyID == b.SecureAccessKeyID &&
+		a.AccessVerificationRequired() == b.AccessVerificationRequired()
 }
 
 // sameDialAuthority reports whether two endpoints dial the same scheme+host.
@@ -443,6 +470,10 @@ func (p *Proxy) retryAfterPreConnectDialError(
 	}
 	if !woke && sameDialAuthority(host.info, endpoint) {
 		p.invalidateRoute(target, endpoint)
+		writePreConnectDialError(sw, r, isWS, dialErr)
+		return false
+	}
+	if !sameSandboxAuthorization(host.info, endpoint) {
 		writePreConnectDialError(sw, r, isWS, dialErr)
 		return false
 	}
@@ -725,6 +756,9 @@ func (p *Proxy) upstreamResponseObserver(target sandbox.EndpointTarget, expected
 		response.StatusCode = http.StatusServiceUnavailable
 		response.Status = fmt.Sprintf("%d %s", http.StatusServiceUnavailable, http.StatusText(http.StatusServiceUnavailable))
 		response.Header.Set("Retry-After", "1")
+		if stale {
+			response.Header.Set(RouteRefusedHeader, RouteRefusedPreForward)
+		}
 	}
 }
 
