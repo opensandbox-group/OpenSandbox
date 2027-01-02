@@ -225,11 +225,11 @@ Startup flow (high level):
 
 1. Start mitmdump as user `mitmproxy`, listening on `127.0.0.1:<port>` (plus `[::1]:<port>` when IPv6 loopback is available).
 2. Wait until the local listener is reachable.
-3. Apply transparent redirect rules (`iptables` IPv4 by default, or dual-stack `ip`/`ip6` when `OPENSANDBOX_EGRESS_REDIRECT_BACKEND=nft`): except loopback and mitmproxy-owned traffic, redirect outbound `80/443` (plus optional extra ports) to the mitm port.
+3. Apply transparent redirect rules (default `auto` tries `iptables` for IPv4 plus `ip6tables` for IPv6 when `::1` loopback can be bound, falling back to dual-stack `ip`/`ip6` `nft` when xtables extensions or the `nat` `OUTPUT` chain are unavailable; `OPENSANDBOX_EGRESS_REDIRECT_BACKEND=nft` uses dual-stack `ip`/`ip6` `nft` directly): except loopback and mitmproxy-owned traffic, redirect outbound `80/443` (plus optional extra ports) to the mitm port.
 
 Limits:
 
-- Default `iptables` redirect path is IPv4-only (`OPENSANDBOX_EGRESS_REDIRECT_BACKEND=nft` installs both IPv4 and IPv6 redirect tables).
+- On the `iptables` redirect path (`auto` default or `OPENSANDBOX_EGRESS_REDIRECT_BACKEND=iptables`), `ip6tables` rules are installed only when `::1` loopback can be bound (probed via `net.Listen("tcp6", "[::1]:0")`, matching mitmdump's `[::1]` listener probe). Hosts where `::1` is unavailable stay IPv4-only on `iptables` and do not proxy IPv6 flows. Native `nft` (`OPENSANDBOX_EGRESS_REDIRECT_BACKEND=nft` or the `auto` fallback) installs both `ip` and `ip6` redirect tables.
 - Non-Linux environments (for example local macOS runtime) are not supported for transparent mode.
 - Full HTTPS decryption introduces CPU/memory and certificate trust overhead; benchmark before production rollout.
 

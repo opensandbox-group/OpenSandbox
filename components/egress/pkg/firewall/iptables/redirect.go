@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"os/exec"
 	"strconv"
@@ -52,6 +53,7 @@ type nftRunner func(ctx context.Context, script string) ([]byte, error)
 type redirectRunner struct {
 	runCommand commandRunner
 	runNft     nftRunner
+	hasIPv6    func() bool
 }
 
 var defaultRedirectNftRunner = nftnetlink.NewRunner(func(ctx context.Context, script string) ([]byte, error) {
@@ -59,6 +61,22 @@ var defaultRedirectNftRunner = nftnetlink.NewRunner(func(ctx context.Context, sc
 	cmd.Stdin = strings.NewReader(script)
 	return cmd.CombinedOutput()
 })
+
+func loopbackV6Available() bool {
+	ln, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		return false
+	}
+	_ = ln.Close()
+	return true
+}
+
+func (r redirectRunner) ipv6Available() bool {
+	if r.hasIPv6 != nil {
+		return r.hasIPv6()
+	}
+	return true
+}
 
 func defaultRedirectRunner() redirectRunner {
 	return redirectRunner{
@@ -68,6 +86,7 @@ func defaultRedirectRunner() redirectRunner {
 		runNft: func(ctx context.Context, script string) ([]byte, error) {
 			return defaultRedirectNftRunner(ctx, script)
 		},
+		hasIPv6: loopbackV6Available,
 	}
 }
 
