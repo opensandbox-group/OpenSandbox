@@ -833,6 +833,9 @@ func TestExecuteCodeStreamDelayedConnectionLossDoesNotCloseReplacementConn(t *te
 	client := NewClient("", nil)
 	require.NoError(t, client.Connect(wsURL))
 	defer client.Disconnect()
+	// Connect can return before the server handler runs. Wait for it, or the
+	// replacement connection may be counted first.
+	require.Eventually(t, func() bool { return connCount.Load() == 1 }, 3*time.Second, time.Millisecond)
 
 	state1 := newStreamExecutionState(time.Now())
 	state1.requestID = "req-1"
