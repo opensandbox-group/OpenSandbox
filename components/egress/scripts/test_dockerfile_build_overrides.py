@@ -40,18 +40,23 @@ H2_CHECK_CODE = shlex.split(H2_CHECK_RUN)[-1]
 
 class DockerfileH2DependencyTests(unittest.TestCase):
     def test_shared_requirements_match_adapter_and_runtime_gates(self):
-        requirements = [line.strip() for line in REQUIREMENTS.read_text().splitlines()
-                        if line.strip() and not line.lstrip().startswith("#")]
         for source in (DOCKERFILE.parent / "mitmscripts" / "credential_bound_h2.py",
                        DOCKERFILE.parent / "tests" / "test_credential_bound_h2_runtime.py"):
-            with self.subTest(source=source.name):
-                module = ast.parse(source.read_text())
-                pins = next(ast.literal_eval(node.value) for node in module.body
-                            if isinstance(node, ast.Assign)
-                            and any(isinstance(target, ast.Name) and target.id == "PINS"
-                                    for target in node.targets))
-                self.assertEqual(sorted(requirements),
-                                 sorted(f"{name}=={version}" for name, version in pins.items()))
+            module = ast.parse(source.read_text())
+            for name, path, extra in (
+                ("PINS", REQUIREMENTS, []),
+                ("PY312_PINS", REQUIREMENTS.with_name("requirements-mitmproxy-py312.txt"),
+                 ["h11==0.16.0", "tornado==6.6.1", "cryptography==50.0.2"]),
+            ):
+                with self.subTest(source=source.name, requirements=path.name):
+                    requirements = [line.strip() for line in path.read_text().splitlines()
+                                    if line.strip() and not line.lstrip().startswith("#")]
+                    pins = next(ast.literal_eval(node.value) for node in module.body
+                                if isinstance(node, ast.Assign)
+                                and any(isinstance(target, ast.Name) and target.id == name
+                                        for target in node.targets))
+                    self.assertCountEqual(requirements,
+                                          [f"{k}=={v}" for k, v in pins.items()] + extra)
 
     def test_docker_installs_copied_shared_requirements(self):
         dockerfile = DOCKERFILE.read_text()
@@ -64,22 +69,26 @@ class DockerfileH2DependencyTests(unittest.TestCase):
 
     def test_all_workflow_installs_and_caches_use_shared_requirements(self):
         workflow = WORKFLOW.read_text().replace("\\\n", "")
+        runtime = workflow.split("\n  h2-runtime:\n", 1)[1].split("\n    steps:", 1)[0]
+        self.assertEqual(re.findall(r"- python: '([^']+)'\n +requirements: (\S+)", runtime),
+                         [("3.11", "requirements-mitmproxy.txt"),
+                          ("3.12", "requirements-mitmproxy-py312.txt")])
+        legacy = "components/egress/requirements-mitmproxy.txt"
+        matrix = "components/egress/${{ matrix.requirements }}"
+        expected = [("3.10", legacy), ("3.12", legacy), ("${{ matrix.python }}", matrix), ("3.11", legacy)]
         installs = [line for line in workflow.splitlines() if "pip install" in line]
-        self.assertEqual(len(installs), 4)
-        for install in installs:
-            with self.subTest(install=install.strip()):
-                words = shlex.split(install)
-                self.assertEqual(words[words.index("-r") + 1],
-                                 "components/egress/requirements-mitmproxy.txt")
-                self.assertFalse(any("==" in word for word in words))
         setups = re.findall(r"uses: actions/setup-python@[^\n]+\n(.*?)(?=\n      - name:)",
                             workflow, re.DOTALL)
-        self.assertEqual(len(setups), 4)
-        self.assertEqual([re.search(r"python-version: '([^']+)'", setup).group(1)
-                          for setup in setups], ["3.10", "3.11", "3.12", "3.11"])
-        for setup in setups:
-            self.assertIn("cache: pip", setup)
-            self.assertIn("cache-dependency-path: components/egress/requirements-mitmproxy.txt", setup)
+        self.assertEqual(len(installs), len(expected))
+        self.assertEqual(len(setups), len(expected))
+        for (version, path), setup, install in zip(expected, setups, installs):
+            with self.subTest(version=version):
+                self.assertIn(f"python-version: '{version}'", setup)
+                self.assertIn("cache: pip", setup)
+                self.assertIn(f"cache-dependency-path: {path}", setup)
+                words = shlex.split(install)
+                self.assertEqual(words[words.index("-r") + 1], path)
+                self.assertFalse(any("==" in word for word in words))
 
     def test_workflow_builds_egress_image_once_per_runner_job(self):
         workflow = WORKFLOW.read_text().replace("\\\n", "")
