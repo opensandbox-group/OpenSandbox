@@ -503,20 +503,27 @@ func scanLineFragments(r io.Reader, onFragment func(fragment string, complete bo
 	var pending []byte
 	for {
 		n, readErr := r.Read(buf)
-		for i := range n {
-			b := buf[i]
-			pending = append(pending, b)
+		start := 0
+		for i, b := range buf[:n] {
 			if b == '\n' || b == '\r' {
-				onFragment(string(pending), true)
-				pending = pending[:0]
-			} else if len(pending) > maxScanLineBytes {
-				// The byte just read stays pending, so the last piece is never
-				// empty.
+				part := buf[start : i+1]
+				if len(pending) > 0 {
+					part = append(pending, part...)
+					pending = part[:0] // The callback gets its own copy via string(part).
+				}
+				onFragment(string(part), true)
+				start = i + 1
+			} else if len(pending)+i-start >= maxScanLineBytes {
+				// Count bytes before b. A full piece can still end with CR or LF
+				// on the next read. Keep b and any partial rune for a nonempty tail.
+				pending = append(pending, buf[start:i]...)
 				cut := lastRuneBoundary(pending[:maxScanLineBytes])
 				onFragment(string(pending[:cut]), false)
 				pending = pending[:copy(pending, pending[cut:])]
+				start = i
 			}
 		}
+		pending = append(pending, buf[start:n]...)
 		if readErr != nil {
 			if len(pending) > 0 {
 				onFragment(string(pending), true)
