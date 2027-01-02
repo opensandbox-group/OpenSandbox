@@ -45,11 +45,24 @@ func ValidReason(r Reason) bool {
 	return false
 }
 
+type capabilities struct {
+	counters bool
+	sampling bool
+}
+
+func (c Config) requested() capabilities {
+	return capabilities{counters: c.Mode != Off && c.Mode != "", sampling: c.Mode == Sample}
+}
+
 // Instrument preserves all original matching expressions and verdict order.
 // Shared reason counters are declared only alongside the runtime-owned table.
 // New drop forms must update the reason mapping, TSV, and fixture tests; unmapped drops reject the apply.
 func Instrument(script, table string, c Config, reasonFor func(string) Reason) (string, error) {
-	if c.Mode == Off || c.Mode == "" {
+	return c.requested().instrument(script, table, c, reasonFor)
+}
+
+func (caps capabilities) instrument(script, table string, c Config, reasonFor func(string) Reason) (string, error) {
+	if !caps.counters && !caps.sampling {
 		return script, nil
 	}
 	var b strings.Builder
@@ -63,21 +76,16 @@ func Instrument(script, table string, c Config, reasonFor func(string) Reason) (
 				return "", fmt.Errorf("unmapped drop rule: %s", raw)
 			}
 			match := strings.TrimSuffix(raw, " drop")
-			if c.Mode == Sample && r != EstablishedRevoke {
-				tcpOnly := strings.Contains(match, "tcp ")
-				udpOnly := strings.Contains(match, "udp ")
-				if !udpOnly {
-					fmt.Fprintf(&b, "%s meta l4proto tcp tcp flags & (syn | ack) == syn limit rate %s burst %d packets log group %d snaplen 128 prefix \"osb:%s\"\n", match, c.Rate, c.Burst, c.Group, r)
-				}
-				if !tcpOnly {
-					fmt.Fprintf(&b, "%s meta l4proto udp limit rate %s burst %d packets log group %d snaplen 128 prefix \"osb:%s\"\n", match, c.Rate, c.Burst, c.Group, r)
-				}
+			if caps.sampling && r != EstablishedRevoke {
+				writeSampleRules(&b, match, c, r)
 			}
-			fmt.Fprintf(&b, "%s counter name \"%s\" drop\n", match, r)
-			continue
+			if caps.counters {
+				fmt.Fprintf(&b, "%s counter name \"%s\" drop\n", match, r)
+				continue
+			}
 		}
 		b.WriteString(line)
-		if owned && f[0] == "add" && f[1] == "table" {
+		if caps.counters && owned && f[0] == "add" && f[1] == "table" {
 			// Declare every reason intentionally so policy changes can reuse a fixed object set.
 			for _, r := range reasons {
 				fmt.Fprintf(&b, "add counter inet %s %s\n", f[3], r)
@@ -86,6 +94,16 @@ func Instrument(script, table string, c Config, reasonFor func(string) Reason) (
 	}
 	return b.String(), nil
 }
+
+func writeSampleRules(b *strings.Builder, match string, c Config, reason Reason) {
+	if !strings.Contains(match, "udp ") {
+		fmt.Fprintf(b, "%s meta l4proto tcp tcp flags & (syn | ack) == syn limit rate %s burst %d packets log group %d snaplen 128 prefix \"osb:%s\"\n", match, c.Rate, c.Burst, c.Group, reason)
+	}
+	if !strings.Contains(match, "tcp ") {
+		fmt.Fprintf(b, "%s meta l4proto udp limit rate %s burst %d packets log group %d snaplen 128 prefix \"osb:%s\"\n", match, c.Rate, c.Burst, c.Group, reason)
+	}
+}
+
 func reasonForCounter(name string) (Reason, bool) {
 	r := Reason(name)
 	return r, ValidReason(r)

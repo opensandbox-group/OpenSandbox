@@ -37,19 +37,19 @@ type Binder func(context.Context, Config, func(Packet), func(error)) (func(), er
 // Runtime serializes counter reads with table replacement, including the
 // final pre-replacement read and explicit baseline reset after success.
 type Runtime struct {
-	config  Config
-	enabled bool // immutable after New; Off/empty skips all per-commit locking
-	table   string
-	mu      sync.Mutex
-	last    map[string]uint64
-	read    func(context.Context) (map[string]uint64, error)
-	record  func(Reason, uint64)
+	config Config
+	probed atomic.Pointer[capabilities]
+	table  string
+	mu     sync.Mutex
+	last   map[string]uint64
+	read   func(context.Context) (map[string]uint64, error)
+	record func(Reason, uint64)
 }
 
 var errCounterTableMissing = errors.New("drop counter table is absent")
 
 func New(c Config, table string) *Runtime {
-	r := &Runtime{config: c, enabled: c.Mode != Off && c.Mode != "", table: table, last: make(map[string]uint64), record: func(reason Reason, n uint64) { telemetry.RecordBlockedPackets(string(reason), n) }}
+	r := &Runtime{config: c, table: table, last: make(map[string]uint64), record: func(reason Reason, n uint64) { telemetry.RecordBlockedPackets(string(reason), n) }}
 	r.read = func(ctx context.Context) (map[string]uint64, error) {
 		cmd := exec.CommandContext(ctx, "nft", "-j", "list", "counters", "table", "inet", table)
 		var stderr bytes.Buffer
@@ -110,15 +110,25 @@ func (r *Runtime) pollLocked(ctx context.Context) {
 	}
 	r.last = counts
 }
-func (r *Runtime) Poll(ctx context.Context) {
-	if r == nil {
-		return
+
+// Start may have published the probe results while we waited for mu.
+func (r *Runtime) lockCounters() bool {
+	if !r.capabilities().counters {
+		return false
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.config.Mode == Off || r.config.Mode == "" {
+	if !r.capabilities().counters {
+		r.mu.Unlock()
+		return false
+	}
+	return true
+}
+
+func (r *Runtime) Poll(ctx context.Context) {
+	if !r.lockCounters() {
 		return
 	}
+	defer r.mu.Unlock()
 	r.pollLocked(ctx)
 }
 
@@ -127,15 +137,7 @@ type replacementContextKey struct{}
 // BeginReplacement reads counters before lease planning and excludes periodic
 // reads until finish. Only use the returned context within that guarded scope.
 func (r *Runtime) BeginReplacement(ctx context.Context) (context.Context, func()) {
-	if r == nil {
-		return ctx, func() {}
-	}
-	if ctx.Value(replacementContextKey{}) == r {
-		return ctx, func() {}
-	}
-	r.mu.Lock()
-	if r.config.Mode == Off || r.config.Mode == "" {
-		r.mu.Unlock()
+	if r == nil || ctx.Value(replacementContextKey{}) == r || !r.lockCounters() {
 		return ctx, func() {}
 	}
 	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
@@ -144,9 +146,21 @@ func (r *Runtime) BeginReplacement(ctx context.Context) (context.Context, func()
 	return context.WithValue(ctx, replacementContextKey{}, r), sync.OnceFunc(r.mu.Unlock)
 }
 
+// A replacement caller may already hold mu, so readers load an immutable snapshot.
+func (r *Runtime) capabilities() capabilities {
+	if r == nil {
+		return capabilities{}
+	}
+	if caps := r.probed.Load(); caps != nil {
+		return *caps
+	}
+	return r.config.requested()
+}
+
 // Enabled reports whether drop counter or packet-sample instrumentation is active.
 func (r *Runtime) Enabled() bool {
-	return r != nil && r.enabled
+	caps := r.capabilities()
+	return caps.counters || caps.sampling
 }
 
 // Replacement callers must acquire BeginReplacement before rendering their script.
@@ -159,109 +173,158 @@ func (r *Runtime) Wrap(run Runner, reasonFor func(string) Reason) Runner {
 		if counterPreserving(script) {
 			return run(ctx, script)
 		}
-		if ctx.Value(replacementContextKey{}) != r {
-			r.mu.Lock()
+		if ctx.Value(replacementContextKey{}) != r && r.lockCounters() {
 			defer r.mu.Unlock()
 		}
-		if r.config.Mode == Off || r.config.Mode == "" {
-			return run(ctx, script)
-		}
-		rendered, err := Instrument(script, r.table, r.config, reasonFor)
+		caps := r.capabilities()
+		rendered, err := caps.instrument(script, r.table, r.config, reasonFor)
 		if err != nil {
 			return nil, &InstrumentError{Err: err}
 		}
-		replace := hasTableStatement(script, "delete", r.table)
-		create := hasTableStatement(script, "add", r.table)
 		out, err := run(ctx, rendered)
-		if err == nil && (create || replace) {
+		if err == nil && caps.counters && (hasTableStatement(script, "delete", r.table) || hasTableStatement(script, "add", r.table)) {
 			r.last = make(map[string]uint64)
 		}
 		return out, err
 	}
 }
 
-// Start binds before probing nft support. Failed sampling never changes the
-// enforcement transaction: subsequent scripts are rendered in counter mode.
-func (r *Runtime) Start(ctx context.Context, run Runner, bind Binder, onPacket func(Packet)) func() {
-	if r == nil {
+const counterProbe = `create table inet opensandbox_drop_probe
+add counter inet opensandbox_drop_probe probe
+add chain inet opensandbox_drop_probe probe
+add rule inet opensandbox_drop_probe probe counter name probe
+delete table inet opensandbox_drop_probe
+`
+
+func samplingProbe(cfg Config) string {
+	var b strings.Builder
+	b.WriteString("create table inet opensandbox_drop_probe\nadd chain inet opensandbox_drop_probe probe\n")
+	writeSampleRules(&b, "add rule inet opensandbox_drop_probe probe", cfg, "probe")
+	b.WriteString("delete table inet opensandbox_drop_probe\n")
+	return b.String()
+}
+
+// Start probes named counters and NFLOG independently. Call it once and wait
+// for it to return before publishing the runtime to enforcement or polling
+// callers. Without Start, rendering assumes the configured mode is supported.
+func (r *Runtime) Start(parent context.Context, run Runner, bind Binder, onPacket func(Packet)) func() {
+	if !r.Enabled() {
 		return func() {}
 	}
-	r.mu.Lock()
 	cfg := r.config
-	r.mu.Unlock()
-	if cfg.Mode == Off || cfg.Mode == "" {
-		return func() {}
+	probe := func(script string) error {
+		ctx, cancel := context.WithTimeout(parent, 5*time.Second)
+		defer cancel()
+		_, err := run(ctx, script)
+		return err
 	}
-	stop := func() {}
-	stopCh := make(chan struct{})
-	var stopped atomic.Bool
-	var samplingReady atomic.Bool
+	err := probe(counterProbe)
+	caps := capabilities{counters: err == nil}
+	if err != nil {
+		log.Warnf("drop telemetry: drop counters disabled (nft_counter probe failed): %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(parent)
+	var healthMu sync.Mutex
+	var closeNF func()
 	if cfg.Mode == Sample {
-		closeNF, err := bind(ctx, cfg, func(p Packet) {
-			if samplingReady.Load() && !stopped.Load() && ctx.Err() == nil {
+		// A receiver can fail before the probe completes. Ignore early packets,
+		// but latch the first error even if the nft transaction succeeds.
+		var ready bool
+		var startupErr error
+		closeNF, err = bind(ctx, cfg, func(p Packet) {
+			healthMu.Lock()
+			deliver := ready && ctx.Err() == nil
+			if deliver {
 				telemetry.SetDropSampler(true, "")
+			}
+			healthMu.Unlock()
+			if deliver {
 				onPacket(p)
 			}
 		}, func(err error) {
-			telemetry.SetDropSampler(false, "receive")
-			log.Warnf("drop telemetry receiver: %v", err)
+			healthMu.Lock()
+			report := ready && ctx.Err() == nil
+			transient := !ready && ctx.Err() == nil && isTransientReceiveError(err)
+			if report {
+				telemetry.SetDropSampler(false, "receive")
+			} else if !ready && !transient && startupErr == nil {
+				startupErr = err
+			}
+			healthMu.Unlock()
+			if report || transient {
+				log.Warnf("drop telemetry receiver: %v", err)
+			}
 		})
 		cause := "bind"
 		if err == nil {
 			cause = "ruleset"
-			probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			probe := fmt.Sprintf("add table inet opensandbox_drop_probe\nadd counter inet opensandbox_drop_probe probe\nadd chain inet opensandbox_drop_probe probe\nadd rule inet opensandbox_drop_probe probe limit rate %s burst %d packets counter name probe log group %d snaplen 128 prefix \"osb:probe\"\ndelete table inet opensandbox_drop_probe\n", cfg.Rate, cfg.Burst, cfg.Group)
-			_, err = run(probeCtx, probe)
-			cancel()
+			err = probe(samplingProbe(cfg))
 		}
+		healthMu.Lock()
+		switch {
+		case ctx.Err() != nil:
+			cause, err = "disabled", ctx.Err()
+		case startupErr != nil:
+			cause, err = "receive", startupErr
+		case err == nil:
+			cause = ""
+			ready = true
+			caps.sampling = true
+		}
+		telemetry.SetDropSampler(ready, cause)
+		healthMu.Unlock()
 		if err != nil {
 			if closeNF != nil {
 				closeNF()
+				closeNF = nil
 			}
-			r.mu.Lock()
-			r.config.Mode = Counter
-			r.mu.Unlock()
-			telemetry.SetDropSampler(false, cause)
 			log.Warnf("drop telemetry: sampling disabled (cause=%s): %v", cause, err)
-		} else {
-			samplingReady.Store(true)
-			stop = closeNF
-			telemetry.SetDropSampler(true, "")
 		}
 	} else {
 		telemetry.SetDropSampler(false, "disabled")
 	}
-	safego.Go(func() {
-		ticker := time.NewTicker(cfg.Poll)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-stopCh:
+	r.mu.Lock()
+	r.probed.Store(&caps)
+	r.mu.Unlock()
+	if caps.counters {
+		safego.Go(func() { r.pollCounters(ctx) })
+	}
+
+	stop := sync.OnceFunc(func() {
+		cancel()
+		// Serialize the final update with callbacks, but never hold healthMu
+		// while closing a receiver that may be waiting for a callback.
+		healthMu.Lock()
+		telemetry.SetDropSampler(false, "disabled")
+		healthMu.Unlock()
+		if closeNF != nil {
+			closeNF()
+		}
+	})
+	stopOnCancel := context.AfterFunc(parent, stop)
+	return func() {
+		stopOnCancel()
+		stop()
+	}
+}
+
+func (r *Runtime) pollCounters(ctx context.Context) {
+	ticker := time.NewTicker(r.config.Poll)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if ctx.Err() != nil {
 				return
-			case <-ctx.Done():
-				if stopped.CompareAndSwap(false, true) {
-					telemetry.SetDropSampler(false, "disabled")
-				}
-				return
-			case <-ticker.C:
-				if stopped.Load() {
-					return
-				}
-				pollCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-				r.Poll(pollCtx)
-				cancel()
 			}
+			pollCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			r.Poll(pollCtx)
+			cancel()
 		}
-	})
-	return sync.OnceFunc(func() {
-		if stopped.CompareAndSwap(false, true) {
-			telemetry.SetDropSampler(false, "disabled")
-		}
-		close(stopCh)
-		if stop != nil {
-			stop()
-		}
-	})
+	}
 }
 
 func hasTableStatement(script, verb, table string) bool {

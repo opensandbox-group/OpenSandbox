@@ -13,9 +13,11 @@ Disabled by default (`off`). Unlike [Scan Detection and Quarantine](/guides/scan
 
 | Variable | Default | Description |
 |---|---|---|
-| `OPENSANDBOX_EGRESS_DROP_TELEMETRY` | `off` | `off`, `counter` (drop counters only), or `sample` (counters + `NFLOG` group `3085` packet sampling; degrades to `counter` with `sampler_up=0` if `nfnetlink_log` is unavailable). |
-| `OPENSANDBOX_EGRESS_DROP_LOG_RATE` | `20/second` | Per-rule sample cap (`<int>/second`, `/minute`, `/hour`, or `/day`, up to `1000/second`, burst `2x`). |
+| `OPENSANDBOX_EGRESS_DROP_TELEMETRY` | `off` | `off`, `counter` (drop counters only), or `sample` (drop counters and packet sampling via `NFLOG` group `3085`). |
+| `OPENSANDBOX_EGRESS_DROP_LOG_RATE` | `20/second` | Per-rule sample cap (`<int>/second`, `/minute`, `/hour`, or `/day`, up to `1000/second`, burst `2x` capped at `1000` packets). |
 | `OPENSANDBOX_EGRESS_DROP_COUNTER_POLL` | `15s` | Poll interval (`1s`–`1h`) for reading kernel `nft` counters. |
+
+Egress probes counters and sampling independently at startup. Without `nft_counter`, egress skips counter polling and `egress.blocked.packets`, but `sample` mode can still emit `egress.blocked_ip` logs and `egress.blocked.samples` with `sampler_up=1`. If `NFLOG` is unavailable, `sampler_up=0` and supported counters remain active. If no requested feature is available, egress applies the original policy unchanged.
 
 - **Pod sandboxes (Docker & Kubernetes)**: Pass the variables in the sandbox creation request's `env` map. The Lifecycle Server routes allowlisted `OPENSANDBOX_EGRESS_DROP_*` variables exclusively to the egress sidecar container (never exposing them inside the user container):
 
@@ -35,7 +37,7 @@ sandbox = await Sandbox.create(
 - **Fast Sandbox (`fsb-`)**: Set the variables on the `egress` container inside the `SandboxPool`'s `fastletTemplate` (applies across all sandboxes on that pool; per-sandbox creation `env` does not configure the shared Fastlet egress).
 
 ::: info Sampling Scope
-Only connection-opening TCP `SYN` packets and UDP packets are sampled by `NFLOG`. Blocked ICMP, mid-stream TCP packets, and established-flow revocations increment `egress.blocked.packets` counters without emitting per-packet sample logs.
+Only connection-opening TCP `SYN` packets and UDP packets are sampled by `NFLOG`. Blocked ICMP, mid-stream TCP packets, and established-flow revocations contribute to `egress.blocked.packets` when counters are available, but never emit sample logs.
 :::
 
 ## Metrics and Audit Logs
@@ -46,4 +48,4 @@ With [OpenTelemetry export](/guides/telemetry#egress-sidecar) configured on egre
   - `egress.blocked.packets{reason}` — cumulative kernel drop counter deltas.
   - `egress.blocked.samples{reason}` — sampled TCP/UDP packets logged.
   - `egress.drop_telemetry.sampler_up{cause}` — `1` when `NFLOG` sampling is healthy, `0` when disabled or degraded (`bind`, `ruleset`, `receive`).
-- **Structured audit logs** (egress `stdout`): Emitted with `opensandbox.event="egress.blocked_ip"`, `sandbox_id` (plus `subject_id` on Fast Sandbox), `src_ip`, `dst_ip`, `dst_port`, `proto`, and `reason` (`deny_set`, `port_deny`, `dot`, `doh`, `default_deny`, `established_revoke`, and Fast Sandbox `subject_input_deny`, `unmarked_failclosed`, `gateway_mitm_direct`, `upstream_proxy_deny`).
+- **Structured audit logs** (egress `stdout`): Emitted with `opensandbox.event="egress.blocked_ip"`, `sandbox_id` (plus `subject_id` on Fast Sandbox), `src_ip`, `dst_ip`, `dst_port`, `proto`, and `reason` (`deny_set`, `port_deny`, `dot`, `doh`, `default_deny`, and Fast Sandbox `subject_input_deny`, `unmarked_failclosed`, `gateway_mitm_direct`, `upstream_proxy_deny`).
