@@ -195,11 +195,14 @@ func (c *CodeInterpretingController) GetBackgroundCommandOutput() {
 
 	output, lastCursor, err := codeRunner.SeekBackgroundCommandOutput(id, cursor)
 	if err != nil {
-		if errors.Is(err, runtime.ErrCommandNotFound) {
+		switch {
+		case errors.Is(err, runtime.ErrCommandNotFound):
 			c.RespondError(http.StatusNotFound, model.ErrorCodeCommandNotFound, err.Error())
-			return
+		case errors.Is(err, runtime.ErrCommandNotBackground):
+			c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest, err.Error())
+		default:
+			c.RespondError(http.StatusInternalServerError, model.ErrorCodeRuntimeError, err.Error())
 		}
-		c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest, err.Error())
 		return
 	}
 

@@ -91,7 +91,7 @@ func (c *Controller) SeekBackgroundCommandOutput(session string, cursor int64) (
 	}
 
 	if !kernel.isBackground {
-		return nil, -1, fmt.Errorf("command %s is not running in background", session)
+		return nil, -1, fmt.Errorf("%w: %s", ErrCommandNotBackground, session)
 	}
 
 	if cursor < 0 {
