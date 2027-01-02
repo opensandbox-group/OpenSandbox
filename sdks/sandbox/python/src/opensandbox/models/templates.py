@@ -230,8 +230,8 @@ class TemplateFilter(BaseModel):
     @field_validator("page_size")
     @classmethod
     def template_page_size_must_be_positive(cls, v: int | None) -> int | None:
-        if v is not None and v <= 0:
-            raise ValueError("Page size must be positive")
+        if v is not None and not 1 <= v <= 200:
+            raise ValueError("Page size must be between 1 and 200")
         return v
 
     @field_validator("page")
