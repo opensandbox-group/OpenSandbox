@@ -623,11 +623,22 @@ func ptyPingLoop(conn *websocket.Conn, connMu *sync.Mutex, cancelCh <-chan struc
 }
 
 func writeReplayFrame(conn *websocket.Conn, data []byte, offset int64) error {
-	frame := make([]byte, 1+8+len(data))
-	frame[0] = model.BinReplay
-	binary.BigEndian.PutUint64(frame[1:9], uint64(offset))
-	copy(frame[9:], data)
-	return conn.WriteMessage(websocket.BinaryMessage, frame)
+	// WriteMessage would need a contiguous copy of the header and snapshot.
+	// NextWriter keeps them in one binary message even across multiple frames.
+	writer, err := conn.NextWriter(websocket.BinaryMessage)
+	if err != nil {
+		return err
+	}
+	var header [9]byte
+	header[0] = model.BinReplay
+	binary.BigEndian.PutUint64(header[1:], uint64(offset))
+	if _, err = writer.Write(header[:]); err == nil {
+		_, err = writer.Write(data)
+	}
+	if closeErr := writer.Close(); err == nil {
+		err = closeErr
+	}
+	return err
 }
 
 func ptyStreamPump(r io.Reader, typeByte byte, name, id string, conn *websocket.Conn, connMu *sync.Mutex, pumpWg *sync.WaitGroup, cancelCh <-chan struct{}, cancelOnce func()) {
