@@ -120,12 +120,13 @@ func streamSSE(ctx context.Context, resp *http.Response, handler EventHandler) e
 			continue
 		}
 
-		// NDJSON support: if a line starts with '{', treat it as a raw JSON
+		// CR and LF already delimit lines, leaving only space and tab as JSON whitespace.
+		// NDJSON support: if the first non-whitespace byte is '{', treat it as a raw JSON
 		// event. The execd server writes raw JSON blobs instead of standard
 		// SSE "data:" prefixed lines. Dispatch each one immediately: command
 		// streams follow it with a blank line, but /metrics/watch writes one
 		// object per line with no blank line, so waiting would never dispatch.
-		if strings.HasPrefix(line, "{") {
+		if strings.HasPrefix(strings.TrimLeft(line, " \t"), "{") {
 			event := current
 			event.Data = line
 			// Extract "type" field to populate Event so downstream handlers
