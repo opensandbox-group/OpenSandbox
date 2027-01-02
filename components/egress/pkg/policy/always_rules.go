@@ -18,6 +18,7 @@ import (
 	"bufio"
 	"fmt"
 	"os"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -126,6 +127,16 @@ func DenyRangesForAllowedPorts(allowed []PortRange) []PortRange {
 	return complementRanges(allowed)
 }
 
+var ruleComment = regexp.MustCompile(`(^|\s)#.*`)
+
+// stripRuleComment drops a '#' comment that fills the line or follows an entry
+// after whitespace, and trims what is left.
+func stripRuleComment(line string) string {
+	// Trim first: \s matches ASCII whitespace only, and a comment line may be
+	// indented with other spaces.
+	return strings.TrimSpace(ruleComment.ReplaceAllString(strings.TrimSpace(line), ""))
+}
+
 // parseAllowedPortRanges parses whitelist lines into merged, sorted,
 // non-overlapping ranges; '#' comments and blanks are ignored.
 func parseAllowedPortRanges(data []byte, pathForErr string) ([]PortRange, error) {
@@ -134,8 +145,8 @@ func parseAllowedPortRanges(data []byte, pathForErr string) ([]PortRange, error)
 	lineNum := 0
 	for sc.Scan() {
 		lineNum++
-		line := strings.TrimSpace(sc.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
+		line := stripRuleComment(sc.Text())
+		if line == "" {
 			continue
 		}
 		r, err := parsePortRangeToken(line)
@@ -227,8 +238,8 @@ func parseAlwaysRuleLines(data []byte, action, pathForErr string) ([]EgressRule,
 	lineNum := 0
 	for sc.Scan() {
 		lineNum++
-		line := strings.TrimSpace(sc.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
+		line := stripRuleComment(sc.Text())
+		if line == "" {
 			continue
 		}
 		rule, err := ParseValidatedEgressRule(action, line)
