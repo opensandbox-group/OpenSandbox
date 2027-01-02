@@ -15,7 +15,9 @@
 from datetime import datetime, timedelta, timezone
 from threading import Lock, Thread
 
-from opensandbox.pool import InMemoryPoolStateStore
+import pytest
+
+from opensandbox.pool import InMemoryAsyncPoolStateStore, InMemoryPoolStateStore
 
 
 def test_in_memory_store_takes_idle_fifo_once() -> None:
@@ -147,6 +149,56 @@ def test_in_memory_store_reap_expired_idle_min_ttl_excludes_already_expired() ->
 
     assert discarded_alive == ("alive",)
     assert store.snapshot_counters("pool").idle_count == 0
+
+
+_IDLE_TTLS = (
+    ("expired", 2),
+    ("first", 10),
+    ("at-now", 3),
+    ("at-cutoff", 7),
+    ("second", 8),
+    ("near", 4),
+)
+
+
+@pytest.mark.parametrize(
+    ("elapsed", "min_ttl", "discarded", "remaining"),
+    [
+        (0, 1, (), [name for name, _ in _IDLE_TTLS]),
+        (3, 4, ("at-cutoff", "near"), ["first", "second"]),
+        (3, 0, (), ["first", "at-cutoff", "second", "near"]),
+        (3, -1, (), ["first", "at-cutoff", "second", "near"]),
+    ],
+)
+async def test_reap_min_ttl_preserves_fifo(
+    monkeypatch: pytest.MonkeyPatch,
+    elapsed: int,
+    min_ttl: int,
+    discarded: tuple[str, ...],
+    remaining: list[str],
+) -> None:
+    start = datetime.now(timezone.utc)
+    monkeypatch.setattr("opensandbox._pool_store._now", lambda: start)
+    monkeypatch.setattr("opensandbox._async_pool_store._now", lambda: start)
+    store = InMemoryPoolStateStore()
+    async_store = InMemoryAsyncPoolStateStore()
+    for sandbox_id, seconds in _IDLE_TTLS:
+        ttl = timedelta(seconds=seconds)
+        store.set_idle_entry_ttl("pool", ttl)
+        store.put_idle("pool", sandbox_id)
+        await async_store.set_idle_entry_ttl("pool", ttl)
+        await async_store.put_idle("pool", sandbox_id)
+
+    now = start + timedelta(seconds=elapsed)
+    threshold = timedelta(seconds=min_ttl)
+    assert store.reap_expired_idle_min_ttl("pool", now, threshold) == discarded
+    assert (
+        await async_store.reap_expired_idle_min_ttl("pool", now, threshold) == discarded
+    )
+    assert store.snapshot_counters("pool").idle_count == len(remaining)
+    assert (await async_store.snapshot_counters("pool")).idle_count == len(remaining)
+    assert [store.try_take_idle("pool") for _ in remaining] == remaining
+    assert [await async_store.try_take_idle("pool") for _ in remaining] == remaining
 
 
 def test_in_memory_store_concurrent_take_is_unique() -> None:

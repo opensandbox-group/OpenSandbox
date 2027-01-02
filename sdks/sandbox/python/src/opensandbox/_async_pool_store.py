@@ -142,29 +142,17 @@ class InMemoryAsyncPoolStateStore:
     ) -> tuple[str, ...]:
         """Variant of :meth:`reap_expired_idle` that also evicts near-expiry entries.
 
-        Returns IDs of **alive** entries (server-side TTL has not elapsed) that were evicted
-        because their remaining TTL fell below ``min_remaining_ttl``. Already-expired entries
-        are still evicted but excluded from the return value — the server has reaped them.
+        Returns IDs of **alive** entries evicted because their remaining TTL was
+        at or below ``min_remaining_ttl``. Already-expired entries are still evicted
+        but excluded from the return value — the server has reaped them.
         """
         if min_remaining_ttl.total_seconds() <= 0:
             await self.reap_expired_idle(pool_name, now)
             return ()
         cutoff = now + min_remaining_ttl
-        discarded_alive: list[str] = []
         async with self._lock:
-            state = self._pools.get(pool_name)
-            if state is None:
-                return ()
-            for sandbox_id, entry in list(state.entries.items()):
-                if entry.expires_at > cutoff:
-                    continue
-                state.entries.pop(sandbox_id, None)
-                if entry.expires_at > now:
-                    discarded_alive.append(sandbox_id)
-            state.queue = deque(
-                sandbox_id for sandbox_id in state.queue if sandbox_id in state.entries
-            )
-        return tuple(discarded_alive)
+            removed = self._reap_locked(pool_name, cutoff)
+        return tuple(entry.sandbox_id for entry in removed if entry.expires_at > now)
 
     async def snapshot_counters(self, pool_name: str) -> StoreCounters:
         async with self._lock:
@@ -246,21 +234,21 @@ class InMemoryAsyncPoolStateStore:
     def _resolve_idle_ttl(self, pool_name: str) -> timedelta:
         return self._idle_ttl_by_pool.get(pool_name, self._default_idle_ttl)
 
-    def _reap_locked(self, pool_name: str, now: datetime) -> None:
+    def _reap_locked(self, pool_name: str, cutoff: datetime) -> list[IdleEntry]:
+        """Evict and return all entries with ``expires_at <= cutoff``."""
         state = self._pools.get(pool_name)
         if state is None:
-            return
-        expired = [
-            sandbox_id
-            for sandbox_id, entry in state.entries.items()
-            if entry.expires_at <= now
+            return []
+        removed = [
+            entry for entry in state.entries.values() if entry.expires_at <= cutoff
         ]
-        for sandbox_id in expired:
-            state.entries.pop(sandbox_id, None)
-        if expired:
+        for entry in removed:
+            state.entries.pop(entry.sandbox_id)
+        if removed:
             state.queue = deque(
                 sandbox_id for sandbox_id in state.queue if sandbox_id in state.entries
             )
+        return removed
 
     def _get_destroy_state_locked(self, pool_name: str) -> PoolDestroyState:
         entry = self._destroy_state_by_pool.get(pool_name)
