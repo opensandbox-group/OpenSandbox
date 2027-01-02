@@ -17,7 +17,7 @@ import pathlib
 import tarfile
 from unittest.mock import MagicMock, patch
 
-from docker.errors import DockerException
+from docker.errors import DockerException, NotFound as DockerNotFound
 from fastapi import HTTPException
 import pytest
 
@@ -25,7 +25,11 @@ from opensandbox_server.config import AppConfig, IngressConfig, RuntimeConfig, S
 from opensandbox_server.services.constants import SandboxErrorCodes
 from opensandbox_server.services.docker import DockerSandboxService
 from opensandbox_server.services.docker.metadata import DockerMetadataStore
-from opensandbox_server.services.docker.runtime import OPENSANDBOX_DIR
+from opensandbox_server.services.docker.runtime import (
+    ENV_FILE_PATH,
+    OPENSANDBOX_DIR,
+    PASSWD_MAX_BYTES,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -169,3 +173,96 @@ def test_prepare_sandbox_runtime_distributes_session_gate(mock_docker):
         service._prepare_sandbox_runtime(mock_container, "test-sandbox")
 
     copy_gate.assert_called_once_with(mock_container, "test-sandbox", None)
+
+
+PASSWD = b"""\
+root:x:0:0:root:/root:/bin/sh
+toor:x:0:0::/root:/bin/sh
+short
+app:x:1000:1000::/home/app:/bin/sh
+"""
+
+
+def _container_with_files(image_user: str, files: dict[str, bytes | str]) -> MagicMock:
+    """Return a container whose files are given by path; a string is a link to that path."""
+
+    def get_archive(path):
+        if path not in files:
+            raise DockerNotFound("no such file")
+        content = files[path]
+        info = tarfile.TarInfo(name=pathlib.PurePosixPath(path).name)
+        if isinstance(content, str):
+            info.type, info.linkname = tarfile.SYMTYPE, content
+            link_target, content = content, b""
+        else:
+            link_target = ""
+        info.size = len(content)
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as tar:
+            tar.addfile(info, io.BytesIO(content))
+        return iter([buf.getvalue()]), {"linkTarget": link_target}
+
+    container = MagicMock(attrs={"Config": {"User": image_user}})
+    container.get_archive.side_effect = get_archive
+    return container
+
+
+@pytest.mark.parametrize(
+    ("image_user", "files", "expected_uid"),
+    [
+        ("", {}, None),
+        ("root", {}, None),
+        ("0:0", {}, None),
+        ("toor", {"/etc/passwd": PASSWD}, None),
+        ("app", {"/etc/passwd": PASSWD}, 1000),
+        ("app:app", {"/etc/passwd": PASSWD}, 1000),
+        ("app", {"/etc/passwd": "/nix/passwd", "/nix/passwd": PASSWD}, 1000),
+        ("12345:0", {}, 12345),
+        ("app", {"/etc/passwd": PASSWD, ENV_FILE_PATH: b"A=1\n"}, None),
+    ],
+)
+@patch("opensandbox_server.services.docker.docker_service.docker")
+def test_prepare_sandbox_runtime_creates_missing_env_file_for_non_root_images(
+    mock_docker, image_user, files, expected_uid
+):
+    mock_docker.from_env.return_value = MagicMock()
+    service = DockerSandboxService(config=_app_config())
+    mock_container = _container_with_files(image_user, files)
+
+    with patch.object(service, "_docker_operation"), patch.object(
+        service, "_copy_execd_to_container"
+    ), patch.object(service, "_install_bootstrap_script"):
+        service._prepare_sandbox_runtime(mock_container, "test-sandbox")
+
+    created = [
+        (call.kwargs["path"], member.name, member.uid, member.mode)
+        for call in mock_container.put_archive.call_args_list
+        for member in tarfile.open(fileobj=io.BytesIO(call.kwargs["data"])).getmembers()
+    ]
+    expected = [] if expected_uid is None else [(OPENSANDBOX_DIR, ".env", expected_uid, 0o644)]
+    assert created == expected
+
+
+@pytest.mark.parametrize(
+    ("files", "expect_attempt"),
+    [
+        ({"/etc/passwd": PASSWD}, True),
+        ({}, False),
+        ({"/etc/passwd": b"root:x:0:0::/root:/bin/sh\n"}, False),
+        ({"/etc/passwd": PASSWD + b"#" * PASSWD_MAX_BYTES}, False),
+    ],
+    ids=["copy fails", "no passwd file", "unknown user", "huge passwd file"],
+)
+@patch("opensandbox_server.services.docker.docker_service.docker")
+def test_prepare_sandbox_runtime_tolerates_env_file_failure(mock_docker, files, expect_attempt):
+    mock_docker.from_env.return_value = MagicMock()
+    service = DockerSandboxService(config=_app_config())
+    mock_container = _container_with_files("app", files)
+    mock_container.put_archive.side_effect = DockerException("copy failed")
+
+    with patch.object(service, "_copy_execd_to_container"), patch.object(
+        service, "_install_bootstrap_script"
+    ):
+        service._prepare_sandbox_runtime(mock_container, "test-sandbox")
+
+    assert mock_container.put_archive.called is expect_attempt
