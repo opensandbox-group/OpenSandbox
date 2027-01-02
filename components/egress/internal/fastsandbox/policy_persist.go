@@ -201,6 +201,9 @@ func (s *fastSandboxPolicyServer) clearPolicyRecordLocked(subj subject.Subject) 
 	s.mu.Lock()
 	entry := s.policies[subj]
 	pp := s.policyFiles
+	if entry == nil {
+		delete(s.pendingPolicies, subj)
+	}
 	s.mu.Unlock()
 	if entry == nil {
 		// A previous attempt may have cleared the memory record but failed

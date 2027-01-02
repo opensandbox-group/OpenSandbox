@@ -464,6 +464,23 @@ func TestVaultPersistReloadAtSetBinding(t *testing.T) {
 	assert.Equal(t, int64(6), vf.Revision)
 }
 
+// After a restart the Fastlet replays a removed binding as a null SET_BINDING,
+// which leaves the file unloaded. A read in between materializes an empty
+// slice that must not hide the file when the binding comes back.
+func TestVaultPersistReloadAfterReplayedRemoval(t *testing.T) {
+	h := newVaultPersistHarness(t)
+	h.seedVaultFile(vaultTestUID, testFenceR, testFenceA, 5, reloadVaultBody)
+	rec := doAction(t, h.srv, bindBody(t, vaultTestUID, vaultTestIP, testFenceR, testFenceA, 1, nil))
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Equal(t, http.StatusNotFound, doVault(t, h.srv, http.MethodGet, vaultTestUID, "", "").Code)
+
+	rec = doAction(t, h.srv, bindBody(t, vaultTestUID, vaultTestIP, testFenceR, testFenceA, 2, vaultAllowPolicy()))
+	require.Equal(t, http.StatusOK, rec.Code)
+	rec = doVault(t, h.srv, http.MethodGet, vaultTestUID, "", "")
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.Contains(t, rec.Body.String(), `"revision":5`)
+}
+
 func TestVaultPersistStaleIncarnationDiscarded(t *testing.T) {
 	h := newVaultPersistHarness(t)
 

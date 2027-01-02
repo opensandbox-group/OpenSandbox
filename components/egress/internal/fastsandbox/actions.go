@@ -19,6 +19,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"github.com/alibaba/opensandbox/egress/internal/shared"
 	"net/http"
@@ -76,6 +77,9 @@ func (s *fastSandboxPolicyServer) actionStatusResponse() fastSandboxActionStatus
 	if recovery || policyRecovery {
 		ready = false
 	}
+	s.mu.RLock()
+	epoch := s.checkpointEpoch
+	s.mu.RUnlock()
 	resp := actionhandler.StatusResponse{
 		APIVersion: constants.ActionsAPIVersion,
 		Ready:      ready,
@@ -88,12 +92,13 @@ func (s *fastSandboxPolicyServer) actionStatusResponse() fastSandboxActionStatus
 		// Capability signal for the Fastlet's policy transfer: without policy
 		// persistence there is no recorded policy to hand off, so the
 		// transfer degrades (skips) rather than failing the checkpoint.
-		PolicyTransfer:      s.policyFiles != nil,
-		PolicyRecovery:      policyRecovery,
-		DegradedPolicies:    s.degradedPolicyUIDs(),
-		DegradedVaults:      degraded,
-		TemplateStateExport: true,
-		ScopedStateTransfer: true,
+		PolicyTransfer:        s.policyFiles != nil,
+		PolicyRecovery:        policyRecovery,
+		DegradedPolicies:      s.degradedPolicyUIDs(),
+		DegradedVaults:        degraded,
+		TemplateStateExport:   true,
+		ScopedStateTransfer:   true,
+		CheckpointExportEpoch: epoch,
 	}
 	if kw := s.vaultKeyringWatcher(); kw != nil {
 		kr, reloadErr := kw.Snapshot()
@@ -154,6 +159,8 @@ func (s *fastSandboxPolicyServer) handleActions(w http.ResponseWriter, r *http.R
 func (s *fastSandboxPolicyServer) dispatchAction(ctx context.Context, env *actionhandler.Envelope) (int, error) {
 	var pol *policy.NetworkPolicy
 	switch env.Operation {
+	case actionhandler.OperationVaultAbortExport, actionhandler.OperationPolicyAbortExport:
+		return s.abortCheckpointExport(env)
 	case actionhandler.OperationVaultExport:
 		return s.applyVaultExport(env)
 	case actionhandler.OperationVaultImport:
@@ -372,6 +379,23 @@ func (s *fastSandboxPolicyServer) applySetBinding(ctx context.Context, env *acti
 			return http.StatusInternalServerError, err
 		}
 	}
+	// A failed deny-first install can leave a registry entry whose fence was
+	// never published here. Its retry is still a new registration. A
+	// published subject also waits while an abort is unconfirmed.
+	s.mu.RLock()
+	published := s.fenceMatchesLocked(subj, fence)
+	guard := s.checkpointFences[subj]
+	unconfirmed := guard.policy != nil || guard.vault != nil
+	s.mu.RUnlock()
+	if !published || unconfirmed || env.Binding.IsRemoval() {
+		if err := s.checkBindingSeals(subj, fence, env.Binding.IsRemoval()); err != nil {
+			if errors.Is(err, errSealConflict) {
+				return http.StatusConflict, err
+			}
+			return http.StatusServiceUnavailable, err
+		}
+	}
+	var inputErr error
 	if !env.Binding.IsRemoval() {
 		// Policy first: its reload result is the validation policy for the
 		// vault reload (a template clone's vault hosts are covered by the
@@ -383,7 +407,11 @@ func (s *fastSandboxPolicyServer) applySetBinding(ctx context.Context, env *acti
 		if seed == nil {
 			seed = pol
 		}
-		s.rehydrateVaultReload(subj, fence, seed, policyDegraded)
+		// Input that has to wait only installs deny-first. Loading the Vault
+		// now would hold it degraded beyond the pause.
+		if inputErr = s.checkBindingInput(subj, fence); inputErr == nil {
+			s.rehydrateVaultReload(subj, fence, seed, policyDegraded)
+		}
 	}
 	setBindingStarted := time.Now()
 	installStarted := time.Now()
@@ -434,8 +462,8 @@ func (s *fastSandboxPolicyServer) applySetBinding(ctx context.Context, env *acti
 		// Binding removed from a still-live sandbox: drop the pending policy
 		// (a re-added binding gets a fresh input — never apply the removed
 		// binding's policy to a policy-less subject) and purge the recorded
-		// policy, so deny-first is also the durable state.
-		s.clearPendingPolicy(subj)
+		// policy, so deny-first is also the durable state. Both go together: a
+		// record that outlives a failed purge still needs its pending copy.
 		if err := s.clearPolicyRecordLocked(subj); err != nil {
 			// The durable removal did not confirm: fail the action so the
 			// Fastlet's retry re-runs the purge/tombstone instead of acking
@@ -451,6 +479,12 @@ func (s *fastSandboxPolicyServer) applySetBinding(ctx context.Context, env *acti
 		s.recordBindingSnapshot(subj, fence)
 		log.Infof("subject %s: binding removed (deny-first)", subj)
 		return http.StatusOK, nil
+	}
+	if inputErr != nil {
+		if errors.Is(inputErr, errSealConflict) {
+			return http.StatusConflict, inputErr
+		}
+		return http.StatusServiceUnavailable, inputErr
 	}
 	// Install the binding policy (or honor the file-backed record that
 	// supersedes it) through the policy commit protocol.

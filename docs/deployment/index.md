@@ -266,6 +266,8 @@ helm upgrade opensandbox-server manifests/charts/server \
   --values values-server.yaml
 ```
 
+If you run Fast Sandbox, let pending pauses finish before you upgrade or downgrade egress or Fastlet. Upgrade egress first, then Fastlet. A pause that an older version started cannot be canceled safely after the change, so the sandbox may stay paused or keep returning 409 for Credential Vault and policy requests.
+
 ## Uninstall
 
 ```bash

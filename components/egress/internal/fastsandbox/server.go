@@ -99,6 +99,10 @@ type fastSandboxPolicyServer struct {
 	subjSandbox map[subject.Subject]string
 	// Mirror the registered fence under mu to reject pre-reads made stale by rebinds without nesting registry locks.
 	subjFence map[subject.Subject]subject.Fencing
+	// Each registration and abort advances only that subject's minimum
+	// export epoch. Other subjects keep accepting their in-flight exports.
+	checkpointEpoch  uint64
+	checkpointFences map[subject.Subject]checkpointFence
 	// Set once during attach, then read-only; nil outside experimental subject mode.
 	subjectDrain *fastSandboxSubjectDrain
 
@@ -181,6 +185,8 @@ func newFastSandboxPolicyServer(ctx context.Context, reg *subject.MemoryRegistry
 		subjAtt:          make(map[subject.Subject]actionhandler.NetworkAttachment),
 		subjSandbox:      make(map[subject.Subject]string),
 		subjFence:        make(map[subject.Subject]subject.Fencing),
+		checkpointEpoch:  1,
+		checkpointFences: make(map[subject.Subject]checkpointFence),
 		gatewayDNSRefs:   make(map[subject.Subject]netip.Addr),
 		dnsRedirectApply: iptables.ReplaceGatewayDNSRedirects,
 		mitmEntries:      make(map[subject.Subject]iptables.MitmRedirectEntry),
@@ -597,7 +603,7 @@ func (s *fastSandboxPolicyServer) withVaultAccess(
 		return vaultAccessResult{err: &vaultAccessError{http.StatusNotFound, "no subject for clientIp"}}
 	}
 	if entry, ok := s.vaults[subj]; ok && entry.fence == fence && !(entry.lazyVaultProbe && entry.vaultStateUnknown) {
-		if entry.sealed {
+		if s.vaultSealedLocked(subj) {
 			s.mu.RUnlock()
 			return vaultAccessResult{err: &vaultAccessError{http.StatusConflict, "subject vault is sealed"}}
 		}
@@ -951,6 +957,7 @@ func (s *fastSandboxPolicyServer) detachSubjectMemoryStateLocked(subj subject.Su
 	delete(s.vaults, subj)
 	delete(s.policies, subj)
 	delete(s.subjFence, subj)
+	delete(s.checkpointFences, subj)
 	delete(s.pendingPolicies, subj)
 	delete(s.subjAtt, subj)
 	delete(s.subjSandbox, subj)
@@ -1227,6 +1234,10 @@ func (s *fastSandboxPolicyServer) sandboxIDForSubject(subj subject.Subject) stri
 // recordRegisteredFence publishes relay bookkeeping after registration succeeds.
 func (s *fastSandboxPolicyServer) recordRegisteredFence(subj subject.Subject, fence subject.Fencing) {
 	s.mu.Lock()
+	if s.subjFence[subj] != fence {
+		s.checkpointEpoch++
+		s.checkpointFences[subj] = checkpointFence{minEpoch: s.checkpointEpoch}
+	}
 	s.subjFence[subj] = fence
 	s.recordSubjectIntentLocked(subj, fence, false)
 	s.mu.Unlock()
@@ -1248,14 +1259,6 @@ func (s *fastSandboxPolicyServer) attachment(subj subject.Subject) (actionhandle
 	defer s.mu.Unlock()
 	att, ok := s.subjAtt[subj]
 	return att, ok
-}
-
-// clearPendingPolicy drops a subject's pending policy (binding removal or
-// unload).
-func (s *fastSandboxPolicyServer) clearPendingPolicy(subj subject.Subject) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	delete(s.pendingPolicies, subj)
 }
 
 // pendingPolicy returns the subject's pending policy without consuming it

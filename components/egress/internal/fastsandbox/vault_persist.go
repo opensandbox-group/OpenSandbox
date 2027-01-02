@@ -344,7 +344,8 @@ func (s *fastSandboxPolicyServer) healDegradedVaultSubject(subj subject.Subject)
 		return
 	}
 	entry, ok := s.vaults[subj]
-	if !ok || entry.fence != fence || !entry.vaultStateUnknown || !entry.allowLifecyclePurge {
+	// A reload may delete the file, so it waits for a pending checkpoint abort.
+	if !ok || entry.fence != fence || !entry.vaultStateUnknown || !entry.allowLifecyclePurge || s.checkpointFences[subj].vault != nil {
 		s.mu.RUnlock()
 		return
 	}
@@ -486,7 +487,7 @@ func (s *fastSandboxPolicyServer) resealSubjectVault(vp *vaultPersistence, subj 
 		return
 	}
 	entry, ok := s.vaults[subj]
-	if !ok || entry.fence != fence || entry.store == nil || entry.degraded != "" || entry.vaultStateUnknown || entry.sealed {
+	if !ok || entry.fence != fence || entry.store == nil || entry.degraded != "" || entry.vaultStateUnknown || s.vaultSealedLocked(subj) {
 		s.mu.RUnlock()
 		return
 	}
@@ -890,9 +891,10 @@ func (s *fastSandboxPolicyServer) degradedVaultUIDsLocked() []string {
 //
 // Removal SET_BINDINGS skip the reload: with no policy to revalidate against,
 // the file stays fenced on disk until the next registration or terminal purge.
-// An existing slice for this exact fence wins (duplicate SET_BINDING); one
-// left under a different fence goes through the same file rules as a fresh
-// registration.
+// An existing slice for this exact fence wins (duplicate SET_BINDING), unless
+// it is the empty one a read or an export materializes after such a removal;
+// one left under a different fence goes through the same file rules as a
+// fresh registration.
 // policyDegraded reports that the recorded policy itself degraded at this
 // restart: the vault then degrades WITHOUT validation and WITHOUT
 // quarantine (a deny-seeded validation would quarantine a HEALTHY vault
@@ -900,13 +902,24 @@ func (s *fastSandboxPolicyServer) degradedVaultUIDsLocked() []string {
 // silently destroying persisted credentials on every restart until a
 // policy/vault relay write heals it).
 func (s *fastSandboxPolicyServer) rehydrateVaultReload(subj subject.Subject, fence subject.Fencing, pol *policy.NetworkPolicy, policyDegraded bool) {
+	loadedLocked := func() bool {
+		e, live := s.vaults[subj]
+		if !live || e.fence != fence || e.vaultStateUnknown {
+			return false
+		}
+		if e.lazyVaultProbe {
+			_, err := e.store.Sanitized()
+			return err == nil
+		}
+		return true
+	}
 	s.mu.RLock()
 	vp := s.vaultFiles
-	if e, live := s.vaults[subj]; live && e.fence == fence && !e.vaultStateUnknown {
-		s.mu.RUnlock()
+	loaded := loadedLocked()
+	s.mu.RUnlock()
+	if loaded {
 		return
 	}
-	s.mu.RUnlock()
 	if vp == nil {
 		return
 	}
@@ -918,7 +931,7 @@ func (s *fastSandboxPolicyServer) rehydrateVaultReload(subj subject.Subject, fen
 		entry.vaultStateUnknown = true
 		log.Warnf("subject %s: %s", subj, entry.degraded)
 		s.mu.Lock()
-		if cur, live := s.vaults[subj]; !live || cur.fence != fence || cur.vaultStateUnknown {
+		if !loadedLocked() {
 			s.setSubjectVaultEntryLocked(subj, entry)
 		}
 		s.mu.Unlock()
@@ -1013,7 +1026,7 @@ func (s *fastSandboxPolicyServer) rehydrateVaultReload(subj subject.Subject, fen
 	}
 	installed := false
 	s.mu.Lock()
-	if cur, live := s.vaults[subj]; !live || cur.fence != fence || cur.vaultStateUnknown {
+	if !loadedLocked() {
 		s.setSubjectVaultEntryLocked(subj, entry)
 		installed = true
 	}

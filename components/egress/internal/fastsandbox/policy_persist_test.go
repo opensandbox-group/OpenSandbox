@@ -669,6 +669,37 @@ func mustReadRevision(t *testing.T, h *policyPersistHarness, uid string) int64 {
 	return rev
 }
 
+// A removal that changed nothing on disk keeps the recorded policy, so it
+// must keep the pending copy too: binding the subject again is superseded by
+// the record and data-plane-ready has to find a policy to apply.
+func TestPolicyFailedRemovalAllowsRebind(t *testing.T) {
+	for _, active := range []bool{false, true} {
+		t.Run(fmt.Sprintf("active=%t", active), func(t *testing.T) {
+			h := newPolicyPersistHarness(t)
+			bind := bindBody(t, policyTestUID, testIP, testFenceR, testFenceA, 1, strPtr(policyAllow()))
+			if active {
+				setBindingAndReady(t, h.srv, h.reg, policyTestUID, testIP, strPtr(policyAllow()))
+			} else {
+				require.Equal(t, http.StatusOK, doAction(t, h.srv, bind).Code)
+			}
+			remove := bindBody(t, policyTestUID, testIP, testFenceR, testFenceA, 2, nil)
+			file := h.fileFor(policyTestUID)
+			file.failFirstDelete = errors.New("read-only directory")
+			file.saveState, file.saveErr = policy.FileUnchanged, errors.New("read-only directory")
+			require.Equal(t, http.StatusInternalServerError, doAction(t, h.srv, remove).Code)
+			require.Empty(t, h.srv.policyHealthIssue())
+			file.saveState, file.saveErr = policy.FileCommitted, nil
+
+			setBindingAndReady(t, h.srv, h.reg, policyTestUID, testIP, strPtr(policyAllow()))
+			require.Equal(t, http.StatusOK, doPolicy(t, h.srv, http.MethodGet, policyTestUID, "", "").Code)
+
+			// A removal that succeeds still leaves nothing to activate.
+			require.Equal(t, http.StatusOK, doAction(t, h.srv, remove).Code)
+			require.Equal(t, http.StatusConflict, doAction(t, h.srv, hookBody(t, policyTestUID, testFenceR, testFenceA, constants.HookDataPlaneReady)).Code)
+		})
+	}
+}
+
 // A durable deny tombstone prevents binding replay from resurrecting deleted policy.
 func TestPolicyPersistDeleteTombstoneSurvivesRestart(t *testing.T) {
 	h := newPolicyPersistHarness(t)
