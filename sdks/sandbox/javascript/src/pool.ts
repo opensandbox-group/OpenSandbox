@@ -201,7 +201,11 @@ function sleep(milliseconds: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-/** A client-side buffer of clean, ready sandboxes. */
+/**
+ * A client-side buffer of clean, ready sandboxes.
+ * Forced shutdown skips the graceful drain, so a live sandbox already removed
+ * from the idle store may keep running until it expires or is deleted manually.
+ */
 export class SandboxPool {
   private readonly options: ResolvedPoolOptions;
   private manager?: SandboxManager;
@@ -216,7 +220,7 @@ export class SandboxPool {
   private reconcilePromise?: Promise<void>;
   private shutdownPromise?: Promise<void>;
   private abortController?: AbortController;
-  private allowWarmupCommitWhileDraining = false;
+  private gracefulDrain = false;
   private runGeneration = 0;
   private leaderEpoch = 0;
   private primaryOwned = false;
@@ -617,7 +621,7 @@ export class SandboxPool {
       return;
     }
     this.lifecycleState = PoolLifecycleState.DRAINING;
-    this.allowWarmupCommitWhileDraining = graceful;
+    this.gracefulDrain = graceful;
     this.shutdownPromise = this.finishShutdown(graceful);
     await this.shutdownPromise;
   }
@@ -636,7 +640,7 @@ export class SandboxPool {
           await sleep(10);
         }
       }
-      this.allowWarmupCommitWhileDraining = false;
+      this.gracefulDrain = false;
       this.abortController?.abort(new Error("Sandbox pool is shutting down"));
       try {
         await this.options.stateStore.releasePrimaryLock(this.options.poolName, this.options.ownerId);
@@ -651,7 +655,7 @@ export class SandboxPool {
       this.manager = undefined;
       this.markPrimaryLost();
     } finally {
-      this.allowWarmupCommitWhileDraining = false;
+      this.gracefulDrain = false;
       this.lifecycleState = PoolLifecycleState.STOPPED;
       this.shutdownPromise = undefined;
     }
@@ -697,7 +701,11 @@ export class SandboxPool {
       new Date(),
       this.options.acquireMinRemainingTtlSeconds,
     );
-    if (!isCurrentRun()) return;
+    // The store already removed these live IDs. Finish their cleanup during
+    // graceful drain, but never start new work for a retired run.
+    const draining = generation === this.runGeneration &&
+      this.lifecycleState === PoolLifecycleState.DRAINING && this.gracefulDrain;
+    if (!isCurrentRun() && !draining) return;
     await this.killSandboxIds(reaped.discardedAliveSandboxIds);
     if (!isCurrentRun()) return;
 
@@ -838,7 +846,7 @@ export class SandboxPool {
             leaderEpoch === this.leaderEpoch &&
             this.primaryOwned &&
             (this.lifecycleState === PoolLifecycleState.RUNNING ||
-              (this.lifecycleState === PoolLifecycleState.DRAINING && this.allowWarmupCommitWhileDraining));
+              (this.lifecycleState === PoolLifecycleState.DRAINING && this.gracefulDrain));
           if (!stillPrimary || !mayCommit) return false;
           await this.options.stateStore.putIdle(this.options.poolName, String(sandbox!.id));
           return true;
