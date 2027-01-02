@@ -142,11 +142,11 @@ func (r *IsolatedRunner) CollectIdle() {
 		// A Run updates lastRunAt while holding runMu. Acquire it before reading
 		// the timestamp and retain it through deletion so a fresh Run cannot
 		// enter between the idle decision and teardown.
-		if !s.runMu.TryLock() {
+		if !s.runMu.TryAcquire(1) {
 			return true
 		}
 		func() {
-			defer s.runMu.Unlock()
+			defer s.runMu.Release(1)
 			if current := r.lookup(sessionID); current != s {
 				return
 			}
@@ -694,15 +694,16 @@ func (r *IsolatedRunner) RunInIsolatedSession(ctx context.Context, id string, co
 		return ErrContextNotFound
 	}
 
-	s.runMu.Lock()
-	defer s.runMu.Unlock()
+	if err := s.runMu.Acquire(ctx, 1); err != nil {
+		return err
+	}
+	defer s.runMu.Release(1)
 
 	if s.dead() {
 		return fmt.Errorf("%w: session process has exited", ErrSessionNotActive)
 	}
 
-	// A run whose context ended while it waited for an earlier run must not
-	// start: its code would run after the caller saw it fail.
+	// Cancellation can race with acquiring the session.
 	if err := ctx.Err(); err != nil {
 		return err
 	}

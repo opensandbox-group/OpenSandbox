@@ -30,6 +30,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sync/semaphore"
+
 	"github.com/alibaba/opensandbox/execd/pkg/isolation"
 )
 
@@ -166,6 +168,7 @@ func TestDeleteTimeoutRetainsSessionAndUpperForRetry(t *testing.T) {
 	processWaited := make(chan struct{})
 	doneCh := make(chan struct{})
 	session := &isolatedSession{
+		runMu:         semaphore.NewWeighted(1),
 		id:            "delete-timeout",
 		opts:          &IsolatedSessionOptions{IdleTimeoutSeconds: 1},
 		cmd:           &exec.Cmd{Process: &os.Process{Pid: 424242}},
@@ -229,6 +232,7 @@ func TestDeleteNamespaceCleanupFailureRetainsSessionAndUpperForRetry(
 	pinErr := errors.New("namespace pin is busy")
 	pins := &lifecycleNamespacePins{closeErr: pinErr}
 	session := &isolatedSession{
+		runMu:         semaphore.NewWeighted(1),
 		id:            "delete-namespace-retry",
 		opts:          &IsolatedSessionOptions{},
 		processWaited: make(chan struct{}),
@@ -287,7 +291,8 @@ func TestFilesystemOperationLeaseRetainsUpperUntilIdleGCRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	session := &isolatedSession{
-		id: "filesystem-operation-drain",
+		runMu: semaphore.NewWeighted(1),
+		id:    "filesystem-operation-drain",
 		opts: &IsolatedSessionOptions{
 			WorkspacePath: workspacePath,
 			WorkspaceMode: string(isolation.WorkspaceOverlay),
@@ -406,7 +411,8 @@ func TestOpenFileRequestLeaseRetainsUpperUntilRelease(t *testing.T) {
 		t.Fatal(err)
 	}
 	session := &isolatedSession{
-		id: "open-file-request-lease",
+		runMu: semaphore.NewWeighted(1),
+		id:    "open-file-request-lease",
 		opts: &IsolatedSessionOptions{
 			WorkspacePath: workspacePath,
 			WorkspaceMode: string(isolation.WorkspaceOverlay),
@@ -475,6 +481,7 @@ func TestIdleGCHoldsRunExclusionThroughDelete(t *testing.T) {
 	processWaited := make(chan struct{})
 	doneCh := make(chan struct{})
 	session := &isolatedSession{
+		runMu:         semaphore.NewWeighted(1),
 		id:            "idle-delete",
 		opts:          &IsolatedSessionOptions{IdleTimeoutSeconds: 1},
 		cmd:           &exec.Cmd{Process: &os.Process{Pid: 424242}},
@@ -490,8 +497,8 @@ func TestIdleGCHoldsRunExclusionThroughDelete(t *testing.T) {
 	})
 	observedRunExclusion := false
 	signalSessionProcessGroup = func(int, syscall.Signal) error {
-		if session.runMu.TryLock() {
-			session.runMu.Unlock()
+		if session.runMu.TryAcquire(1) {
+			session.runMu.Release(1)
 			t.Error("idle GC released run exclusion before signalling teardown")
 		} else {
 			observedRunExclusion = true
@@ -513,6 +520,7 @@ func TestIdleGCHoldsRunExclusionThroughDelete(t *testing.T) {
 func TestIdleGCSkipsActiveRun(t *testing.T) {
 	runner := newTestRunner(t)
 	session := &isolatedSession{
+		runMu:     semaphore.NewWeighted(1),
 		id:        "active-run",
 		opts:      &IsolatedSessionOptions{IdleTimeoutSeconds: 1},
 		doneCh:    make(chan struct{}),
@@ -520,12 +528,14 @@ func TestIdleGCSkipsActiveRun(t *testing.T) {
 	}
 	runner.ctrl.isolatedSessionMap.Store(session.id, session)
 
-	session.runMu.Lock()
+	if err := session.runMu.Acquire(t.Context(), 1); err != nil {
+		t.Fatal(err)
+	}
 	session.mu.Lock()
 	session.lastRunAt = time.Now()
 	session.mu.Unlock()
 	runner.CollectIdle()
-	session.runMu.Unlock()
+	session.runMu.Release(1)
 
 	if runner.lookup(session.id) != session {
 		t.Fatal("idle GC deleted a session with an active Run")
@@ -538,6 +548,7 @@ func TestIdleGCCleansProcessExitBeforeLifecycleDrain(t *testing.T) {
 	processWaited := make(chan struct{})
 	close(processWaited)
 	session := &isolatedSession{
+		runMu:         semaphore.NewWeighted(1),
 		id:            "process-exited-drain-stuck",
 		opts:          &IsolatedSessionOptions{IdleTimeoutSeconds: 0},
 		cmd:           &exec.Cmd{Process: &os.Process{Pid: 424242}},
@@ -571,6 +582,7 @@ func TestRunWaitsForCancellationWatcherBeforeUnlock(t *testing.T) {
 		allowResponse:  allowResponse,
 	}
 	session := &isolatedSession{
+		runMu:         semaphore.NewWeighted(1),
 		id:            "watcher-join",
 		opts:          &IsolatedSessionOptions{},
 		cmd:           &exec.Cmd{Process: &os.Process{Pid: 424242}},
@@ -621,8 +633,8 @@ func TestRunWaitsForCancellationWatcherBeforeUnlock(t *testing.T) {
 		t.Fatalf("Run returned before its cancellation watcher exited: %v", err)
 	case <-time.After(50 * time.Millisecond):
 	}
-	if session.runMu.TryLock() {
-		session.runMu.Unlock()
+	if session.runMu.TryAcquire(1) {
+		session.runMu.Release(1)
 		t.Fatal("Run released runMu while its cancellation watcher was active")
 	}
 

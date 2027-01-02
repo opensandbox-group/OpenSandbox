@@ -31,6 +31,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"golang.org/x/sync/semaphore"
+
 	"github.com/alibaba/opensandbox/execd/pkg/isolation"
 	"github.com/alibaba/opensandbox/execd/pkg/log"
 	"github.com/alibaba/opensandbox/execd/pkg/sessionresource"
@@ -116,8 +118,8 @@ type sessionNamespacePinner func(
 type isolatedSession struct {
 	id                   string
 	mu                   sync.RWMutex
-	runMu                sync.Mutex // serializes concurrent Run calls
-	operationMu          sync.Mutex // protects filesystem-operation admission
+	runMu                *semaphore.Weighted // serializes access to the shell while allowing queued runs to cancel
+	operationMu          sync.Mutex          // protects filesystem-operation admission
 	activeOperations     int
 	operationsDrained    chan struct{} // closed when activeOperations reaches zero
 	opts                 *IsolatedSessionOptions
@@ -187,6 +189,7 @@ func newIsolatedSession(
 ) *isolatedSession {
 	return &isolatedSession{
 		id:              id,
+		runMu:           semaphore.NewWeighted(1),
 		opts:            opts,
 		overlays:        resolveSessionOverlays(opts),
 		isolator:        iso,

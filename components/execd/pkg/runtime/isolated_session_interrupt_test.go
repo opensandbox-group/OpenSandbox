@@ -24,6 +24,7 @@ import (
 	"os/exec"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/alibaba/opensandbox/execd/pkg/isolation"
@@ -350,6 +351,45 @@ func TestRunInIsolatedSession_InterruptedRunDoesNotLeakIntoNext(t *testing.T) {
 	}
 }
 
+func TestRunInIsolatedSession_DeadlineWhileQueued(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		runner := &IsolatedRunner{ctrl: &Controller{}}
+		s := newIsolatedSession("queued", &IsolatedSessionOptions{}, nil, nil)
+		runner.ctrl.isolatedSessionMap.Store(s.id, s)
+
+		// The earlier run still owns the shell when the queued run times out.
+		if err := s.runMu.Acquire(t.Context(), 1); err != nil {
+			t.Fatal(err)
+		}
+		defer s.runMu.Release(1)
+
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancel()
+		result := make(chan error, 1)
+		go func() {
+			result <- runner.RunInIsolatedSession(ctx, s.id, "echo must-not-run", nil, nil)
+		}()
+
+		synctest.Wait()
+		select {
+		case err := <-result:
+			t.Fatalf("queued run returned before its deadline: %v", err)
+		default:
+		}
+
+		<-ctx.Done()
+		synctest.Wait()
+		select {
+		case err := <-result:
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("queued run error = %v, want context.DeadlineExceeded", err)
+			}
+		default:
+			t.Fatal("queued run still waiting for the previous run after its deadline")
+		}
+	})
+}
+
 // TestRunInIsolatedSession_ExpiredWhileQueuedDoesNotRun verifies that a run
 // whose context ends while it waits behind another run returns without
 // running its code.
@@ -358,14 +398,16 @@ func TestRunInIsolatedSession_ExpiredWhileQueuedDoesNotRun(t *testing.T) {
 	s := runner.lookup(id)
 
 	// Holding runMu stands in for a long run ahead of the queued one.
-	s.runMu.Lock()
+	if err := s.runMu.Acquire(t.Context(), 1); err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	result := make(chan error, 1)
 	go func() {
 		result <- runner.RunInIsolatedSession(ctx, id, "export QUEUED=ran", nil, nil)
 	}()
 	cancel()
-	s.runMu.Unlock()
+	s.runMu.Release(1)
 
 	if err := <-result; !errors.Is(err, context.Canceled) {
 		t.Fatalf("queued run error = %v, want context.Canceled", err)
