@@ -23,16 +23,70 @@ import com.alibaba.opensandbox.sandbox.domain.pool.PoolCreationSpec
 import com.alibaba.opensandbox.sandbox.domain.pool.PoolDestroyOptions
 import com.alibaba.opensandbox.sandbox.domain.pool.PoolDestroyState
 import com.alibaba.opensandbox.sandbox.domain.pool.PoolStateStore
+import com.alibaba.opensandbox.sandbox.domain.pool.PooledSandboxDestroyContext
+import com.alibaba.opensandbox.sandbox.domain.pool.PooledSandboxDestroyReason
+import com.alibaba.opensandbox.sandbox.domain.pool.PooledSandboxKillOutcome
 import com.alibaba.opensandbox.sandbox.infrastructure.pool.InMemoryPoolStateStore
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import java.time.Duration
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 
 class SandboxPoolManagerTest {
+    @Test
+    fun `destroy reports the deletion result after draining an idle sandbox`() {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setResponseCode(204))
+            val store = InMemoryPoolStateStore()
+            store.putIdle("pool", "idle")
+            val events = LinkedBlockingQueue<PooledSandboxDestroyContext>()
+            val releaseCallback = CountDownLatch(1)
+            val manager =
+                SandboxPoolManager.builder()
+                    .stateStore(store)
+                    .connectionConfig(ConnectionConfig.builder().domain("${server.hostName}:${server.port}").protocol("http").build())
+                    .ownerId("manager")
+                    .sandboxDestroyer {
+                        events.add(it)
+                        releaseCallback.await(10, TimeUnit.SECONDS)
+                    }
+                    .build()
+
+            val caller = Executors.newSingleThreadExecutor()
+            try {
+                val destruction = caller.submit<Int> { manager.destroy("pool").killedIdleCount }
+                assertEquals(1, destruction.get(5, TimeUnit.SECONDS))
+                assertEquals("DELETE", server.takeRequest(5, TimeUnit.SECONDS)?.method)
+                assertEquals(
+                    PooledSandboxDestroyContext(
+                        "pool",
+                        "manager",
+                        "idle",
+                        PooledSandboxDestroyReason.POOL_DESTROY,
+                        PooledSandboxKillOutcome.KILLED,
+                    ),
+                    events.poll(5, TimeUnit.SECONDS),
+                )
+                assertFalse(manager.awaitSandboxDestroyerCallbacks(Duration.ofMillis(10)))
+                val waiting = caller.submit<Boolean> { manager.awaitSandboxDestroyerCallbacks(Duration.ofSeconds(5)) }
+                releaseCallback.countDown()
+                assertTrue(waiting.get(5, TimeUnit.SECONDS))
+                assertTrue(manager.awaitSandboxDestroyerCallbacks(Duration.ZERO))
+            } finally {
+                releaseCallback.countDown()
+                caller.shutdownNow()
+            }
+        }
+    }
+
     @Test
     fun `destroy drains idle state and writes destroyed tombstone`() {
         val store = InMemoryPoolStateStore()
@@ -57,6 +111,7 @@ class SandboxPoolManagerTest {
         assertEquals(true, result.persistentStateCleared)
         assertEquals(PoolDestroyState.DESTROYED, store.getDestroyState("old-pool"))
         assertEquals(0, store.snapshotCounters("old-pool").idleCount)
+        assertTrue(manager.awaitSandboxDestroyerCallbacks(Duration.ZERO))
         assertThrows(PoolDestroyedException::class.java) {
             store.putIdle("old-pool", "id-3")
         }
