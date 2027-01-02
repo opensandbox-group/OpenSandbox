@@ -48,6 +48,7 @@ The controller communicates allocation state through annotations on BatchSandbox
 
 - `sandbox.opensandbox.io/alloc-status`: current pool allocation. Legacy pods-only JSON such as `{"pods":["pod-1","pod-2"]}` remains accepted and readable. Current controller writes add `poolRef` and `generation`: `{"pods":["pod-1","pod-2"],"poolRef":"pool-a","generation":42}`. `generation` traces the BatchSandbox generation for the write; it is not an evidence-freshness predicate.
 - `sandbox.opensandbox.io/alloc-release`: JSON `{"pods":["pod-3"]}` — pods released back to pool
+- `sandbox.opensandbox.io/task-bindings`: JSON `{"<sandbox>-0":"pod-1"}` — task name to the Pod name its task was dispatched to, written by the BatchSandbox controller before dispatch. Recovery uses it to fail and release a task whose Pod is terminal (evicted or completed) or gone, which no task-executor can report
 - `sandbox.opensandbox.io/endpoints`: JSON endpoint list consumed by server-side endpoint resolution
 
 Pod recovery (stuck provisioning pods) deliberately keeps its timer and replacement budget in memory, keyed by pod creation timestamp and sandbox generation — it performs no apiserver writes of its own.

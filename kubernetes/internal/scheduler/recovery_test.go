@@ -362,7 +362,7 @@ func Test_defaultTaskScheduler_recoverPropagatesCollectionError(t *testing.T) {
 		taskStatusCollector: collector,
 		logger:              testLogger,
 	}
-	if err := sch.recover(); !errors.Is(err, queryErr) {
+	if err := sch.recover(nil); !errors.Is(err, queryErr) {
 		t.Fatalf("recover() error = %v, want wrapped collection error", err)
 	}
 }
