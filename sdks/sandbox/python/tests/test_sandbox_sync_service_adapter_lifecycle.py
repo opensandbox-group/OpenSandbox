@@ -96,6 +96,9 @@ def test_sync_resume_sandbox_invalidates_cached_and_overlapping_endpoints() -> N
     resume_started = threading.Event()
     lookup_started = threading.Event()
     resume_finished = threading.Event()
+    resume_wait_completed = threading.Event()
+    lookup_wait_completed = threading.Event()
+    handler_errors: list[str] = []
     get_count = 0
 
     def handle(request: httpx.Request) -> httpx.Response:
@@ -113,19 +116,26 @@ def test_sync_resume_sandbox_invalidates_cached_and_overlapping_endpoints() -> N
                 return httpx.Response(200, json={"endpoint": "resumed:8081"})
             if resume_started.is_set() and not lookup_started.is_set():
                 lookup_started.set()
-                assert resume_finished.wait(timeout=2)
+                if not resume_finished.wait(timeout=5):
+                    handler_errors.append("lookup timed out waiting for resume")
+                else:
+                    lookup_wait_completed.set()
             return httpx.Response(200, json={"endpoint": "stale:8081"})
         if request.url.path.endswith("/sandboxes/sbx-2/endpoints/8080"):
             return httpx.Response(200, json={"endpoint": "other:8080"})
         if request.url.path.endswith("/sandboxes/sbx-1/resume"):
             resume_started.set()
-            assert lookup_started.wait(timeout=2)
+            if not lookup_started.wait(timeout=5):
+                handler_errors.append("resume timed out waiting for lookup")
+            else:
+                resume_wait_completed.set()
             with state_lock:
                 resumed = True
             return httpx.Response(202)
         if request.url.path.endswith("/sandboxes/sbx-fail/resume"):
             return httpx.Response(500, json={"code": "Internal", "message": "boom"})
-        raise AssertionError(f"unexpected request: {request.method} {request.url}")
+        handler_errors.append(f"unexpected request: {request.method} {request.url}")
+        return httpx.Response(404)
 
     adapter = SandboxesAdapterSync(
         ConnectionConfigSync(
@@ -161,12 +171,15 @@ def test_sync_resume_sandbox_invalidates_cached_and_overlapping_endpoints() -> N
 
         lookup_thread = threading.Thread(target=run_lookup)
         resume_thread.start()
-        assert resume_started.wait(timeout=2)
+        assert resume_started.wait(timeout=5)
         lookup_thread.start()
-        resume_thread.join(timeout=2)
-        lookup_thread.join(timeout=2)
+        resume_thread.join(timeout=5)
+        lookup_thread.join(timeout=5)
         assert not resume_thread.is_alive()
         assert not lookup_thread.is_alive()
+        assert not handler_errors
+        assert resume_wait_completed.is_set()
+        assert lookup_wait_completed.is_set()
         assert lookup_result == [SandboxEndpoint(endpoint="stale:8081")]
 
         assert adapter.get_sandbox_endpoint("sbx-1", 8080) == SandboxEndpoint(

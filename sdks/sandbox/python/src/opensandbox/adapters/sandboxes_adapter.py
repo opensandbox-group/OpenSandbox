@@ -698,7 +698,14 @@ class SandboxesAdapter(Sandboxes):
     async def resume_sandbox(
         self, sandbox_id: str, *, timeout: timedelta | None = None
     ) -> None:
-        """Resume a previously paused sandbox."""
+        """Resume a previously paused sandbox.
+
+        Invalidates cached endpoints for ``sandbox_id`` once the server accepts
+        the resume request (consistent with ``pause_sandbox`` and
+        ``kill_sandbox``). Lookups started after this call and before the server
+        publishes the resumed route reflect whatever endpoint the server returns
+        at that time.
+        """
         logger.info(f"Resuming sandbox: {sandbox_id}")
 
         try:

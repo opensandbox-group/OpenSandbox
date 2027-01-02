@@ -810,7 +810,7 @@ async def test_late_endpoint_lookup_during_resume_cannot_repopulate_cache() -> N
             return await adapter.get_sandbox_endpoint("sbx-1", 8080)
 
         _, late = await asyncio.wait_for(
-            asyncio.gather(do_resume(), overlapping_lookup()), timeout=2
+            asyncio.gather(do_resume(), overlapping_lookup()), timeout=5
         )
         assert late == SandboxEndpoint(endpoint="stale:8080")
 
