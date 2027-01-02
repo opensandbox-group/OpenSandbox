@@ -17,6 +17,7 @@
 {{- if .Values.rbac.create }}
 {{- $needBatch := eq .Values.gateway.providerType "batchsandbox" }}
 {{- $needAgent := eq .Values.gateway.providerType "agent-sandbox" }}
+{{- $needKruise := eq .Values.gateway.providerType "openkruise-agents" }}
 {{- $needWake := .Values.gateway.wake.enabled }}
 ---
 apiVersion: {{ include "opensandbox-ingress-gateway.rbac.apiVersion" . }}
@@ -25,7 +26,7 @@ metadata:
   name: {{ include "opensandbox-ingress-gateway.roleName" . }}
   labels:
     {{- include "opensandbox-ingress-gateway.labels" . | nindent 4 }}
-{{- if or $needBatch $needAgent $needWake }}
+{{- if or $needBatch $needAgent $needKruise $needWake }}
 rules:
   {{- if $needBatch }}
   - apiGroups: ["sandbox.opensandbox.io"]
@@ -35,6 +36,13 @@ rules:
   - apiGroups: ["agents.x-k8s.io"]
     resources: ["sandboxes"]
     verbs: ["get", "list", "watch"]
+  {{- else if $needKruise }}
+  - apiGroups: ["agents.kruise.io"]
+    resources: ["sandboxes"]
+    verbs: ["list", "watch"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["list", "watch"]
   {{- end }}
   {{- if $needWake }}
   # OSEP-0024 wake gating: read-only access to the fast-sandbox Sandbox CR

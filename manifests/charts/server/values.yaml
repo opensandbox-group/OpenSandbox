@@ -28,6 +28,8 @@ rbac:
 
 # Server configuration
 server:
+  # -- Grant access to native OpenKruise Agents Sandboxes.
+  openKruiseAgentsRBAC: false
   # -- Additional environment variables for the server container.
   env: []
   # - name: OPENSANDBOX_SERVER_API_KEY

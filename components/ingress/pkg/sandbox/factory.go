@@ -39,6 +39,8 @@ func (f *providerFactory) CreateProvider(providerType ProviderType) (Provider, e
 		return NewBatchSandboxProvider(f.config, f.resyncPeriod)
 	case ProviderTypeAgentSandbox:
 		return NewAgentSandboxProvider(f.config, f.resyncPeriod)
+	case ProviderTypeOpenKruiseAgents:
+		return newOpenKruiseAgentsProvider(f.config, f.resyncPeriod)
 	default:
 		return nil, fmt.Errorf("unsupported provider type: %s", providerType)
 	}

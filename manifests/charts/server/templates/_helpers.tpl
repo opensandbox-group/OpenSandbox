@@ -205,6 +205,11 @@ Least-privilege workload rules shared by ClusterRole and namespace-scoped Role.
   - apiGroups: ["sandbox.fast.io"]
     resources: ["sandboxsnapshots"]
     verbs: ["get", "list", "watch"]
+{{- if .Values.server.openKruiseAgentsRBAC }}
+  - apiGroups: ["agents.kruise.io"]
+    resources: ["sandboxes"]
+    verbs: ["create", "delete", "get", "list", "patch", "watch"]
+{{- end }}
 {{- end }}
 
 {{/*

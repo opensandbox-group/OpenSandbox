@@ -22,8 +22,9 @@ import (
 type ProviderType string
 
 const (
-	ProviderTypeBatchSandbox ProviderType = "batchsandbox"
-	ProviderTypeAgentSandbox ProviderType = "agent-sandbox"
+	ProviderTypeBatchSandbox     ProviderType = "batchsandbox"
+	ProviderTypeAgentSandbox     ProviderType = "agent-sandbox"
+	ProviderTypeOpenKruiseAgents ProviderType = "openkruise-agents"
 	// ProviderTypeFastSandbox selects FastPath-backed routing without a Kubernetes provider.
 	ProviderTypeFastSandbox ProviderType = "fast-sandbox"
 
