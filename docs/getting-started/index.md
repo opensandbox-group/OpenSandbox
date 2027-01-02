@@ -14,7 +14,9 @@ OpenSandbox is a general-purpose sandbox platform for AI applications, providing
 
 ## 1. Start the Local Server
 
-Generate a starter Docker configuration and launch the server:
+The Docker example leaves `server.api_key` unset. For local testing, run the commands below and type `YES` within 30 seconds when prompted to start without authentication.
+
+For non-interactive startup, set `OPENSANDBOX_SERVER_API_KEY` before launching the server. Set `OPEN_SANDBOX_API_KEY` to the same value in the terminal where you run the SDK or CLI. See [Authentication](/getting-started/configuration#authentication) for other options.
 
 ```bash
 uvx opensandbox-server init-config ~/.sandbox.toml --example docker
