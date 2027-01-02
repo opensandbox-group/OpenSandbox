@@ -93,6 +93,13 @@ export interface ReadBytesResponse<TBody> {
 
 /** A single-use download body that can be closed without consuming it. */
 export interface ReadBytesStream extends AsyncIterable<Uint8Array> {
+  /**
+   * Cancel the underlying download body and release its reader lock.
+   *
+   * Concurrent or subsequent `close()` calls—as well as async iterations started
+   * after `close()`—await the in-flight cancellation and lock release before
+   * resolving.
+   */
   close(): Promise<void>;
 }
 

@@ -91,7 +91,11 @@ class ResponseByteStream implements ReadBytesStream {
       try {
         await reader.cancel().catch(() => undefined);
       } finally {
-        reader.releaseLock();
+        try {
+          reader.releaseLock();
+        } catch {
+          // Ignore if pending read requests still prevent releasing the lock.
+        }
       }
       return;
     }

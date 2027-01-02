@@ -155,6 +155,7 @@ test("breaking out of iteration after starting close() waits for cancel and lock
   })();
 
   await cancelStarted.promise;
+  // Let the loop body's `break` reach the async generator's `finally` block.
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(loopSettled, false, "for-await loop exited before cancel() finished");
   assert.equal(raw.body.locked, true);
@@ -237,5 +238,33 @@ test("cancelling a reader releases the body lock even if reader.cancel() rejects
     break;
   }
 
+  assert.equal(raw.body.locked, false);
+});
+
+test("external close() while generator awaits an idle reader settles cleanly", async () => {
+  let raw;
+  const adapter = makeStreamAdapter(async () => {
+    raw = new Response(
+      new ReadableStream({
+        // Intentionally never enqueue so the generator suspends in reader.read().
+      }),
+      { status: 200 },
+    );
+    return raw;
+  });
+
+  const download = await adapter.readBytesStreamDetailed("/data.bin");
+  const iterator = download.body[Symbol.asyncIterator]();
+  const pendingNext = iterator.next();
+
+  // Allow the generator to enter `await reader.read()` before closing externally.
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(raw.body.locked, true);
+
+  await download.body.close();
+  const nextResult = await pendingNext;
+
+  assert.equal(nextResult.done, true);
+  assert.equal(nextResult.value, undefined);
   assert.equal(raw.body.locked, false);
 });
