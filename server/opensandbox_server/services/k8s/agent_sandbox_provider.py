@@ -717,8 +717,9 @@ class AgentSandboxProvider(WorkloadProvider):
                 "message": "Sandbox is being deleted",
                 "last_transition_at": deletion_timestamp,
             }
-        status = workload.get("status", {})
-        conditions = status.get("conditions", [])
+        status = workload.get("status") or {}
+        conditions = status.get("conditions") or []
+        spec = workload.get("spec") or {}
 
         suspended_condition = _find_condition(conditions, "Suspended")
         ready_condition = _find_condition(conditions, "Ready")
@@ -740,7 +741,7 @@ class AgentSandboxProvider(WorkloadProvider):
         # Suspension is evaluated before readiness: a suspended sandbox has no
         # running Pod, so Ready alone cannot distinguish Paused/Pausing.
         if suspended_condition and suspended_condition.get("status") == "True":
-            if workload.get("spec", {}).get("operatingMode") == "Running":
+            if spec.get("operatingMode") == "Running":
                 return {
                     "state": "Resuming",
                     "reason": None,
@@ -756,7 +757,7 @@ class AgentSandboxProvider(WorkloadProvider):
                 or creation_timestamp,
             }
 
-        if workload.get("spec", {}).get("operatingMode") == "Suspended":
+        if spec.get("operatingMode") == "Suspended":
             return {
                 "state": "Pausing",
                 "reason": suspended_condition.get("reason") if suspended_condition else None,
@@ -834,11 +835,33 @@ class AgentSandboxProvider(WorkloadProvider):
             "last_transition_at": last_transition_at,
         }
 
+    @staticmethod
+    def _extract_pod_status_fields(
+        pod: Any,
+    ) -> tuple[Optional[str], Optional[str], Optional[str], Optional[str]]:
+        pod_status = pod.get("status") if isinstance(pod, dict) else getattr(pod, "status", None)
+        if not pod_status:
+            return None, None, None, None
+        if isinstance(pod_status, dict):
+            return (
+                pod_status.get("phase"),
+                pod_status.get("podIP"),
+                pod_status.get("reason"),
+                pod_status.get("message"),
+            )
+        return (
+            getattr(pod_status, "phase", None),
+            getattr(pod_status, "pod_ip", None),
+            getattr(pod_status, "reason", None),
+            getattr(pod_status, "message", None),
+        )
+
     def _pod_state_from_selector(self, workload: Dict[str, Any]) -> Optional[tuple[str, str, str]]:
-        """Resolve running/allocated/pending state from selected pods."""
-        status = workload.get("status", {})
+        """Resolve running/allocated/pending/terminal state from selected pods."""
+        status = workload.get("status") or {}
+        metadata = workload.get("metadata") or {}
         selector = status.get("selector")
-        namespace = workload.get("metadata", {}).get("namespace")
+        namespace = metadata.get("namespace")
         if not selector or not namespace:
             return None
 
@@ -855,6 +878,12 @@ class AgentSandboxProvider(WorkloadProvider):
             "podTemplate",
             self.analyze_platform_constraints_in_pod_spec,
         )
+        unschedulable_state: Optional[tuple[str, str, str]] = None
+        allocated_state: Optional[tuple[str, str, str]] = None
+        pending_state: Optional[tuple[str, str, str]] = None
+        failed_state: Optional[tuple[str, str, str]] = None
+        terminated_state: Optional[tuple[str, str, str]] = None
+
         for pod in pods:
             unschedulable_message = _extract_platform_unschedulable_message_from_pod(
                 pod,
@@ -863,37 +892,66 @@ class AgentSandboxProvider(WorkloadProvider):
                 self.is_platform_unschedulable,
             )
             if unschedulable_message:
-                return ("Failed", "POD_PLATFORM_UNSCHEDULABLE", unschedulable_message)
-
-            pod_status = pod.get("status") if isinstance(pod, dict) else getattr(pod, "status", None)
-            if pod_status:
-                pod_ip = (
-                    pod_status.get("podIP")
-                    if isinstance(pod_status, dict)
-                    else getattr(pod_status, "pod_ip", None)
-                )
-                pod_phase = (
-                    pod_status.get("phase")
-                    if isinstance(pod_status, dict)
-                    else getattr(pod_status, "phase", None)
-                )
-                if pod_ip and pod_phase == "Running":
-                    return (
-                        "Running",
-                        "POD_READY",
-                        "Pod is running with IP assigned",
+                if unschedulable_state is None:
+                    unschedulable_state = (
+                        "Failed",
+                        "POD_PLATFORM_UNSCHEDULABLE",
+                        unschedulable_message,
                     )
-                if pod_ip:
-                    return (
+                continue
+
+            pod_phase, pod_ip, pod_reason, pod_message = self._extract_pod_status_fields(pod)
+            if pod_phase is None and pod_ip is None:
+                continue
+
+            if pod_phase == "Failed":
+                if failed_state is None:
+                    failed_state = (
+                        "Failed",
+                        pod_reason or "PodFailed",
+                        pod_message or "Sandbox pod failed.",
+                    )
+                continue
+
+            if pod_phase == "Succeeded":
+                if terminated_state is None:
+                    terminated_state = (
+                        "Terminated",
+                        "PodSucceeded",
+                        pod_message or "Sandbox pod completed successfully.",
+                    )
+                continue
+
+            if pod_ip and pod_phase == "Running":
+                return (
+                    "Running",
+                    "POD_READY",
+                    "Pod is running with IP assigned",
+                )
+            if pod_ip and pod_phase != "Unknown":
+                if allocated_state is None:
+                    allocated_state = (
                         "Allocated",
                         "IP_ASSIGNED",
                         "Pod has IP assigned but not running yet",
                     )
-                return (
+                continue
+            if pending_state is None:
+                pending_state = (
                     "Pending",
                     "POD_SCHEDULED",
                     "Pod is scheduled but waiting for IP assignment",
                 )
+
+        for candidate in (
+            unschedulable_state,
+            allocated_state,
+            pending_state,
+            failed_state,
+            terminated_state,
+        ):
+            if candidate is not None:
+                return candidate
 
         if pods:
             return ("Pending", "POD_PENDING", "Pod is pending")
@@ -928,9 +986,10 @@ class AgentSandboxProvider(WorkloadProvider):
         if internal_endpoint is not None:
             return internal_endpoint
 
-        status = workload.get("status", {})
+        status = workload.get("status") or {}
+        metadata = workload.get("metadata") or {}
         selector = status.get("selector")
-        namespace = workload.get("metadata", {}).get("namespace")
+        namespace = metadata.get("namespace")
         if selector and namespace:
             try:
                 pods = self.k8s_client.list_pods(

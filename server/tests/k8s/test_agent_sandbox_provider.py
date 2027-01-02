@@ -1512,6 +1512,216 @@ spec:
             grace_period_seconds=0,
         )
 
+    def test_pod_state_from_selector_reports_failed_pod_with_retained_ip(
+        self, mock_k8s_client
+    ):
+        from opensandbox_server.services.k8s.status_helpers import _normalize_create_status
+
+        provider = AgentSandboxProvider(mock_k8s_client)
+        mock_k8s_client.list_pods.return_value = [
+            SimpleNamespace(
+                status=SimpleNamespace(
+                    phase="Failed",
+                    pod_ip="10.0.0.5",
+                    reason="OOMKilled",
+                    message="Container exceeded memory limit",
+                )
+            )
+        ]
+        workload = {
+            "status": {"conditions": [], "selector": "app=sandbox"},
+            "metadata": {
+                "creationTimestamp": "2025-12-31T09:00:00Z",
+                "namespace": "test-ns",
+            },
+        }
+
+        result = _normalize_create_status(provider.get_status(workload))
+
+        assert result["state"] == "Failed"
+        assert result["reason"] == "OOMKilled"
+        assert "memory limit" in result["message"]
+
+    def test_pod_state_from_selector_reports_failed_pod_without_ip(
+        self, mock_k8s_client
+    ):
+        provider = AgentSandboxProvider(mock_k8s_client)
+        mock_k8s_client.list_pods.return_value = [
+            {
+                "status": {
+                    "phase": "Failed",
+                    "reason": "Evicted",
+                    "message": "The node was low on resource: ephemeral-storage.",
+                }
+            }
+        ]
+        workload = {
+            "status": {"conditions": [], "selector": "app=sandbox"},
+            "metadata": {
+                "creationTimestamp": "2025-12-31T09:00:00Z",
+                "namespace": "test-ns",
+            },
+        }
+
+        result = provider.get_status(workload)
+
+        assert result["state"] == "Failed"
+        assert result["reason"] == "Evicted"
+        assert "ephemeral-storage" in result["message"]
+
+    @pytest.mark.parametrize("pod_ip", ["10.0.0.6", None])
+    def test_pod_state_from_selector_reports_terminated_for_succeeded_pod(
+        self, mock_k8s_client, pod_ip
+    ):
+        provider = AgentSandboxProvider(mock_k8s_client)
+        mock_k8s_client.list_pods.return_value = [
+            SimpleNamespace(
+                status=SimpleNamespace(
+                    phase="Succeeded",
+                    pod_ip=pod_ip,
+                    reason=None,
+                    message=None,
+                )
+            )
+        ]
+        workload = {
+            "status": {"conditions": [], "selector": "app=sandbox"},
+            "metadata": {
+                "creationTimestamp": "2025-12-31T09:00:00Z",
+                "namespace": "test-ns",
+            },
+        }
+
+        result = provider.get_status(workload)
+
+        assert result["state"] == "Terminated"
+        assert result["reason"] == "PodSucceeded"
+
+    def test_pod_state_from_selector_does_not_promote_unknown_phase_pod_with_ip(
+        self, mock_k8s_client
+    ):
+        from opensandbox_server.services.k8s.status_helpers import _normalize_create_status
+
+        provider = AgentSandboxProvider(mock_k8s_client)
+        mock_k8s_client.list_pods.return_value = [
+            SimpleNamespace(
+                status=SimpleNamespace(
+                    phase="Unknown",
+                    pod_ip="10.0.0.7",
+                    reason="NodeLost",
+                    message="Node is unreachable",
+                )
+            )
+        ]
+        workload = {
+            "status": {"conditions": [], "selector": "app=sandbox"},
+            "metadata": {
+                "creationTimestamp": "2025-12-31T09:00:00Z",
+                "namespace": "test-ns",
+            },
+        }
+
+        result = _normalize_create_status(provider.get_status(workload))
+
+        assert result["state"] == "Pending"
+
+    def test_pod_state_from_selector_prefers_running_replacement_pod_over_earlier_terminal_or_unschedulable_pod(
+        self, mock_k8s_client
+    ):
+        provider = AgentSandboxProvider(mock_k8s_client)
+        mock_k8s_client.list_pods.return_value = [
+            SimpleNamespace(
+                status=SimpleNamespace(
+                    phase="Pending",
+                    pod_ip=None,
+                    conditions=[
+                        SimpleNamespace(
+                            type="PodScheduled",
+                            status="False",
+                            reason="Unschedulable",
+                            message="0/1 nodes are available: 1 node(s) didn't match Pod's node affinity.",
+                        )
+                    ],
+                )
+            ),
+            SimpleNamespace(
+                status=SimpleNamespace(
+                    phase="Failed",
+                    pod_ip="10.0.0.2",
+                    reason="OOMKilled",
+                    message="old pod failed",
+                )
+            ),
+            SimpleNamespace(
+                status=SimpleNamespace(
+                    phase="Succeeded",
+                    pod_ip="10.0.0.3",
+                    reason=None,
+                    message=None,
+                )
+            ),
+            SimpleNamespace(
+                status=SimpleNamespace(
+                    phase="Pending",
+                    pod_ip=None,
+                    reason=None,
+                    message=None,
+                )
+            ),
+            SimpleNamespace(
+                status=SimpleNamespace(
+                    phase="Running",
+                    pod_ip="10.0.0.9",
+                    reason=None,
+                    message=None,
+                )
+            ),
+        ]
+        workload = {
+            "spec": {
+                "podTemplate": {
+                    "spec": {
+                        "nodeSelector": {
+                            "kubernetes.io/os": "linux",
+                            "kubernetes.io/arch": "arm64",
+                        }
+                    }
+                }
+            },
+            "status": {"conditions": [], "selector": "app=sandbox"},
+            "metadata": {
+                "creationTimestamp": "2025-12-31T09:00:00Z",
+                "namespace": "test-ns",
+            },
+        }
+
+        result = provider.get_status(workload)
+
+        assert result["state"] == "Running"
+        assert result["reason"] == "POD_READY"
+
+    def test_get_status_handles_explicit_null_status_and_metadata(
+        self, mock_k8s_client
+    ):
+        provider = AgentSandboxProvider(mock_k8s_client)
+
+        result = provider.get_status(
+            {
+                "status": None,
+                "metadata": {
+                    "creationTimestamp": "2025-12-31T09:00:00Z",
+                    "namespace": "test-ns",
+                },
+            }
+        )
+        assert result["state"] == "Pending"
+        assert result["reason"] == "SANDBOX_PENDING"
+
+        result_no_meta = provider.get_status({"status": None, "metadata": None})
+        assert result_no_meta["state"] == "Pending"
+        assert result_no_meta["reason"] == "SANDBOX_PENDING"
+
+
 class TestAgentSandboxProviderExecdInit:
     def test_init_container_has_no_resources_when_not_configured(self, mock_k8s_client):
         provider = AgentSandboxProvider(mock_k8s_client)
