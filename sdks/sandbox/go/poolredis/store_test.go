@@ -36,6 +36,11 @@ func newRedisTestStore(t *testing.T) *RedisPoolStateStore {
 		Addr: "localhost:6379",
 		DB:   0,
 	})
+	t.Cleanup(func() {
+		if err := client.Close(); err != nil {
+			t.Errorf("close Redis client: %v", err)
+		}
+	})
 	ctx := context.Background()
 	if err := client.Ping(ctx).Err(); err != nil {
 		t.Skipf("Redis not available at localhost:6379: %v", err)
@@ -394,7 +399,8 @@ func TestRedisStore_ReapExpiredIdleWithMinTTL(t *testing.T) {
 			put(time.Hour, tc.survivors)
 			put(time.Minute, near[tc.before:])
 
-			result, err := store.ReapExpiredIdleWithMinTTL(ctx, pool, time.Now(), 5*time.Minute)
+			now := time.Now()
+			result, err := store.ReapExpiredIdleWithMinTTL(ctx, pool, now, 5*time.Minute)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -402,6 +408,13 @@ func TestRedisStore_ReapExpiredIdleWithMinTTL(t *testing.T) {
 			sort.Strings(result.DiscardedAliveSandboxIDs)
 			if !reflect.DeepEqual(result.DiscardedAliveSandboxIDs, near) {
 				t.Fatalf("discarded IDs = %v, want %v", result.DiscardedAliveSandboxIDs, near)
+			}
+			result, err = store.ReapExpiredIdleWithMinTTL(ctx, pool, now, 5*time.Minute)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(result.DiscardedAliveSandboxIDs) != 0 {
+				t.Fatalf("second reap discarded IDs = %v, want none", result.DiscardedAliveSandboxIDs)
 			}
 
 			// A stale queue entry would let the reinserted ID jump ahead of "new".

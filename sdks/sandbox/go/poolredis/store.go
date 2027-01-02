@@ -90,20 +90,20 @@ local min_remaining_ttl_ms = tonumber(ARGV[1]) or 0
 local cutoff_ms = now_ms + min_remaining_ttl_ms
 local discarded_alive = {}
 local pending = {}
-local count = 0
+local reap_count = 0
 local entries = redis.call('HGETALL', KEYS[2])
 for i = 1, #entries, 2 do
   local sandbox_id = entries[i]
   local exp = tonumber(entries[i + 1])
   if exp <= cutoff_ms then
     -- Surface LREM permission and key type errors before deleting more hash fields.
-    if count == 0 then
+    if reap_count == 0 then
       redis.call('HDEL', KEYS[2], sandbox_id)
       redis.call('LREM', KEYS[1], 0, sandbox_id)
     else
       pending[sandbox_id] = true
     end
-    count = count + 1
+    reap_count = reap_count + 1
     if exp > now_ms then
       table.insert(discarded_alive, sandbox_id)
     end
@@ -132,7 +132,7 @@ local function pop_expired_prefix()
 end
 
 -- Avoid copying the queue into Lua for small batches.
-local popped = count > 16 and pop_expired_prefix()
+local popped = reap_count > 16 and pop_expired_prefix()
 for id in pairs(pending) do
   redis.call('HDEL', KEYS[2], id)
   if not popped then
